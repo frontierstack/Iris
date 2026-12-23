@@ -199,6 +199,12 @@ def _schemas(reg: dict[str, Any]) -> list[dict[str, Any]]:
     return [T.compact_schema(t.schema()) for t in reg.values()]
 
 
+def result_body(payload: dict[str, Any]) -> str:
+    """One tool result as a worker's transcript carries it."""
+    from .tools import fit_result
+    return _clip(orjson.dumps(fit_result(payload, WORKER_RESULT_CHARS)).decode(), WORKER_RESULT_CHARS)
+
+
 def _clip(text: str, limit: int) -> str:
     text = text or ""
     return text if len(text) <= limit else text[:limit] + f"\n…[clipped, {len(text) - limit} more chars]"
@@ -376,7 +382,7 @@ async def run_worker(task: dict[str, Any], *, client: Any, ctx: Any, context_blo
         for entry in prepared:
             payload = entry["result"] if entry["ok"] else {"error": entry["result"]}
             messages.append({"role": "tool", "tool_call_id": entry["id"], "name": entry["name"],
-                             "content": _clip(orjson.dumps(payload).decode(), WORKER_RESULT_CHARS)})
+                             "content": result_body(payload)})
     else:
         stopped = f"this agent used all {max_steps} of its steps"
 

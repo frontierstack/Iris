@@ -93,7 +93,7 @@ from .prompts import (CONTINUE_OUTPUT, RESET_NOTE, ARG_TOO_BIG, BUDGET_NOTICE, C
                       RECORD_NUDGE, RECORD_NUDGE_COUNT, RECORD_BEFORE_FINISH, UNRECORDED_TAIL, REPORT_NOW,
                       NARRATE_NUDGE, PARALLEL_NUDGE, PARALLEL_NUDGE_SOLO, SUMMARY_CHECK, WRAP_UP, delegation_block,
                       investigator_user_prompt)
-from .tools import (REGISTRY, ROW_TOOLS, RunContext, ToolError, _s, refit_rows, set_result_room,
+from .tools import (REGISTRY, ROW_TOOLS, RunContext, ToolError, _s, fit_result, refit_rows, set_result_room,
                     tool_budget_seconds, tool_schemas, unverified_citations)
 
 DISABLED_MESSAGE = ("AI assistant is disabled — choose a provider and add an API key in Settings → AI "
@@ -881,7 +881,7 @@ def _finish_call(run_id: str, entry: dict[str, Any], result_chars: int) -> list[
     if entry["repairs"] and isinstance(payload, dict):
         # the model has to know what it actually sent, or it cannot re-send what was lost
         payload = {**payload, "argumentsRepaired": entry["repairs"]}
-    body = _clip(orjson.dumps(payload).decode(), result_chars)
+    body = _clip(orjson.dumps(fit_result(payload, result_chars)).decode(), result_chars)
     entry["body"] = body
     summary = _summarize(entry["name"], entry["ok"], entry["result"])
     HISTORY.tool_result(run_id, entry["id"], entry["ok"], summary, entry["took"])

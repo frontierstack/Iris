@@ -39,6 +39,8 @@ from itertools import chain, repeat
 from operator import attrgetter, methodcaller
 from typing import Any, Callable, Optional
 
+import orjson
+
 from . import eventids
 
 UTC = timezone.utc
@@ -636,6 +638,79 @@ def _shed(out: dict[str, Any], budget: int, steps: list[tuple[str, Callable[[], 
     if shed:
         out["trimmed"] = note_for(shed)
     return out
+
+
+CUT_NOTE = ("this answer was too long for one result: the lists named in `cut` are shortened, every count and "
+            "total still covers everything. Ask for less at once, or narrow the query, to see the rest.")
+
+
+def _chars(obj: Any) -> int:
+    return len(orjson.dumps(obj).decode())
+
+
+def _cuttable(value: Any, path: str, at: tuple[Any, Any], floors: tuple[int, int],
+              nested: bool = False) -> dict[str, list[tuple[int, Any, Any]]]:
+    """What may be shortened under `value`: path -> [(characters, container, key)].
+
+    A list whose items are mostly their own long lists or texts gives those up first, so twelve answers
+    with thirty groups each become twelve shorter answers and not four whole ones.
+    """
+    if isinstance(value, str):
+        return {path: [(len(value), *at)]} if len(value) > floors[1] else {}
+    found: dict[str, list[tuple[int, Any, Any]]] = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            for p, targets in _cuttable(v, f"{path}.{k}" if path else str(k), (value, k), floors, nested).items():
+                found.setdefault(p, []).extend(targets)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            for p, targets in _cuttable(v, path + "[]", (value, i), floors, True).items():
+                found.setdefault(p, []).extend(targets)
+        if len(value) > (floors[0] if nested else 1):
+            mine = _chars(value)
+            if sum(n for targets in found.values() for n, _c, _k in targets) <= mine / 2:
+                return {path: [(mine, *at)]}
+    return found
+
+
+def fit_result(out: Any, budget: int) -> Any:
+    """`out` as one tool result of at most `budget` characters, whole JSON, saying what was left out.
+
+    The caller used to cut the text at the budget, so a long first list cost the model every key after
+    it: past fifteen sources, workspace_overview arrived without its case or its detections. Works on a
+    copy, because the run's cache holds the original.
+    """
+    if not isinstance(out, dict) or _chars(out) <= budget:
+        return out
+    whole = orjson.loads(orjson.dumps(out))
+    full: dict[str, int] = {}
+    for floors in ((5, 400), (1, 80)):
+        while (over := _chars(whole) - budget) > 0:
+            found = _cuttable({k: v for k, v in whole.items() if k not in ("cut", "cutNote")}, "", (None, None), floors)
+            if not found:
+                break
+            path, targets = max(found.items(), key=lambda kv: sum(n for n, _c, _k in kv[1]))
+            biggest = max(n for n, _c, _k in targets)
+            left = 0
+            for n, box, key in targets:
+                box = whole if "." not in path and "[]" not in path else box
+                value = box[key]
+                full[path] = max(full.get(path, 0), len(value))
+                if n > biggest / 2:
+                    drop = len(value) // 2
+                    if len(targets) == 1:      # no more than is needed, plus room for the note
+                        drop = min(drop, int((over + (0 if "cut" in whole else 300)) * len(value) / n) + 1)
+                    floor = floors[1] if isinstance(value, str) else (floors[0] if "[]" in path else 1)
+                    value = value[:max(floor, len(value) - max(1, drop))]
+                    box[key] = value
+                left = max(left, len(value))
+            unit = "characters" if isinstance(value, str) else "shown"
+            whole.setdefault("cut", {})[path] = (f"first {left} of {full[path]} {unit}"
+                                                 + (" at most, per item" if "[]" in path else ""))
+            whole["cutNote"] = CUT_NOTE
+        else:
+            break
+    return whole
 
 
 def _hoist_common(out: dict[str, Any]) -> None:
