@@ -12,6 +12,7 @@ it never mutates this graph, and its output is flagged so the analyst can tell t
 from __future__ import annotations
 
 import os
+import ipaddress
 import re
 from array import array
 from collections import Counter, defaultdict, deque
@@ -22,7 +23,7 @@ import numpy as np
 
 from .derived import AsyncCache, BuildCancelled, DEFAULT_SYNC_LIMIT
 from .models import Event, GraphEdge, GraphNode, SEV_ORDER
-from .normalize import AKIA_RE, IPV4_RE, IPV6_RE, KEYFP_RE, is_private_ip, pct_decode
+from .normalize import AKIA_RE, IPV4_RE, KEYFP_RE, is_private_ip, pct_decode
 
 # ----------------------------------------------------------------------------- vocab
 NODE_TYPES = ("ip", "user", "host", "process", "pid", "file", "hash", "domain", "url", "port", "email", "key",
@@ -203,6 +204,27 @@ def plausible_ip(ip: str) -> bool:
     if any(n == 0 for n in nums[1:]):
         return False
     return True
+
+
+def field_ip(ip: str) -> bool:
+    """An address taken from a field that IS an address (src_ip, dst_ip). 52.0.14.9 is a real host; only
+    free text can turn a version string into one, so only free text gets `plausible_ip`'s zero rule."""
+    parts = ip.split(".")
+    return len(parts) == 4 and parts[0] != "0" and not any(len(x) > 1 and x[0] == "0" for x in parts)
+
+
+def field_ip6(v: str) -> list[str]:
+    """The IPv6 addresses in an address field, as written: `2001:db8::9`, `[2001:db8::9]:443`, a list."""
+    out = []
+    for s in v.replace(",", " ").split():
+        s = (s[1:].partition("]")[0] if s[0] == "[" else s).partition("%")[0]
+        if s.count(":") > 1 and not s.startswith("::"):      # loopback, unspecified, v4-mapped
+            try:
+                ipaddress.IPv6Address(s)
+            except ValueError:
+                continue
+            out.append(s)
+    return out
 
 
 _ENC_PREFIX = re.compile(r"^(?:%?2f|%?3d|%?3a|%?2c|%?26|%?3f)+", re.I)  # url-encoded junk glued onto a host
@@ -449,9 +471,11 @@ def extract(e: Event) -> _Ex:
     unodes = [u for u in unodes if u]
 
     f_src = _all(b, "src_ip")
-    src_ips = [ip for v in f_src for ip in IPV4_RE.findall(v) if plausible_ip(ip)] + \
-              [ip for v in f_src for ip in IPV6_RE.findall(v) if not ip.startswith("::")]
-    dst_ips = [ip for v in _all(b, "dst_ip") for ip in IPV4_RE.findall(v) if plausible_ip(ip)]
+    src_ips = [ip for v in f_src for ip in IPV4_RE.findall(v) if field_ip(ip)] + \
+              [ip for v in f_src if ":" in v for ip in field_ip6(v)]
+    f_dst = _all(b, "dst_ip")
+    dst_ips = [ip for v in f_dst for ip in IPV4_RE.findall(v) if field_ip(ip)] + \
+              [ip for v in f_dst if ":" in v for ip in field_ip6(v)]
     field_ips = set(src_ips) | set(dst_ips)
     text_ips = [ip for ip in IPV4_RE.findall(text) if ip not in field_ips and ip not in _STOP and plausible_ip(ip)] \
         if has_dot else []

@@ -7,7 +7,7 @@ still ask for one Entity by name.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Literal, Optional, get_args
 
 import orjson
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from ..ai.graph_review import review_graph
 from ..graph import DEFAULT_LIMIT, NODE_TYPES
-from ..models import Entity, GraphEdge, GraphFindingOut, GraphFindings, GraphLink, GraphNode, GraphV2
+from ..models import Entity, GraphEdge, GraphFindingOut, GraphFindings, GraphLink, GraphNode, GraphV2, Relation
 from ..store import STORE
 
 router = APIRouter(prefix="/graph", tags=["graph"])
@@ -60,7 +60,9 @@ def _links_as_edges(gb, extra: Optional[set[str]] = None) -> list[GraphEdge]:
         s, t = str(l.get("source") or ""), str(l.get("target") or "")
         if (s not in gb.nodes and s not in known) or (t not in gb.nodes and t not in known):
             continue
-        rel = str(l.get("relation") or "co_occurred")
+        rel = str(l.get("relation") or "")
+        if rel not in get_args(Relation):       # saved before the relation was checked: still a link
+            rel = "co_occurred"
         out.append(GraphEdge(id=str(l.get("id") or f"{s}|{rel}|{t}"), source=s, target=t, relation=rel,  # type: ignore[arg-type]
                              count=0, first=str(l.get("createdAt") or ""), last=str(l.get("createdAt") or ""),
                              sev="info", why=str(l.get("why") or "analyst-added link"),
@@ -267,7 +269,7 @@ def path(from_: str = Query(..., alias="from"), to: str = Query(...), maxHops: i
 class LinkBody(BaseModel):
     source: str
     target: str
-    relation: str = "co_occurred"
+    relation: Relation = "co_occurred"
     why: str = ""
     confidence: Optional[float] = None
     ai: bool = False
@@ -286,6 +288,8 @@ def add_link(body: LinkBody) -> GraphEdge:
     """
     if body.source == body.target:
         raise HTTPException(400, "a link needs two different nodes")
+    if STORE.pending:
+        raise HTTPException(409, "a link is saved in a case, and no case is open: create or open one first")
     gb = STORE.graph_v2("all")
     created: list[str] = []
     for nid in (body.source, body.target):

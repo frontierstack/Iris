@@ -724,7 +724,7 @@ interface DerivedState { state:'idle'|'building'|'ready'; events:number; target:
    repeats `confidence` at the top level. Errors are terminal (AI disabled, empty graph, provider/model failure) — the
    stream never 500s.
 - `POST /api/graph/links` body `{ source, target, relation, why, confidence? }` → GraphEdge — persist an accepted (or
-   hand-drawn) link into case.json. `DELETE /api/graph/links/{edgeId}` removes it. Persisted links come back on every
+   hand-drawn) link into case.json. `relation` must be one of the graph's relations (422), and a case must be open (409). `DELETE /api/graph/links/{edgeId}` removes it. Persisted links come back on every
    `GET /api/graph` with `ai:true` (or `manual:true`) so they survive re-ingest.
 
 ## Cases (multi-case) — added
