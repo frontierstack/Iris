@@ -300,6 +300,24 @@ def guard_mark(name: str) -> None:
     _guard_write(state)
 
 
+def _plain_name(name: str) -> str:
+    """A file name as staging writes it on disk."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def _member_ref(own: str, name: str) -> str:
+    """`<container>!<path inside it>`, the shape `archives.read_member` takes. It drops everything up to
+    the first `!`, so a container whose own name holds one is written without it."""
+    if "!" not in own:
+        return name if "!" in name else f"{own}!{name}"
+    payload = archives.single_payload_name(own)
+    for head in (own, payload):
+        if name.startswith(f"{head}!"):
+            name = name[len(head) + 1:]
+            break
+    return f"{own.replace('!', '_')}!{name.replace('!', '_') if name == payload else name}"
+
+
 def _under_data_dir(path: Path) -> bool:
     """True when `path` resolves inside $IRIS_DATA_DIR. Used to decide whether a path READ OUT OF
     case.json may be opened as-is; a stray or planted absolute path is resolved by basename instead."""
@@ -362,6 +380,9 @@ class Store:
         # with lines of decoded zip binary, reporting the source `enriched` afterwards. Absent means
         # the path IS the source; `source_bytes()` is the one place that has to know the difference.
         self.source_member: dict[str, str] = {}
+        # case.json entries whose file could not be read back on restore, kept word for word: written
+        # out again as they were, so the source comes back the day its file does
+        self.source_unread: dict[str, dict[str, Any]] = {}
         self.source_parsers: dict[str, BaseParser] = {}
         self.source_order: list[str] = []
         # sid -> 'case' | 'library'. A library source belongs to no case: it is parsed into the pool but
@@ -664,6 +685,7 @@ class Store:
             self.sources = {k: v for k, v in self.sources.items() if k in keep}
             self.source_paths = {k: v for k, v in self.source_paths.items() if k in keep}
             self.source_member = {k: v for k, v in self.source_member.items() if k in keep}
+            self.source_unread = {}
             self.source_parsers = {k: v for k, v in self.source_parsers.items() if k in keep}
             self.source_origin = {k: v for k, v in self.source_origin.items() if k in keep}
             self.source_library = {k: v for k, v in self.source_library.items() if k in keep}
@@ -960,6 +982,7 @@ class Store:
                     "charts": list(self.charts), "snapshot": snap,
                     "event_count": sum(self.sources[s].events for s in self.case_source_ids()),
                     "sources": [
+                        self.source_unread[sid] if sid in self.source_unread and not self.sources[sid].events else
                         {"id": sid, "file": self.sources[sid].file, "path": str(self.source_paths.get(sid, "")),
                          "events": self.sources[sid].events, "size": self.sources[sid].size,
                          "mapping": (list(self.source_parsers[sid].mapping)
@@ -973,7 +996,10 @@ class Store:
                          # it was parsed with — both must survive a restart or the same bytes would come
                          # back a second time (as a library source) with different event ids
                          "library": self.source_library.get(sid, ""),
-                         "idPrefix": self.source_prefix.get(sid, "")}
+                         "idPrefix": self.source_prefix.get(sid, ""),
+                         # `path` may be a whole archive: which file in it this source is, '' = the file itself
+                         "member": self.source_member.get(sid, ""),
+                         "error": self.sources[sid].error or ""}
                         # An archive we REFUSED to expand (password protected, bomb cap tripped) is a
                         # notice, not a source: persisting it would re-ingest the container as binary
                         # strings on the next restart. Library sources belong to no case and are
@@ -1051,6 +1077,7 @@ class Store:
                 pass
         restored = False
         # ONE detection pass and ONE index warm for the whole case, not one per file
+        opened: dict[str, Any] = {}
         with self.bulk_load():
             for src in meta.get("sources", []):
                 raw = str(src.get("path") or "")
@@ -1067,14 +1094,10 @@ class Store:
                     # holds "D:\...\uploads\x.log", and Path(...).name on Linux would return that whole string,
                     # so the same data dir bind-mounted into the container would restore zero sources.
                     name = raw.replace("\\", "/").rsplit("/", 1)[-1]
-                    cand = self.upload_dir / name if name else None
-                    if cand is None or not cand.is_file():
-                        continue
-                    path = cand
-                try:
-                    data = path.read_bytes()
-                except OSError:
-                    continue
+                    path = self.upload_dir / (name or _plain_name(str(src.get("file") or "-")))
+                    staged = config.LIBRARY_DIR / (Path(str(src.get("library") or "")).name or "-")
+                    if not path.is_file() and staged.is_file():
+                        path = staged         # attaching could not copy it, or the copy is gone
                 # Replay the id base this source was parsed with, so `e4` comes back as `e4`. Restore
                 # is sequential and holds no other writer, so setting the counter here is enough — the
                 # assignment itself takes the store lock a moment later.
@@ -1085,15 +1108,14 @@ class Store:
                 if id_base:
                     with self.lock:
                         self._event_seq = max(self._event_seq, id_base)
-                self.add_file(src["file"], data, background_ok=False, sid=src.get("id"), path=path,
-                              library_name=str(src.get("library") or ""), id_prefix=str(src.get("idPrefix") or ""))
-                del data  # the parsed events are the copy that matters; do not hold the raw bytes as well
-                if src.get("mapping"):
+                got = self._restore_source(src, path, opened)
+                if src.get("mapping") and got.id not in self.source_unread:
                     try:
                         self.remap_source(src["id"], src["mapping"], src.get("delimiter"))
                     except Exception:
                         pass
                 restored = True
+            opened.clear()
         with self.lock:
             self.case_set = OrderedDict()
             for raw in meta.get("case_set") or []:
@@ -1118,6 +1140,71 @@ class Store:
         self._reanchor_case_set()
         self.save_meta()
         return restored
+
+    def _restore_source(self, src: dict[str, Any], path: Path, opened: dict[str, Any]) -> Source:
+        """Put one case.json source back. What cannot be read becomes an ERROR source naming the file:
+        skipping it would drop it from case.json, and an archive's own bytes are never its log."""
+        sid = str(src.get("id") or "") or uuid.uuid4().hex[:8]
+        library = str(src.get("library") or "")
+        with self.lock:
+            here = self.sources.get(sid)
+            if here is not None:
+                # Its events are in the pool already: leaving this case put the file back in the library,
+                # with these same ids. Claim it, as attaching does; reading it again would list it twice.
+                self.source_origin[sid] = "case"
+                if path.is_file():
+                    self.source_paths[sid] = path
+                return here
+        kw = {"sid": sid, "path": path, "library_name": library}
+        try:
+            data, member, codec = self._saved_bytes(src, sid, path, opened)
+        except (OSError, LookupError, ValueError) as exc:
+            why = config.safe_os_error(exc) if isinstance(exc, OSError) else str(exc.args[0] if exc.args else exc)
+            why = why if why == src.get("error") else f"{src['file']}: {why}"
+            got = self._failed_source(filename=src["file"], message=why, size=int(src.get("size") or 0), **kw)
+        else:
+            got = self._add_member(src["file"], data, background_ok=False, member=member, stream_codec=codec,
+                                   id_prefix=str(src.get("idPrefix") or ""), **kw)
+        if got.state == "ERROR" and not got.events:
+            with self.lock:
+                self.source_unread[sid] = src
+        return got
+
+    def _saved_bytes(self, src: dict[str, Any], sid: str, path: Path,
+                     opened: dict[str, Any]) -> tuple[Optional[bytes], str, str]:
+        """(bytes, member, codec) of a case.json source; bytes None = stream the file at `path`.
+
+        `opened` keeps the last archive expanded, because its members come one after the other. A
+        case.json from before `member` was written is matched by name; the id settles a name that is in
+        the archive twice, since it was made from the member's position."""
+        library, member = str(src.get("library") or ""), src.get("member")
+        if not path.is_file():
+            raise LookupError("the original upload is no longer on disk, so its events could not be loaded.")
+        if library and sid == self._refusal_sid(library):
+            raise ValueError(src.get("error") or "part of this archive could not be opened when it was added.")
+        if member == "" or (member is None and not library):
+            big = path.stat().st_size > SYNC_LIMIT
+            return (None if big else path.read_bytes()), "", ""
+        if opened.get("path") != path:
+            opened.clear()
+            own = path.name.partition("_")[2] or path.name
+            expanded = archives.expand_path(own, path)
+            opened.update(path=path, rows=self._member_rows(own, expanded), errors=" ".join(expanded.errors))
+        rows = opened["rows"]
+        if len(rows) == 1 and (not rows[0][1] or rows[0][3]):
+            hits = [0]                    # no archive, or one compressed log: there is nothing to choose
+        elif member:
+            want = _plain_name(member.partition("!")[2])
+            hits = [i for i, r in enumerate(rows) if _plain_name(r[1].partition("!")[2]) == want]
+        else:
+            hits = [i for i, r in enumerate(rows) if _plain_name(r[0]) == _plain_name(src["file"])]
+        if len(hits) > 1:
+            hits = [i for i in hits if self._member_sid(library, i) == sid]
+        if len(hits) != 1:
+            raise LookupError(f"Iris could not tell which file in the archive {path.name} this source is, so "
+                              f"nothing was loaded for it. {opened['errors']}".rstrip())
+        _name, member, data, codec = rows[hits[0]]
+        return data, member, codec
 
     def _file_event_count(self, file: str) -> int:
         """Events currently in the pool from `file`. O(sources), never O(events)."""
@@ -1231,6 +1318,31 @@ class Store:
             return cls.library_sid(file_name)
         return uuid.uuid5(uuid.NAMESPACE_URL, f"iris-library/{file_name}#{index}").hex[:8]
 
+    @staticmethod
+    def _refusal_sid(file_name: str) -> str:
+        """Source id of the ERROR notice for what a staged container refused to give up."""
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"iris-library/{file_name}#error").hex[:8]
+
+    @staticmethod
+    def _member_rows(own: str, expanded: "archives.Expanded") -> list[tuple[str, str, Optional[bytes], str]]:
+        """(source name, member, bytes, codec) for each source a file becomes, in the order their ids are
+        numbered. Bytes None = read the file at its path, through `codec` when there is one; member '' =
+        the source is the file itself."""
+        if expanded.passthrough:
+            return [(own, "", None, "")]
+        if expanded.stream is not None:
+            inner, codec = expanded.stream
+            return [(inner, _member_ref(own, inner), None, codec)]
+        members = expanded.members
+        if expanded.errors:
+            # A container that could not be opened comes back as its own member; the refusal is reported
+            # instead. Everything else that came out is evidence.
+            members = [(n, b) for n, b in members if n != own]
+        if len(members) == 1 and members[0][0] == own:
+            ref = _member_ref(own, archives.transcode_member(expanded.codec)) if expanded.transcoded else ""
+            return [(own, ref, members[0][1], "")]
+        return [(n, _member_ref(own, n), b, "") for n, b in members]
+
     def _add_library_members(self, name: str, display: str, data: Optional[bytes],
                              background_ok: bool) -> list[Source]:
         """Parse a staged library file (expanding containers) into the pool as library-origin sources.
@@ -1249,70 +1361,20 @@ class Store:
             expanded = archives.expand_path(display or name, path)
         else:
             expanded = self.expand_upload_ex(display or name, data)
-        members = expanded.members
         own = display or name
-        if expanded.stream is not None:
-            # ONE compressed text payload, read as a stream rather than held decompressed. Same sid
-            # (index 0), same member provenance `<container>!<payload>`, same payload name as the bytes
-            # path gave it — so the same event ids, and phase 2 / the pool cache cannot tell them apart.
-            inner, codec = expanded.stream
-            sid = self._member_sid(name, 0)
-            with self.lock:
-                exists = sid in self.sources
-            if exists:
-                return []
-            src = self._add_member(inner, None, background_ok=background_ok, sid=sid, path=path,
-                                   origin="library", library_name=name, id_prefix=f"l{sid}",
-                                   member=f"{own}!{inner}", stream_codec=codec)
-            pool_store.save_manifest(name, [src.id],
-                                     [{"sid": src.id, "source": src.model_dump(), "member": f"{own}!{inner}"}]
-                                     if src.state == "ERROR" and not src.events else None)
-            return [src]
-        if expanded.errors:
-            # The container came back as its own member when it could not be opened; parsing that as
-            # binary strings on top of the ERROR notice would be noise. Everything ELSE that came out
-            # is real evidence and is ingested below — this used to `return []` on any error, so a zip
-            # with 200 good members and one `../` entry put NOTHING in the pool and the job reported
-            # `ready`, and a password-protected zip dropped here went silently "not parsed".
-            members = [(n, b) for n, b in members if n != own]
         out: list[Source] = []
-        if expanded.passthrough:
-            # not a container: this file IS the single source, and its bytes stay on disk
-            sid = self._member_sid(name, 0)
-            with self.lock:
-                exists = sid in self.sources
-            if exists:
-                return []
-            # via _add_member: a raise here (the sniff, the queueing, phase 1) is that FILE's error
-            # source, not an exception escaping the request with the row stuck at PARSING
-            src = self._add_member(own, None, background_ok=background_ok, sid=sid, path=path,
-                                   origin="library", library_name=name, id_prefix=f"l{sid}")
-            pool_store.save_manifest(name, [src.id])
-            return [src]
-        for i, (member_name, blob) in enumerate(members):
+        for i, (member_name, member, blob, codec) in enumerate(self._member_rows(own, expanded)):
             sid = self._member_sid(name, i)
             with self.lock:
                 if sid in self.sources:
                     continue
-            # A single member carrying the file's own name is the file itself (the byte path's way of
-            # saying "not a container"); anything else is a real member and records where it came from
-            # so `source_bytes` can read it back out of the container instead of re-reading the archive.
-            # The provenance ALWAYS carries the container: `_expand_single` names a decompressed .gz
-            # payload `auth.log` with no `!`, and `read_member` needs the `<container>!<payload>` shape.
-            is_self = len(members) == 1 and member_name == own
-            if is_self:
-                member = f"{own}!{archives.transcode_member(expanded.codec)}" if expanded.transcoded else ""
-            elif "!" in member_name:
-                member = member_name
-            else:
-                member = f"{own}!{member_name}"
             out.append(self._add_member(member_name, blob, background_ok=background_ok, sid=sid, path=path,
                                         origin="library", library_name=name, id_prefix=f"l{sid}",
-                                        member=member))
+                                        member=member, stream_codec=codec))
         if expanded.errors:
             # the refusal is a SOURCE, in state ERROR, naming the file the analyst uploaded — never a
             # silent skip (CLAUDE.md: a password-protected archive is reported, not skipped)
-            err_sid = uuid.uuid5(uuid.NAMESPACE_URL, f"iris-library/{name}#error").hex[:8]
+            err_sid = self._refusal_sid(name)
             with self.lock:
                 have = err_sid in self.sources
             if not have:
@@ -1827,19 +1889,22 @@ class Store:
         """Copy a case upload into `library/` so it can be detached, and register it.
 
         The name follows the staging convention `<8 hex>_<sanitized>` because `library_sid()` DERIVES the
-        source id from it — a random prefix here would give the file a different identity on every
-        restart. The bytes are copied rather than moved: the copy under `cases/<id>/uploads/` is removed
-        by detach_case_source once nothing reads it, and a failure part-way must never leave the case
-        pointing at a file that is no longer there.
+        source id from it. A source that came from the library gets its old name back (its staged copy
+        went when its case was deleted), and with it the ids it has now. The bytes are copied rather than
+        moved: the copy under `cases/<id>/uploads/` is removed by detach_case_source once nothing reads
+        it, and a failure part-way must never leave the case pointing at a file that is no longer there.
         """
         with self.lock:
             src = self.sources.get(sid)
             path = self.source_paths.get(sid)
+            member = self.source_member.get(sid, "")
+            name = self.source_library.get(sid, "")
         if src is None or path is None or not Path(path).is_file():
             return ""
-        original = Path(src.file).name or "upload.log"
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", original) or "upload.log"
-        name = f"{uuid.uuid4().hex[:8]}_{safe}"
+        # what is staged is the FILE, so a member's archive is what it is listed as
+        original = member.partition("!")[0] or src.file or "upload.log"
+        if not re.fullmatch(r"[0-9a-f]{8}_[A-Za-z0-9._-]+", name):
+            name = f"{uuid.uuid4().hex[:8]}_{_plain_name(original)}"
         config.LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
         target = config.LIBRARY_DIR / name
         try:
@@ -2028,8 +2093,9 @@ class Store:
         this an archive?" from a 64 KB head, so deciding that a 1.9 GB capture is not one costs 64 KB.
         """
         expanded = archives.expand_path(filename, staged)
-        if expanded.passthrough:
-            return [self.add_file(filename, None, path=staged)]
+        if expanded.passthrough or expanded.stream is not None:
+            (name, member, _none, codec), = self._member_rows(filename, expanded)
+            return [self.add_file(name, None, path=staged, member=member, stream_codec=codec)]
         members = expanded.members
         if expanded.errors:
             # A container we could not open comes back as itself; ingesting that as binary strings on
@@ -3636,6 +3702,7 @@ class Store:
                 self.source_parse_errors.pop(sid, None)
                 self.source_lost_citations.pop(sid, None)
                 self.source_member.pop(sid, None)
+                self.source_unread.pop(sid, None)
                 path = self.source_paths.pop(sid, None)
                 if path is not None:
                     paths.append(path)
