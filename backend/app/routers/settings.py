@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import ValidationError
 
-from ..config import SettingsError, public_settings, update_settings
+from ..config import SettingsError, public_settings, safe_os_error, update_settings
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -20,6 +20,8 @@ def get_settings_route() -> dict[str, Any]:
 def put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     try:
         return update_settings(body)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"settings were not saved: {safe_os_error(exc)}") from exc
     except SettingsError as exc:
         # 400, not 500: the value is the problem and the message names the fix. Nothing is written —
         # validate_base_url runs before the merged dict reaches the file.

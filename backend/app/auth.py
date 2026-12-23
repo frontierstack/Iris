@@ -57,6 +57,10 @@ class AuthError(ValueError):
     """A credential that cannot be accepted, with the reason the analyst needs to fix it."""
 
 
+DAMAGED_MESSAGE = ("the login file (auth.json in the data folder) cannot be read, so nobody can sign in. "
+                   "Restore it, or delete it to remove the login and set a new one.")
+
+
 # --- storage ----------------------------------------------------------------------------------
 def _path():
     return config.DATA_DIR / "auth.json"
@@ -78,18 +82,25 @@ def _read() -> dict[str, Any]:
     try:
         st = p.stat()
         key = (st.st_mtime, st.st_size)
-    except OSError:
+        cached = _cache
+        if (cached[0], cached[1]) == key:
+            return cached[2]
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a login file")
+    except FileNotFoundError:
         _cache = (-1.0, -1, {})
         return {}
-    if (_cache[0], _cache[1]) == key:
-        return _cache[2]
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        data = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        data = {}
+        # Only a MISSING file means "no login was set". One that is there and cannot be read keeps the
+        # door shut: reading it as empty let everybody in. Not memoised, so a repair works at once.
+        return _DAMAGED
     _cache = (key[0], key[1], data)
     return data
+
+
+# Counts as enabled and configured, and no credential can match it.
+_DAMAGED: dict[str, Any] = {"enabled": True, "password": {"damaged": "1"}, "pin": {"damaged": "1"}}
 
 
 def _write(data: dict[str, Any]) -> None:
@@ -165,17 +176,21 @@ def set_credentials(password: str, pin: str, enable: bool = True) -> dict[str, A
         raise AuthError("the PIN and the password must not be the same")
     _write({"enabled": bool(enable), "password": _record(password), "pin": _record(pin),
             "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    clear_sessions()          # whoever signed in with the old password has to know the new one
     return status()
 
 
-def set_enabled(on: bool) -> dict[str, Any]:
+def set_enabled(on: bool, keep: str = "") -> dict[str, Any]:
+    """Turn the gate on or off. `keep` is the caller's own session: turning it back on needs a signed-in
+    session, so ending the caller's when it goes off left no way to switch it on again."""
     d = _read()
+    if d is _DAMAGED:
+        raise AuthError(DAMAGED_MESSAGE)
     if on and not (d.get("password") and d.get("pin")):
         raise AuthError("set a password and a PIN before turning the login on")
-    d["enabled"] = bool(on)
-    _write(d)
+    _write({**d, "enabled": bool(on)})
     if not on:
-        clear_sessions()      # the gate is down; a stale session is meaningless either way
+        clear_sessions(keep=keep)
     return status()
 
 
@@ -189,16 +204,15 @@ def clear_credentials() -> dict[str, Any]:
 
 
 # --- login ------------------------------------------------------------------------------------
-def _lock_state(client: str) -> float:
-    """Seconds still to wait for this client, 0 when it may try."""
+def _begin_attempt(client: str) -> float:
+    """Count this attempt as failed BEFORE it is checked, or refuse it. Counting afterwards let any
+    number of guesses sent at the same moment through, because checking one takes a fraction of a second.
+    Returns the delay it earns if it does fail; success clears the count."""
     with _lock:
         fails, until = _failures.get(client, (0, 0.0))
-    return max(0.0, until - time.monotonic())
-
-
-def _note_failure(client: str) -> float:
-    with _lock:
-        fails, _ = _failures.get(client, (0, 0.0))
+        left = until - time.monotonic()
+        if left > 0:
+            raise AuthError(f"too many failed attempts — try again in {int(left) + 1}s")
         fails += 1
         wait = 0.0
         if fails >= LOCKOUT_AFTER:
@@ -217,17 +231,22 @@ def login(password: str, pin: str, client: str = "") -> str:
     """A session token, or raise AuthError. BOTH credentials are checked every time, and the same
     message comes back whichever one was wrong — telling an attacker which half they got right halves
     the work for free."""
-    wait = _lock_state(client)
-    if wait > 0:
-        raise AuthError(f"too many failed attempts — try again in {int(wait) + 1}s")
     d = _read()
-    ok_pw = _verify(password or "", d.get("password"))
-    ok_pin = _verify(pin or "", d.get("pin"))
+    if d is _DAMAGED:
+        raise AuthError(DAMAGED_MESSAGE)
+    wait = _begin_attempt(client)
+    # stripped exactly as set_credentials strips them, or a password set with a trailing space never works
+    ok_pw = _verify((password or "").strip(), d.get("password"))
+    ok_pin = _verify((pin or "").strip(), d.get("pin"))
     if not (ok_pw and ok_pin):
-        wait = _note_failure(client)
         msg = "the password or the PIN is wrong"
         raise AuthError(f"{msg} — too many attempts, locked for {int(wait)}s" if wait else msg)
     _note_success(client)
+    return open_session()
+
+
+def open_session() -> str:
+    """A new session for a caller who has just proved, or just chosen, both credentials."""
     token = secrets.token_urlsafe(32)
     with _lock:
         _sessions[token] = time.monotonic() + SESSION_TTL
@@ -253,9 +272,10 @@ def end_session(token: str) -> None:
         _sessions.pop(token, None)
 
 
-def clear_sessions() -> None:
+def clear_sessions(keep: str = "") -> None:
     with _lock:
-        _sessions.clear()
+        for t in [t for t in _sessions if not keep or t != keep]:
+            _sessions.pop(t, None)
 
 
 def _prune_locked() -> None:

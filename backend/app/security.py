@@ -48,7 +48,7 @@ import secrets
 from typing import Iterable, Optional
 
 from . import auth
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 # Methods that cannot change state. A cross-site GET is a CORS problem (finding 1), not a CSRF one.
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -177,8 +177,18 @@ def _token_presented(headers: dict[str, str], cookie_header: str) -> list[str]:
     for part in (cookie_header or "").split(";"):
         k, _, v = part.strip().partition("=")
         if k == COOKIE_NAME and v:
-            out.append(v.strip())
+            out += [v.strip(), unquote(v.strip())]
     return out
+
+
+def plant_token_cookie(presented: str, response) -> None:
+    """`/?token=...` signs the browser in. The value is percent-encoded: a base64 token holds '=' and '/',
+    which a cookie value may not, so the browser sent back something that never matched."""
+    token = auth_token()
+    # '+' in a query string means a space, and a base64 token is usually pasted as it is
+    if constant_eq(presented, token) or constant_eq(presented.replace(" ", "+"), token):
+        response.set_cookie(COOKIE_NAME, quote(token, safe=""), httponly=True, samesite="strict",
+                            path="/", max_age=30 * 24 * 3600)
 
 
 def token_matches(headers: dict[str, str], cookie_header: str, token: str) -> bool:

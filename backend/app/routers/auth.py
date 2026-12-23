@@ -102,8 +102,7 @@ def set_credentials(body: CredentialsBody, request: Request, response: Response)
         raise HTTPException(400, str(exc))
     # Sign the caller straight in. They just proved they know both secrets by choosing them, and
     # turning the gate on without a session would log the analyst out of the tab they are working in.
-    token = auth.login(body.password, body.pin, client=_client(request))
-    _set_cookie(response, token)
+    _set_cookie(response, auth.open_session())
     return {"ok": True, **st, "authenticated": True}
 
 
@@ -111,7 +110,8 @@ def set_credentials(body: CredentialsBody, request: Request, response: Response)
 def set_enabled(body: EnabledBody, request: Request) -> dict:
     _require_session(request)
     try:
-        return {"ok": True, **auth.set_enabled(body.enabled)}
+        mine = auth.session_from_cookie(request.headers.get("cookie", ""))
+        return {"ok": True, **auth.set_enabled(body.enabled, keep=mine)}
     except auth.AuthError as exc:
         raise HTTPException(400, str(exc))
 

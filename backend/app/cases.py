@@ -89,12 +89,48 @@ def next_id() -> str:
     return cid
 
 
+class CaseUnreadable(RuntimeError):
+    """case.json exists and could not be read. Answered as a 409 (see main.py); nothing was changed."""
+
+
+class CaseInUse(RuntimeError):
+    """A delete that could not move the case folder. Answered as a 409; the case is as it was."""
+
+
 def _read_meta(case_id: str) -> dict[str, Any]:
+    """case.json for DISPLAY: {} when it cannot be read. Never write back what this returns."""
     try:
-        data = json.loads(config.case_path(case_id).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        return _load_meta(case_id)
+    except CaseUnreadable:
         return {}
+
+
+def _load_meta(case_id: str) -> dict[str, Any]:
+    """case.json for a read-modify-write: {} only when there is no file. A damaged or locked file raises,
+    because saving over it would replace the analyst's notes and timeline with an empty case."""
+    return _load_meta_file(config.case_path(case_id), case_id)
+
+
+def _load_meta_file(path: Path, case_id: str) -> dict[str, Any]:
+    why = ""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.05)                # on Windows a writer's rename locks the file for a moment
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+            why = "it does not hold a case"
+            break
+        except FileNotFoundError:
+            return {}
+        except ValueError as exc:
+            why = f"it is damaged ({exc})"
+            break
+        except OSError as exc:
+            why = config.safe_os_error(exc)
+    raise CaseUnreadable(f"{path.name} of {case_id} could not be read: {why}. Nothing was changed. The file "
+                         f"and the case's uploads are still in the data folder under {path.parent.parent.name}/{path.parent.name}.")
 
 
 def _write_meta(case_id: str, meta: dict[str, Any]) -> None:
@@ -186,12 +222,21 @@ def startup() -> str:
         active = str(_read_index().get("active") or "")
         if migrated and (active not in ids or not active):
             active = migrated
-        if active not in ids:
-            if not ids:  # fresh install / everything deleted — stay empty until something is created
+        # A damaged case.json is never opened: the store would come up empty and its first save would
+        # replace the damaged file, which still holds most of what the analyst wrote.
+        usable = []
+        for i in ids:
+            try:
+                _load_meta(i)
+                usable.append(i)
+            except CaseUnreadable as exc:
+                print(f"[iris] WARNING: {exc}", flush=True)
+        if active not in usable:
+            if not usable:  # fresh install / everything deleted — stay empty until something is created
                 _go_pending(next_id())
                 STORE.load_library()  # analysis needs no case: the pool loads either way
                 return STORE.case_id
-            active = ids[-1]
+            active = usable[-1]
         config.case_dir(active).mkdir(parents=True, exist_ok=True)
         with STORE.lock:
             # restore() and restore_library() both APPEND, so the store must be empty first — otherwise
@@ -201,7 +246,11 @@ def startup() -> str:
             STORE.case_id = active
             STORE.pending = False
         _write_index(active)
-        STORE.restore(active)
+        try:
+            STORE.restore(active)
+        except Exception:  # noqa: BLE001 - a case that will not load must not take the rest of the pool with it
+            log.exception("case %s could not be loaded; starting with no case open", active)
+            _go_pending(next_id())      # half-loaded, its next save would overwrite case.json
         with STORE._detect_lock:
             STORE._run_detections()
         STORE.bump()
@@ -209,7 +258,7 @@ def startup() -> str:
         # A large library loads in a thread: this runs inside the FastAPI lifespan, so it must not block
         # the API from coming up (a 589 MB library kept /api/health unreachable for minutes).
         STORE.load_library()
-        return active
+        return STORE.case_id
 
 
 def _go_pending(cid: str) -> None:
@@ -244,25 +293,39 @@ def _n(v: object) -> int:
     return len(v) if isinstance(v, list) else 0
 
 
+def _last_saved(case_id: str) -> datetime:
+    """When case.json was last written. The active case was reported as updated NOW on every read."""
+    try:
+        return datetime.fromtimestamp(config.case_path(case_id).stat().st_mtime, UTC)
+    except OSError:
+        return datetime.now(UTC)
+
+
 def summary(case_id: str) -> CaseSummary:
     active = case_id == STORE.case_id
     if active:
+        saved = _last_saved(case_id)
         with STORE.lock:
             # the CASE's own sources/events — the library pool belongs to no case and must not inflate it
             src_ok = STORE.case_source_ids()
             return CaseSummary(id=case_id, name=STORE.name, analyst=STORE.analyst, createdAt=to_iso(STORE.created_at),
-                               updatedAt=to_iso(datetime.now(UTC)), sources=len(src_ok),
+                               updatedAt=to_iso(saved), sources=len(src_ok),
                                events=sum(STORE.sources[s].events for s in src_ok),
                                caseSet=len(STORE.case_set), noteCount=len(STORE.notes),
                                iocCount=len(STORE.manual_iocs), graphLinkCount=len(STORE.graph_links),
                                active=True, sizeBytes=_size_bytes(case_id))
-    meta = _read_meta(case_id)
+    unreadable = False
+    try:
+        meta = _load_meta(case_id)
+    except CaseUnreadable:
+        meta, unreadable = {}, True
     sources = meta.get("sources") or []
     events = meta.get("event_count")
     if not isinstance(events, int):
         events = sum(int(s.get("events", 0) or 0) for s in sources if isinstance(s, dict))
     created = _iso(meta.get("created_at"))
-    return CaseSummary(id=case_id, name=str(meta.get("name") or "Untitled case"), analyst=str(meta.get("analyst") or ""),
+    name = "Case file unreadable" if unreadable else str(meta.get("name") or "Untitled case")
+    return CaseSummary(id=case_id, name=name, analyst=str(meta.get("analyst") or ""),
                        createdAt=created, updatedAt=_iso(meta.get("updated_at"), datetime.fromisoformat(created.replace("Z", "+00:00"))),
                        sources=len(sources), events=int(events), caseSet=_case_set_count(meta),
                        noteCount=_n(meta.get("notes")), iocCount=_n(meta.get("manual_iocs")),
@@ -362,7 +425,16 @@ def activate(case_id: str) -> None:
     with _lock:
         if case_id not in case_ids():
             raise KeyError(case_id)
-        STORE.activate(case_id)
+        if case_id != STORE.case_id or STORE.pending:
+            _load_meta(case_id)     # raises CaseUnreadable: opening it would save an empty case over it
+        try:
+            STORE.activate(case_id)
+        except Exception as exc:
+            # Half-loaded, its next save would overwrite case.json. Close it instead.
+            log.exception("case %s could not be opened", case_id)
+            _go_pending(next_id())
+            raise CaseUnreadable(f"{case_id} could not be opened ({type(exc).__name__}: {exc}). "
+                                 f"Its files were not changed.") from exc
         _write_index(case_id)
 
 
@@ -379,7 +451,7 @@ def patch_case(case_id: str, name: Optional[str], analyst: Optional[str]) -> Cas
             return summary(case_id)
         if case_id not in case_ids():
             raise KeyError(case_id)
-        meta = _read_meta(case_id)
+        meta = _load_meta(case_id)
         if name is not None and name.strip():
             meta["name"] = name.strip()
         if analyst is not None and analyst.strip():
@@ -407,7 +479,7 @@ def _write_notes(case_id: str, notes: list[CaseNote]) -> None:
         return
     if case_id not in case_ids():
         raise KeyError(case_id)
-    meta = _read_meta(case_id)
+    meta = _load_meta(case_id)
     meta["notes"] = [n.model_dump() for n in notes]
     meta["updated_at"] = datetime.now(UTC).isoformat()
     meta.setdefault("case_id", case_id)
@@ -592,6 +664,10 @@ def _to_trash(case_id: str) -> bool:
                 break
             time.sleep(0.02)
 
+    if _open_elsewhere(src):
+        # Copying now would end with the case in the trash AND half of it still in cases/.
+        log.warning("case %s was not moved to the trash: a file in it is open (%s)", case_id, last)
+        return False
     try:
         shutil.copytree(src, dest, dirs_exist_ok=True)
     except OSError as exc:
@@ -610,26 +686,39 @@ def _to_trash(case_id: str) -> bool:
     return True
 
 
+def _open_elsewhere(root: Path) -> bool:
+    """Is a file under `root` impossible to delete right now? On Windows renaming a file onto itself needs
+    the same access a delete does; on Linux an open file never blocks one."""
+    for p in root.rglob("*"):
+        try:
+            if p.is_file():
+                os.replace(p, p)
+        except OSError:
+            return True
+    return False
+
+
+def _trash_entries() -> list[Path]:
+    """Trash folders, most recently DELETED first: `<case id>-<timestamp>` sorted by the timestamp. Sorting
+    on the whole name went by case id, so deleting an old case could prune it the moment it was deleted."""
+    try:
+        return sorted((p for p in config.TRASH_DIR.iterdir() if p.is_dir()),
+                      key=lambda p: (p.name.rpartition("-")[2], p.name), reverse=True)
+    except OSError:
+        return []
+
+
 def _prune_trash() -> None:
     """Keep only the most recent config.TRASH_KEEP entries. Trashed cases hold whole uploads, so this
     is what stops the safety net from growing without bound."""
-    try:
-        entries = sorted((p for p in config.TRASH_DIR.iterdir() if p.is_dir()),
-                         key=lambda p: p.name, reverse=True)
-    except OSError:
-        return
-    for old in entries[config.TRASH_KEEP:]:
+    for old in _trash_entries()[config.TRASH_KEEP:]:
         shutil.rmtree(old, ignore_errors=True)
 
 
 def list_trash() -> list[dict]:
     """Deleted cases still recoverable, newest first."""
     out: list[dict] = []
-    try:
-        entries = sorted((p for p in config.TRASH_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
-    except OSError:
-        return out
-    for p in entries:
+    for p in _trash_entries():
         cid, _, stamp = p.name.rpartition("-")
         meta: dict = {}
         try:
@@ -670,7 +759,11 @@ def restore_trash(entry: str) -> str:
         if cid in case_ids() or not _ID_RE.match(cid):
             cid = next_id()
         shutil.move(str(src), str(config.case_dir(cid)))
-        meta = _read_meta(cid)
+        try:
+            meta = _load_meta(cid)
+        except CaseUnreadable as exc:
+            log.warning("restored %s from the trash as it was: %s", cid, exc)
+            return cid
         meta["case_id"] = cid
         # paths inside case.json may point at the old folder; Store.restore resolves by basename
         _write_meta(cid, meta)
@@ -701,24 +794,30 @@ def _wait_for_store_lock_and_clear(timeout: float = 20.0) -> bool:
 ACTIVATE_AFTER_DELETE_WAIT = 3.0
 
 
-def _activate_quietly(case_id: str) -> None:
+def _activate_quietly(case_id: str, deleted: str) -> None:
     """Load a case in the background after a delete handed the active slot to it.
 
     Failure here must not resurrect the deleted case or leave the store pointing at nothing: the
     index already names this case, so the worst outcome is an empty active case that the next
     activate/restore fills in.
     """
+    still_ours = False
     try:
         with STORE.lock:
-            still_ours = STORE.case_id == case_id and not STORE.pending
+            # `deleted`: the store was too busy for delete_case to hand the slot over itself
+            still_ours = STORE.case_id in (case_id, deleted) and not STORE.pending
         if not still_ours:
             # Something newer already claimed the active slot — a create, an activate, another
             # delete. Restoring now would clear the pool under whatever is using it and put back a
             # case nobody asked for. Abandon: the current owner has already loaded what it needs.
             return
+        _load_meta(case_id)
         STORE.activate(case_id, save_current=False, force=True)
     except Exception:  # noqa: BLE001
         log.exception("case %s could not be activated after a delete", case_id)
+    finally:
+        if still_ours:
+            STORE._switching = False
 
 
 def delete_case(case_id: str) -> None:
@@ -741,51 +840,66 @@ def delete_case(case_id: str) -> None:
         # Windows reason (a directory cannot be renamed while a file inside it is open, and the parse
         # holds such a handle), so it is still done — but only when the rename actually fails, which
         # for a case whose uploads nothing is reading is never.
-        moved = _to_trash(case_id)
-        if not moved and was_active:
-            _wait_for_store_lock_and_clear()
+        #
+        # `_switching` stops every save until the replacement is loaded. Memory holds the deleted case,
+        # or nothing, until then, and a background pass saving "the active case" in between wrote that
+        # over the replacement's case.json.
+        handed_over = False
+        STORE._switching = STORE._switching or was_active
+        try:
             moved = _to_trash(case_id)
-        if moved:
+            if not moved and was_active:
+                _wait_for_store_lock_and_clear()
+                moved = _to_trash(case_id)
+                if not moved:
+                    STORE.activate(case_id, save_current=False, force=True)
+            if not moved:
+                raise CaseInUse(f"{case_id} was not deleted: something still has one of its files open. "
+                                f"The case is unchanged. Try again in a moment.")
             _prune_trash()
             _release_library_copies(case_id, moved_to=config.TRASH_DIR)
-        if not was_active:
-            return
-        remaining = case_ids()
-        if remaining:
-            def _updated(cid: str) -> str:
-                return _iso(_read_meta(cid).get("updated_at"), datetime.fromtimestamp(0, UTC))
-            target = max(remaining, key=lambda c: (_updated(c), c))
-            # The index moves NOW, so the delete is done as far as every screen is concerned. The
-            # RESTORE of the replacement case re-parses its uploads, which on a real case is seconds
-            # to minutes — and making the analyst wait for an unrelated case to load before their
-            # delete returns is how "I cannot delete this case" starts. Same rule as deleting a
-            # source: it is a click, not a job.
-            _write_index(target)
-            # Two field assignments; if the store is busy they are not worth queueing for, because the
-            # background activation sets them under the lock when it gets there and the INDEX on disk
-            # already names the target (which is what survives a restart).
-            quick = STORE.lock.acquire(timeout=0.5)
-            if quick:
-                try:
-                    STORE.case_id = target
-                    STORE.pending = False
-                finally:
-                    STORE.lock.release()
+            if not was_active:
+                return
+            remaining = [i for i in case_ids() if _read_meta(i)] or case_ids()
+            if remaining:
+                def _updated(cid: str) -> str:
+                    return _iso(_read_meta(cid).get("updated_at"), datetime.fromtimestamp(0, UTC))
+                target = max(remaining, key=lambda c: (_updated(c), c))
+                # The index moves NOW, so the delete is done as far as every screen is concerned. The
+                # RESTORE of the replacement case re-parses its uploads, which on a real case is seconds
+                # to minutes — and making the analyst wait for an unrelated case to load before their
+                # delete returns is how "I cannot delete this case" starts. Same rule as deleting a
+                # source: it is a click, not a job.
+                _write_index(target)
+                # Two field assignments; if the store is busy they are not worth queueing for, because the
+                # background activation sets them under the lock when it gets there and the INDEX on disk
+                # already names the target (which is what survives a restart).
+                quick = STORE.lock.acquire(timeout=0.5)
+                if quick:
+                    try:
+                        STORE.case_id = target
+                        STORE.pending = False
+                    finally:
+                        STORE.lock.release()
+                else:
+                    log.info("delete: store busy, the active case moves to %s in the background", target)
+                t = threading.Thread(target=_activate_quietly, args=(target, case_id), name="iris-case-activate",
+                                     daemon=True)
+                t.start()
+                handed_over = True
+                # A short join, not a fire-and-forget: a small case comes back in milliseconds and callers
+                # (and tests) reasonably expect it to be THERE when the delete returns. A big one blows
+                # through this and finishes behind the response — which is the case that made a delete
+                # look impossible.
+                # Wait for it only if the store was free a moment ago: on an idle workspace a small case
+                # is back in milliseconds and callers reasonably expect it. If the store is busy, the
+                # activation is queued behind the same lock, so waiting for it is waiting for nothing.
+                if quick:
+                    t.join(timeout=ACTIVATE_AFTER_DELETE_WAIT)
             else:
-                log.info("delete: store busy, the active case moves to %s in the background", target)
-            t = threading.Thread(target=_activate_quietly, args=(target,), name="iris-case-activate",
-                                 daemon=True)
-            t.start()
-            # A short join, not a fire-and-forget: a small case comes back in milliseconds and callers
-            # (and tests) reasonably expect it to be THERE when the delete returns. A big one blows
-            # through this and finishes behind the response — which is the case that made a delete
-            # look impossible.
-            # Wait for it only if the store was free a moment ago: on an idle workspace a small case
-            # is back in milliseconds and callers reasonably expect it. If the store is busy, the
-            # activation is queued behind the same lock, so waiting for it is waiting for nothing.
-            if quick:
-                t.join(timeout=ACTIVATE_AFTER_DELETE_WAIT)
-        else:
-            # Nothing left: do NOT invent a replacement case. Reserve an id and hold it pending, so the
-            # Cases page is genuinely empty until the analyst creates one or ingests something.
-            _go_pending(next_id())
+                # Nothing left: do NOT invent a replacement case. Reserve an id and hold it pending, so the
+                # Cases page is genuinely empty until the analyst creates one or ingests something.
+                _go_pending(next_id())
+        finally:
+            if was_active and not handed_over:
+                STORE._switching = False

@@ -7,9 +7,11 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
-from .correlate import clock, fmt_span
+import numpy as np
+
+from .correlate import analyze, clock
 from .models import Cluster, Event, Finding, IOC, IOCHit, Report, SEV_ORDER, max_sev
 from .normalize import AKIA_RE, KEYFP_RE, PATH_RE, is_public_ip
 from .store import Store
@@ -46,21 +48,50 @@ def _endpoint(host: str, port: Any) -> str:
     return f"[{h}]:{port}" if _ip_kind(h) == "ipv6" else f"{h}:{port}"
 
 
-def _summary(store: Store, clusters: list[Cluster], events: list[Event]) -> str:
+class CaseView(NamedTuple):
+    """What one report is about: the events in scope and the correlation run over exactly those."""
+    events: list[Event]
+    analysis: dict[str, Any]
+
+
+def case_view(store: Store, scope: str = "all") -> CaseView:
+    """The report's subject. scope=all means every event OF THE CASE — a report is case documentation,
+    so logs that are only staged in the library stay out of it, and out of the correlation behind it:
+    clusters taken from the whole workspace put findings about unrelated logs in the report."""
+    if scope == "case":
+        return CaseView(store.case_set_events(), store.analysis("case"))
+    with store.lock:
+        events, ts = store.events, store.ts
+        lib = {s for s in store.sources if store.source_origin.get(s, "case") == "library"}
+    if not lib:
+        return CaseView(events, store.analysis("all"))      # the case is the whole pool: use the cached one
+    keep = [i for i, e in enumerate(events) if e.sourceId not in lib]
+    mine = [events[i] for i in keep]
+    return CaseView(mine, analyze(mine, ts[np.asarray(keep, dtype=np.intp)]))
+
+
+def _when(first: str, last: str) -> str:
+    """"Between 09:00:01 and 09:14:02 UTC on 2026-01-05", with both dates when they differ."""
+    if first[:10] == last[:10]:
+        return f"Between {clock(first)} and {clock(last)} UTC on {first[:10]}"
+    return f"Between {first[:10]} {clock(first)} and {last[:10]} {clock(last)} UTC"
+
+
+def _summary(store: Store, view: CaseView) -> str:
+    events, clusters = view.events, view.analysis["clusters"]
     seeds = [e for e in events if e.detections]
     if not seeds:
         n = len(events)
         return (f"{n:,} events from {len(store.case_source_ids())} source(s) were normalized. No detection rules fired; "
                 "no correlated activity was identified in this dataset.")
-    seeds.sort(key=lambda e: e.ts)
-    first, last = seeds[0], seeds[-1]
-    day = first.ts[:10]
-    parts = [f"Between {clock(first.ts)} and {clock(last.ts)} UTC on {day}, "
-             f"{len(clusters)} correlated incident cluster(s) were identified across {len({e.source for e in seeds})} log source(s) "
+    stamps = sorted(e.ts for e in seeds if e.ts)
+    when = _when(stamps[0], stamps[-1]) if stamps else "With no usable timestamps"
+    parts = [f"{when}, "
+             f"{len(clusters)} correlated incident cluster(s) were identified across {len({e.sourceId for e in seeds})} log source(s) "
              f"({len(seeds)} detection-bearing events out of {len(events):,} normalized)."]
     for c in clusters:
         parts.append(f"{c.title} ({c.span}, {c.sev}): {c.why}")
-    top_entities = [e.name for e in store.analysis()["entities"][:5]]
+    top_entities = [e.name for e in view.analysis["entities"][:5]]
     if top_entities:
         parts.append("Key entities: " + ", ".join(top_entities) + ".")
     parts.append("Containment and credential rotation actions should be tracked against the curated case set.")
@@ -77,7 +108,7 @@ def _findings(clusters: list[Cluster], store: Store) -> list[Finding]:
             for d in e.detections:
                 if d.id not in rules:
                     rules.append(d.id)
-        evidence = "; ".join(f"{clock(e.ts)} {e.msg}" for e in evs[:5]) + ("; …" if len(evs) > 5 else "")
+        evidence = "; ".join(f"{e.ts or 'no timestamp'} {e.msg}" for e in evs[:5]) + ("; …" if len(evs) > 5 else "")
         body = f"{c.why} Rules: {', '.join(rules[:6])}. Sources: {' · '.join(c.sources)}."
         out.append(Finding(level=c.sev, title=c.title, body=body, evidence=evidence))
     out.sort(key=lambda f: -SEV_ORDER.get(f.level, 0))
@@ -108,6 +139,17 @@ def sample_hit(ioc: IOC, e: Event) -> None:
         ioc.hits.append(IOCHit(eventId=e.id, ts=e.ts, sourceId=e.sourceId, file=e.file))
 
 
+def note_seen(ioc: IOC, ts: str) -> None:
+    """Widen the indicator's first/last seen. An event with no timestamp says nothing about when:
+    "" sorts before every date, so it used to become firstSeen and take the indicator off the timeline."""
+    if not ts:
+        return
+    if not ioc.firstSeen or ts < ioc.firstSeen:
+        ioc.firstSeen = ts
+    if not ioc.lastSeen or ts > ioc.lastSeen:
+        ioc.lastSeen = ts
+
+
 def _iocs(events: list[Event]) -> list[IOC]:
     """Indicators plus every place they were seen, so the UI can link back to the log file."""
     idx: dict[tuple[str, str], IOC] = {}
@@ -117,15 +159,12 @@ def _iocs(events: list[Event]) -> list[IOC]:
             return
         ioc = idx.get((kind, value))
         if ioc is None:
-            ioc = IOC(kind=kind, value=value, firstSeen=e.ts, lastSeen=e.ts)
+            ioc = IOC(kind=kind, value=value)
             idx[(kind, value)] = ioc
         ioc.count += 1
         if e.file and e.file not in ioc.files:
             ioc.files.append(e.file)
-        if not ioc.firstSeen or e.ts < ioc.firstSeen:
-            ioc.firstSeen = e.ts
-        if not ioc.lastSeen or e.ts > ioc.lastSeen:
-            ioc.lastSeen = e.ts
+        note_seen(ioc, e.ts)
         sample_hit(ioc, e)
 
     seeds = [e for e in events if e.detections]
@@ -149,23 +188,33 @@ def _iocs(events: list[Event]) -> list[IOC]:
     return sorted(idx.values(), key=lambda i: (-i.count, i.kind, i.value))
 
 
-def build_report(store: Store, scope: str = "all") -> Report:
-    analysis = store.analysis(scope)
-    clusters: list[Cluster] = analysis["clusters"]
-    # scope=all means every event OF THIS CASE — a report is case documentation, so the case-less
-    # library pool is deliberately out of scope (see store.case_events)
-    events = store.case_set_events() if scope == "case" else store.case_events()
+def build_report(store: Store, scope: str = "all", view: Optional[CaseView] = None) -> Report:
+    from .routers.iocs import _all_iocs     # the merged list: extracted AND added by hand (it imports us)
+    view = view or case_view(store, scope)
     severity = "info"
-    for e in events:
+    for e in view.events:
         for d in e.detections:
             severity = max_sev(severity, d.level)
-    curated = [store.event(eid) for eid in store.case_set]
+    curated = [store.event(eid) for eid in list(store.case_set)]
     return Report(caseId=store.case_id, caseName=store.name, analyst=store.analyst, generatedAt=_now(),
-                  severity=severity, summary=_summary(store, clusters, events), findings=_findings(clusters, store),  # type: ignore[arg-type]
-                  caseSet=[p for p in curated if p is not None], iocs=_iocs(events), notes=store.notes)
+                  severity=severity, summary=_summary(store, view),  # type: ignore[arg-type]
+                  findings=_findings(view.analysis["clusters"], store),
+                  caseSet=[p for p in curated if p is not None], iocs=_all_iocs(scope, case_only=True),
+                  notes=list(store.notes))
 
 
 # ------------------------------------------------------------------ exports
+def _cell(v: Any) -> str:
+    """One Markdown table cell: a pipe or a line break in the evidence must not end the cell."""
+    return " ".join(str(v if v is not None else "").split()).replace("|", "\\|")
+
+
+def _code_cell(v: Any) -> str:
+    """The same as a code span. A value holding a backtick needs a longer fence."""
+    s = _cell(v)
+    return f"`` {s} ``" if "`" in s else f"`{s}`"
+
+
 def export_markdown(rep: Report) -> str:
     lines = [f"# {rep.caseName}", "", f"- Case: {rep.caseId}", f"- Analyst: {rep.analyst}", f"- Generated: {rep.generatedAt}",
              f"- Severity: **{rep.severity.upper()}**", "", "## Summary", "", rep.summary, "", "## Findings", ""]
@@ -178,9 +227,8 @@ def export_markdown(rep: Report) -> str:
         # several files share. Naming it as the reference points at nothing.
         lines += ["| ts | file | host | user | sev | labels | message |", "|---|---|---|---|---|---|---|"]
         for e in rep.caseSet:
-            labels = ", ".join(e.labels) if e.labels else ""
-            lines.append(f"| {e.ts} | {e.file or e.source} | {e.host} | {e.user} | {e.sev} | {labels} | "
-                         f"{e.msg.replace('|', '/')} |")
+            row = (e.ts, e.file or e.source, e.host, e.user, e.sev, ", ".join(e.labels or []), e.msg)
+            lines.append("| " + " | ".join(_cell(x) for x in row) + " |")
     else:
         lines.append("_none_")
     lines += ["", "## Investigation notes", ""]
@@ -197,10 +245,25 @@ def export_markdown(rep: Report) -> str:
     if rep.iocs:
         lines += ["| kind | value | seen | log files | first | last |", "|---|---|---|---|---|---|"]
         for i in rep.iocs:
-            lines.append(f"| {i.kind} | `{i.value}` | {i.count} | {' · '.join(i.files) or '—'} | {i.firstSeen or '—'} | {i.lastSeen or '—'} |")
+            row = (i.count, " · ".join(i.files) or "—", i.firstSeen or "—", i.lastSeen or "—")
+            lines.append(f"| {_cell(i.kind)} | {_code_cell(i.value)} | " + " | ".join(_cell(x) for x in row) + " |")
     else:
         lines.append("_none_")
     return "\n".join(lines) + "\n"
+
+
+def _q(v: str) -> str:
+    """A STIX pattern string literal. Backslash is its escape character, so a Windows path needs both."""
+    return "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _stix_path(v: str) -> str:
+    """Name and folder of a POSIX or Windows path; a bare file name has no folder to assert."""
+    cut = max(v.rfind("/"), v.rfind("\\"))
+    name = v[cut + 1:]
+    if cut < 0 or not name:
+        return f"[file:name = {_q(v)}]"
+    return f"[file:name = {_q(name)} AND directory:path = {_q(v[:cut] or v[0])}]"
 
 
 def _stix_endpoint(v: str) -> str:
@@ -212,14 +275,14 @@ def _stix_endpoint(v: str) -> str:
     host, _, port = v.rpartition(":")
     host = host.strip("[]")
     if not host or not port.isdigit():
-        return f"[network-traffic:dst_ref.value = '{v}']"
-    return f"[{_ip_kind(host)}-addr:value = '{host}' AND network-traffic:dst_port = {port}]"
+        return f"[network-traffic:dst_ref.value = {_q(v)}]"
+    return f"[{_ip_kind(host)}-addr:value = {_q(host)} AND network-traffic:dst_port = {port}]"
 
 
 def _stix_hash(v: str) -> str:
     """Name the algorithm from the digest length — a STIX hash pattern has to say which one it is."""
     algo = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}.get(len(v.strip()), "SHA-256")
-    return f"[file:hashes.'{algo}' = '{v}']"
+    return f"[file:hashes.'{algo}' = {_q(v)}]"
 
 
 # EVERY kind `add_ioc` offers needs an entry. `export_stix` skips an indicator it has no pattern for,
@@ -227,16 +290,16 @@ def _stix_hash(v: str) -> str:
 # nothing saying it had — the silent-omission bug, in the one artefact that leaves this machine.
 # Only "other" is legitimately absent: it names no STIX type, so there is nothing to assert about it.
 _STIX_PATTERN = {
-    "ipv4": lambda v: f"[ipv4-addr:value = '{v}']",
-    "ipv6": lambda v: f"[ipv6-addr:value = '{v}']",
-    "domain": lambda v: f"[domain-name:value = '{v}']",
-    "url": lambda v: f"[url:value = '{v}']",
-    "email": lambda v: f"[email-addr:value = '{v}']",
+    "ipv4": lambda v: f"[ipv4-addr:value = {_q(v)}]",
+    "ipv6": lambda v: f"[ipv6-addr:value = {_q(v)}]",
+    "domain": lambda v: f"[domain-name:value = {_q(v)}]",
+    "url": lambda v: f"[url:value = {_q(v)}]",
+    "email": lambda v: f"[email-addr:value = {_q(v)}]",
     "file-hash": _stix_hash,
-    "aws-access-key": lambda v: f"[user-account:user_id = '{v}' AND user-account:account_type = 'aws-access-key']",
-    "ssh-key-fingerprint": lambda v: f"[x-ssh-key:fingerprint = '{v}']",
-    "file-path": lambda v: f"[file:name = '{v.split('/')[-1]}' AND directory:path = '{v.rsplit('/', 1)[0] or '/'}']",
-    "user-agent": lambda v: f"[network-traffic:extensions.'http-request-ext'.request_header.'User-Agent' = '{v}']",
+    "aws-access-key": lambda v: f"[user-account:user_id = {_q(v)} AND user-account:account_type = 'aws-access-key']",
+    "ssh-key-fingerprint": lambda v: f"[x-ssh-key:fingerprint = {_q(v)}]",
+    "file-path": _stix_path,
+    "user-agent": lambda v: f"[network-traffic:extensions.'http-request-ext'.request_header.'User-Agent' = {_q(v)}]",
     "dst-endpoint": _stix_endpoint,
 }
 
@@ -258,12 +321,15 @@ def export_stix(rep: Report) -> dict[str, Any]:
         objects.append({
             "type": "indicator", "spec_version": "2.1", "id": iid, "created": now, "modified": now, "created_by_ref": identity_id,
             "name": f"{ioc.kind}: {ioc.value}", "indicator_types": ["malicious-activity"],
-            "pattern": pat(ioc.value.replace("'", "\\'")), "pattern_type": "stix", "valid_from": now,
+            "pattern": pat(ioc.value), "pattern_type": "stix", "valid_from": now,
             "labels": [ioc.kind, rep.severity],
         })
         report_refs.append(iid)
     for f in rep.findings:
-        sid = f"attack-pattern--{uuid.uuid5(ns, f.title)}"
+        # the body too: two clusters often share a title, and one id for both drops one on import
+        sid = f"attack-pattern--{uuid.uuid5(ns, chr(10).join((f.title, f.body, f.evidence)))}"
+        if sid in report_refs:
+            continue
         objects.append({"type": "attack-pattern", "spec_version": "2.1", "id": sid, "created": now, "modified": now,
                         "created_by_ref": identity_id, "name": f.title, "description": f.body,
                         "labels": [f.level]})
@@ -395,29 +461,39 @@ def _empty(text: str, st: dict[str, Any]) -> Any:
     return Paragraph(_esc(text), st["empty"])
 
 
-def _pdf_facts(store: Optional[Store], rep: Report, scope: str) -> dict[str, Any]:
+def _case_graph(store: Store, scope: str) -> Any:
+    """The entity graph of the report's own events. The workspace graph would rank and count entities
+    from logs outside the case; the per-source partials it was built from make this one cheap."""
+    lib = {s for s in store.sources if store.source_origin.get(s, "case") == "library"}
+    if scope == "case" or not lib:
+        return store.graph_v2(scope)
+    from . import graph_store
+    from .graph import GraphBuilder
+    with store.lock:
+        events, index = store.events, store.event_index
+    groups, sigs = store._graph_groups(events)
+    return GraphBuilder(events, groups=[g for g in groups if g[0] not in lib], sigs=sigs, index=index,
+                        cache=graph_store.PARTS)
+
+
+def _pdf_facts(store: Optional[Store], view: Optional[CaseView], scope: str) -> dict[str, Any]:
     """Everything the PDF shows beyond the Report model — sources, clusters, detections, graph."""
     facts: dict[str, Any] = {"sources": [], "clusters": [], "events": [], "detections": [], "nodes": [], "edges": [],
                              "eventCount": 0, "range": None}
     if store is None:
         return facts
+    view = view or case_view(store, scope)
     try:
         # the report documents the CASE, so it lists the case's own sources — files staged in the library
         # belong to no case and have no place in its evidence trail
         facts["sources"] = [store.sources[s] for s in store.case_source_ids()]
     except Exception:
         facts["sources"] = list(getattr(store, "sources", {}).values())
-    try:
-        events = store.case_set_events() if scope == "case" else store.case_events()
-    except Exception:
-        events = []
+    events = view.events
     facts["eventCount"] = len(events)
-    stamps = sorted(e.ts for e in events if e.ts)
-    facts["range"] = (stamps[0], stamps[-1]) if stamps else None
-    try:
-        facts["clusters"] = store.analysis(scope)["clusters"]
-    except Exception:
-        facts["clusters"] = []
+    first = min((e.ts for e in events if e.ts), default="")
+    facts["range"] = (first, max(e.ts for e in events if e.ts)) if first else None
+    facts["clusters"] = view.analysis["clusters"]
     seeds = sorted((e for e in events if e.detections), key=lambda e: e.ts)
     facts["events"] = seeds
     tally: dict[str, dict[str, Any]] = {}
@@ -428,8 +504,7 @@ def _pdf_facts(store: Optional[Store], rep: Report, scope: str) -> dict[str, Any
             row["level"] = max_sev(row["level"], d.level)
     facts["detections"] = sorted(tally.values(), key=lambda r: (-SEV_ORDER.get(r["level"], 0), -r["count"], r["id"]))
     try:
-        gb = store.graph_v2(scope)
-        nodes, edges, _stats = gb.select(limit=40)
+        nodes, edges, _stats = _case_graph(store, scope).select(limit=40)
         facts["nodes"], facts["edges"] = nodes, edges
     except Exception:
         facts["nodes"], facts["edges"] = [], []
@@ -473,13 +548,12 @@ if PDF_AVAILABLE:
 
 
 def export_pdf(rep: Report, store: Optional[Store] = None, scope: str = "all",
-               iocs: Optional[list[IOC]] = None) -> bytes:
+               view: Optional[CaseView] = None) -> bytes:
     """Render the full case as a paginated, print-ready PDF (title page + one section per topic)."""
     if not PDF_AVAILABLE:
         raise PdfUnavailable(PDF_IMPORT_ERROR or "reportlab is not installed")
     st = _pdf_styles()
-    facts = _pdf_facts(store, rep, scope)
-    ioc_list = iocs if iocs is not None else rep.iocs
+    facts = _pdf_facts(store, view, scope)
     buf = io.BytesIO()
     footer = f"{rep.caseName or 'Untitled case'} · case {rep.caseId} · generated {rep.generatedAt}"
 
@@ -496,7 +570,7 @@ def export_pdf(rep: Report, store: Optional[Store] = None, scope: str = "all",
     flow += _pdf_sources(facts, st)
     flow += _pdf_timeline(facts, st)
     flow += _pdf_findings(rep, facts, st)
-    flow += _pdf_iocs(ioc_list, st)
+    flow += _pdf_iocs(rep.iocs, st)
     flow += _pdf_graph(facts, st)
     flow += _pdf_notes(rep, st)
     flow += _pdf_case_set(rep, st)
@@ -510,6 +584,10 @@ _SECTIONS = ["Case overview", "Ingested sources", "Timeline of key events", "Det
              "Indicators of compromise", "Entity graph highlights", "Analyst notes", "Case set — curated evidence"]
 
 
+def _scope_words(scope: str) -> str:
+    return "curated case set only" if scope == "case" else "every event in the case"
+
+
 def _pdf_title_page(rep: Report, facts: dict[str, Any], st: dict[str, Any], scope: str) -> list[Any]:
     sev = rep.severity or "info"
     meta = [
@@ -517,7 +595,7 @@ def _pdf_title_page(rep: Report, facts: dict[str, Any], st: dict[str, Any], scop
         ["Case id", rep.caseId or "—"],
         ["Analyst", rep.analyst or "—"],
         ["Generated (UTC)", rep.generatedAt or _now()],
-        ["Report scope", "curated case set only" if scope == "case" else "every ingested event"],
+        ["Report scope", _scope_words(scope)],
         ["Highest severity", Paragraph(f'<font color="{_SEV_HEX.get(sev, _MUTED)}"><b>{_esc(sev.upper())}</b></font>', st["cell"])],
     ]
     rng = facts.get("range")
@@ -563,7 +641,7 @@ def _pdf_overview(rep: Report, facts: dict[str, Any], st: dict[str, Any], scope:
         ["Indicators", str(len(rep.iocs))],
         ["Case-set events", str(len(rep.caseSet))],
         ["Analyst notes", str(len(rep.notes))],
-        ["Scope", "curated case set only" if scope == "case" else "every ingested event"],
+        ["Scope", _scope_words(scope)],
     ]
     flow.append(_table(counts, [2.2 * inch, _CONTENT_W - 2.2 * inch], st))
     return flow

@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +77,7 @@ def case_path(case_id: str) -> Path:
     return CASES_DIR / _checked(case_id) / "case.json"
 
 _lock = threading.Lock()
+_update_lock = threading.Lock()
 _settings: Settings | None = None
 
 
@@ -148,6 +151,48 @@ def migrate_settings_dict(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _write_settings(s: Settings) -> None:
+    """Whole file or nothing: a crash or a full disk half way through must not cost the API key."""
+    tmp = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(s.model_dump(), indent=2), encoding="utf-8")
+        for attempt in range(20):
+            try:
+                os.replace(tmp, SETTINGS_PATH)
+                return
+            except PermissionError:         # Windows: somebody is reading the file this instant
+                if attempt == 19:
+                    raise
+                time.sleep(0.02)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_settings() -> Settings:
+    """settings.json, or defaults with a warning when it is damaged. The damaged file is kept beside the
+    new one: the next save would otherwise replace the API key and the MCP token with nothing."""
+    why = ""
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.05)
+        try:
+            return Settings.model_validate(migrate_settings_dict(json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))))
+        except OSError as exc:
+            why = str(exc)
+        except Exception as exc:  # noqa: BLE001 - not JSON, or not settings
+            why = f"{type(exc).__name__}: {str(exc)[:200]}"
+            break
+    kept = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.unreadable-{time.strftime('%Y%m%dT%H%M%S')}")
+    try:
+        shutil.copyfile(SETTINGS_PATH, kept)
+        why += f" - a copy was kept as {kept.name}"
+    except OSError:
+        pass
+    print(f"[iris] WARNING: settings.json could not be read, using the defaults: {why}", flush=True)
+    return Settings()
+
+
 def load_settings() -> Settings:
     global _settings
     with _lock:
@@ -157,18 +202,14 @@ def load_settings() -> Settings:
         s = Settings()
         have_file = SETTINGS_PATH.exists()
         if have_file:
-            try:
-                data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-                s = Settings.model_validate(migrate_settings_dict(data))
-            except Exception:
-                s = Settings()
+            s = _read_settings()
         force_env = os.environ.get("IRIS_ENV_OVERRIDES", "").lower() in ("1", "true", "yes")
         if not have_file or force_env:
             s = _apply_env(s)
         _settings = s
         if not have_file:
             try:  # materialize the file so the volume always carries the effective settings
-                SETTINGS_PATH.write_text(json.dumps(s.model_dump(), indent=2), encoding="utf-8")
+                _write_settings(s)
             except OSError:
                 pass
         return _settings
@@ -178,10 +219,11 @@ def reset_settings() -> Settings:
     """Delete settings.json and reload defaults (env overrides still apply)."""
     global _settings
     with _lock:
-        try:
-            SETTINGS_PATH.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for p in (SETTINGS_PATH, *DATA_DIR.glob(f"{SETTINGS_PATH.name}.unreadable-*")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
         _settings = None
     return load_settings()
 
@@ -193,7 +235,7 @@ def get_settings() -> Settings:
 def mask_key(key: str) -> str:
     if not key:
         return ""
-    return "••••" + key[-4:]
+    return "••••" + (key[-4:] if len(key) >= 12 else "")    # the last 4 of a short one is most of it
 
 
 def is_masked(value: str) -> bool:
@@ -246,6 +288,12 @@ def validate_base_url(value: str) -> str:
 
 def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     """Merge a partial settings dict; masked/empty apiKey leaves the stored key intact."""
+    with _update_lock:      # read, merge and write as one step, or two saves at once lose one of them
+        _merge_settings(patch)
+    return public_settings()
+
+
+def _merge_settings(patch: dict[str, Any]) -> None:
     global _settings
     s = get_settings()
     current = s.model_dump()
@@ -274,10 +322,9 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             current[key] = value
     new = Settings.model_validate(current)
     with _lock:
-        _settings = new
         _ensure_dirs()
-        SETTINGS_PATH.write_text(json.dumps(new.model_dump(), indent=2), encoding="utf-8")
-    return public_settings()
+        _write_settings(new)
+        _settings = new
 
 
 def safe_os_error(exc: BaseException) -> str:

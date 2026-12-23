@@ -8,10 +8,10 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..models import CaseSetEntry, CaseSetResponse
-from ..store import STORE
+from ..store import STORE, _clean_labels
 
 router = APIRouter(prefix="/case-set", tags=["case-set"])
 
@@ -79,8 +79,15 @@ def delete_event_link(link_id: str) -> dict:
     return {"ok": True}
 
 
+def _need_case() -> None:
+    """With no case there is nowhere to save an entry: it answered 200 and was gone once a case opened."""
+    if STORE.pending:
+        raise HTTPException(409, "no active case — create one first, the timeline is saved on a case")
+
+
 @router.post("/{eid}", response_model=CaseSetEntry)
 def add(eid: str, body: Optional[CaseSetBody] = None) -> CaseSetEntry:
+    _need_case()
     b = body or CaseSetBody()
     entry = STORE.add_to_case(eid, b.labels, b.note)
     if entry is None:
@@ -93,25 +100,38 @@ def update(eid: str, body: CaseSetBody) -> CaseSetEntry:
     if eid not in STORE.case_set:
         raise HTTPException(404, "event is not in the case set")
     entry = STORE.add_to_case(eid, body.labels, body.note)  # add_to_case is an upsert
-    if entry is None:
-        raise HTTPException(404, "event not found in the active case")
+    if entry is not None:
+        return entry
+    # The entry is on the case but its event is not in the pool (its file is not loaded). It is kept and
+    # shown, so its note and labels stay editable.
+    with STORE.lock:
+        cur = STORE.case_set.get(eid)
+        if cur is None:
+            raise HTTPException(404, "event is not in the case set")
+        entry = cur.model_copy(update={"labels": cur.labels if body.labels is None else _clean_labels(body.labels),
+                                       "note": cur.note if body.note is None else body.note})
+        STORE.case_set[eid] = entry
+        STORE.case_set_rev += 1
+    STORE.save_meta()
     return entry
 
 
 class SourceAddBody(BaseModel):
     labels: Optional[list[str]] = None
-    limit: int = 5000  # a guard: whole-file adds can be enormous, and the case set is meant to be curated
+    # a guard: whole-file adds can be enormous, and the case set is meant to be curated
+    limit: int = Field(5000, ge=1)
 
 
 @router.post("/source/{sid}")
 def add_source(sid: str, body: Optional[SourceAddBody] = None) -> dict:
     """Add every event of one log file to the case set (the + on a Sources row)."""
+    _need_case()
     b = body or SourceAddBody()
     with STORE.lock:
-        src = STORE.sources.get(sid)
-        if src is None:
-            raise HTTPException(404, "source not found")
-        ids = [e.id for e in STORE.events if e.sourceId == sid]
+        src, events = STORE.sources.get(sid), STORE.events
+    if src is None:
+        raise HTTPException(404, "source not found")
+    ids = [e.id for e in events if e.sourceId == sid]   # a walk of the pool: never under the lock
     labels = b.labels if b.labels is not None else [src.file]
     truncated = len(ids) > b.limit
     # ONE case.json write for the whole file: save_meta() re-serializes the entire case set + sources,

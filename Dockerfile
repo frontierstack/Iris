@@ -44,12 +44,14 @@ RUN apt-get update && \
       apt-get install -y --no-install-recommends python3 python3-pip python3-venv; fi && \
     apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && \
     rm -rf /var/lib/apt/lists/* && \
-    ln -sf "$(command -v python3)" /usr/local/bin/python || true
+    { ln -sf "$(command -v python3)" /usr/local/bin/python || true; }
 
 WORKDIR /app
 COPY backend/requirements.txt backend/requirements-gpu.txt backend/requirements-gpu-cuda11.txt ./backend/
-RUN python3 -m pip install --break-system-packages --upgrade pip 2>/dev/null || python3 -m pip install --upgrade pip; \
-    python3 -m pip install --break-system-packages -r backend/requirements.txt 2>/dev/null || python3 -m pip install -r backend/requirements.txt; \
+# Joined with && so that a failed install fails the build. With `;` it built an image without its
+# packages, and the container then restarted for ever on ModuleNotFoundError.
+RUN { python3 -m pip install --break-system-packages --upgrade pip 2>/dev/null || python3 -m pip install --upgrade pip || true; } && \
+    { python3 -m pip install --break-system-packages -r backend/requirements.txt 2>/dev/null || python3 -m pip install -r backend/requirements.txt; } && \
     if [ "$WITH_GPU" = "1" ]; then \
       echo "installing GPU wheels from backend/${GPU_REQUIREMENTS}"; \
       python3 -m pip install --break-system-packages -r "backend/${GPU_REQUIREMENTS}" 2>/dev/null || python3 -m pip install -r "backend/${GPU_REQUIREMENTS}"; \

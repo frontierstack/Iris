@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from typing import Any
 
 from fastapi.staticfiles import StaticFiles
@@ -17,7 +17,8 @@ from . import compute, metrics
 # A native crash (cupy, sqlite3, a parser C extension) kills the process with SIGSEGV and, without this,
 # leaves no trace of where. Three exit-139s during library loads were invisible until it was on.
 faulthandler.enable(all_threads=True)
-from . import security
+from . import cases as case_store
+from . import security, uploads
 from .config import VERSION, load_settings
 from .routers import (admin, ai, anomalies, attachments, auth as auth_router, case, case_set, cases, charts as charts_router, compute as compute_router, events, exclusions as exclusions_router, graph, iocs, jobs, library, mcp, parsers,
                       report, rules, settings, sources, timeline)
@@ -42,6 +43,7 @@ async def lifespan(_: FastAPI):
         # re-packing 11 M events (165 s, during which every query takes the 35-45 s scan path).
         STORE.install_index_signature_provider()
         _cases.startup()
+        uploads.sweep()
         # Upload/parse jobs outlive the request that started them, so a restart can leave one claiming to
         # be running forever. Reconcile AFTER the case is restored: jobs whose sources came back complete
         # resolve normally, the rest are marked interrupted. See app/jobs.py.
@@ -109,6 +111,13 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Iris", version=VERSION, lifespan=lifespan)
+
+
+@app.exception_handler(case_store.CaseUnreadable)
+@app.exception_handler(case_store.CaseInUse)
+async def _case_conflict(_: Request, exc: Exception) -> JSONResponse:
+    """A case that could not be opened, changed or deleted, and was therefore left exactly as it was."""
+    return JSONResponse({"detail": str(exc)}, status_code=409)
 
 
 # Formats that are ALREADY compressed, so gzip is pure loss. Measured on this bundle's own
@@ -262,8 +271,5 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         # this — same-origin fetch/XHR send the cookie on their own. HttpOnly so a script cannot read
         # it back out; SameSite=strict so it is never attached to a cross-site request, which is what
         # keeps the cookie from re-opening the CSRF hole the Origin check just closed.
-        token = security.auth_token()
-        if security.constant_eq(request.query_params.get("token", ""), token):
-            response.set_cookie(security.COOKIE_NAME, token, httponly=True, samesite="strict",
-                                path="/", max_age=30 * 24 * 3600)
+        security.plant_token_cookie(request.query_params.get("token", ""), response)
         return response
