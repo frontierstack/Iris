@@ -496,6 +496,8 @@ class Store:
         # sid -> the number its first event id was assigned from. See `_assign_ids`; persisted so a
         # reload reproduces the ids a case set already cites.
         self.source_id_base: dict[str, int] = {}
+        # sid -> the highest number ever given to a line of this library source; see `_hand_back_ids`
+        self._id_top: dict[str, int] = {}
         self._library_loading = self._library_again = False      # see load_library
         self._remapping: dict[str, tuple[list[str], list[Optional[str]]]] = {}   # ids and lines before a remap
         # >0 while a BULK load (restore / library restore) is running: per-source detection re-runs and
@@ -722,7 +724,10 @@ class Store:
             # rolling merge - see search.note_append.
             self._append_hint = None
             events, ts, index = self._pool_now()
-            self.events, self.ts, self.event_index, _ = pool.remove(events, ts, index, set(index.sids) - keep)
+            events, ts, index, _ = pool.remove(events, ts, index, set(index.sids) - keep)
+            for sid in keep - self.source_prefix.keys():
+                events, index = self._as_library_ids(sid, events, index)
+            self.events, self.ts, self.event_index = events, ts, index
             self.case_set = OrderedDict()
             self.notes: list[CaseNote] = []
             self.summary = ""
@@ -743,6 +748,25 @@ class Store:
             self.charts = []
             self._event_seq = 0
             self.source_id_base = {}
+
+    def _as_library_ids(self, sid: str, events: list[Event], index: pool.IdIndex) -> tuple[list[Event], pool.IdIndex]:
+        """(events, index) with a source taken out of a case numbered as a library file. Its `e` ids are the
+        closing case's, and the next case counts from its own start."""
+        rows = index.rows([sid]).tolist()
+        name = self.source_library.get(sid, "")
+        prefix = f"l{sid if self.source_member.get(sid) or not name else Store.library_sid(name)}"
+        base = self.source_id_base.get(sid, 0)
+        self.source_prefix[sid] = prefix
+        if not rows:
+            return events, index
+        events = list(events)
+        top = 0
+        for i in rows:
+            n = int(events[i].id[1:], 16) - base
+            events[i] = events[i].model_copy(update={"id": f"{prefix}{n:x}"})
+            top = max(top, n)
+        self._id_top[sid] = top
+        return events, pool.IdIndex.build(events)
 
     def clear_all(self, reset_settings: bool = False) -> dict[str, int]:
         """Wipe the whole WORKSPACE — disk AND memory — and hand back a reserved (pending) case id.
@@ -1019,6 +1043,8 @@ class Store:
                     "graph_nodes": list(self.graph_nodes), "event_links": list(self.event_links),
                     "charts": list(self.charts), "snapshot": snap,
                     "event_count": sum(self.sources[s].events for s in self.case_source_ids()),
+                    # no id up to here may name another line, even once the file that had it is deleted
+                    "eventSeq": self._event_seq,
                     "sources": [
                         self.source_unread[sid] if sid in self.source_unread and not self.sources[sid].events else
                         {"id": sid, "file": self.sources[sid].file, "path": str(self.source_paths.get(sid, "")),
@@ -1124,8 +1150,13 @@ class Store:
         restored = False
         # ONE detection pass and ONE index warm for the whole case, not one per file
         opened: dict[str, Any] = {}
+        # In the order they took their ids, which is not the order they are listed in when uploads ran side
+        # by side: the counter below only moves up, so out of order a file would start at another number.
+        saved = [s for s in meta.get("sources", []) if isinstance(s, dict)]
+        order = [str(s.get("id") or "") for s in saved]
+        saved.sort(key=_id_base)
         with self.bulk_load():
-            for src in meta.get("sources", []):
+            for src in saved:
                 raw = str(src.get("path") or "")
                 path = Path(raw)
                 # case.json is data, not code: an absolute path in it is only trusted when it stays
@@ -1147,14 +1178,15 @@ class Store:
                 # Replay the id base this source was parsed with, so `e4` comes back as `e4`. Restore
                 # is sequential and holds no other writer, so setting the counter here is enough — the
                 # assignment itself takes the store lock a moment later.
-                try:
-                    id_base = int(src.get("idBase") or 0)
-                except (TypeError, ValueError):
-                    id_base = 0
-                if id_base:
+                if id_base := _id_base(src):
                     with self.lock:
                         self._event_seq = max(self._event_seq, id_base)
                 got = self._restore_source(src, path, opened)
+                if ("eventSeq" not in meta and got.enrich in ("raw", "queued") and got.events != src.get("events")
+                        and not self.source_prefix.get(got.id)):
+                    # Written by a build that numbered the parsed records from scratch: these ids meant
+                    # other lines, so they may not come back.
+                    self._renumber_pending(got.id)
                 if src.get("mapping") and got.id not in self.source_unread:
                     try:
                         self.remap_source(src["id"], src["mapping"], src.get("delimiter"))
@@ -1163,6 +1195,10 @@ class Store:
                 restored = True
             opened.clear()
         with self.lock:
+            here = set(order)
+            self.source_order = ([s for s in self.source_order if s not in here]
+                                 + [s for s in order if s in self.sources])
+            self._event_seq = max(self._event_seq, _whole(meta.get("eventSeq")))
             self.case_set = OrderedDict()
             for raw in meta.get("case_set") or []:
                 try:
@@ -1186,6 +1222,19 @@ class Store:
         self._reanchor_case_set()
         self.save_meta()
         return restored
+
+    def _renumber_pending(self, sid: str) -> None:
+        """Fresh ids for a source `restore` has just read, before its lines reach the pool."""
+        self._flush_pending()
+        evs = [e.model_copy() for e in self._events_of([sid])]
+        with self.lock:
+            base = self.source_id_base[sid] = self._event_seq
+            self._event_seq += len(evs)
+        fresh = {old: f"e{n:x}" for n, old in enumerate(self._raw_ids_in_record_order(sid), base + 1)}
+        for e in evs:
+            e.id = fresh[e.id]
+        self._remove_events_of_many({sid}, keep_curation=True)
+        self._append_events(evs, sid)
 
     def _restore_source(self, src: dict[str, Any], path: Path, opened: dict[str, Any]) -> Source:
         """Put one case.json source back. What cannot be read becomes an ERROR source naming the file:
@@ -2620,28 +2669,9 @@ class Store:
             return enrich.EnrichResult(sid=sid, ok=False, error=msg)
 
         one_to_one = len(events) == len(old_ids)
-        remap: dict[str, str] = {}
+        remap: dict[str, str] = {}       # nothing to move: a line that is still there keeps its id
         try:
-            if one_to_one:
-                # the ids the analyst may already have cited stay exactly where they are
-                for ev, old in zip(events, old_ids):
-                    ev.id = old
-            else:
-                with self.lock:
-                    prefix = self.source_prefix.get(sid, "")
-                    base = self._event_seq
-                    self.source_id_base[sid] = base
-                    if not prefix:
-                        self._event_seq += len(events)
-                for i, ev in enumerate(events):
-                    ev.id = f"{prefix}{i + 1:x}" if prefix else f"e{base + i + 1:x}"
-                # a citation follows its RAW TEXT, which is the one thing both phases agree on
-                by_raw: dict[str, str] = {}
-                for ev in events:
-                    by_raw.setdefault(ev.raw, ev.id)
-                for e in self._events_of([sid]):
-                    if e.raw in by_raw:
-                        remap[e.id] = by_raw[e.raw]
+            self._hand_back_ids(sid, events, old_ids, self._raws_of(sid, old_ids), pair=True)
             events = _sort_events(events)
             with self.lock:
                 gone = sid not in self.sources
@@ -3045,8 +3075,9 @@ class Store:
         # on a log inside a zip used to fill the pool with the zip's own bytes.
         data = self.source_bytes(sid)
         parser = DelimitedParser(fields=fields, delimiter=delimiter, family=self._family_for_delimited(src.file))
+        self._flush_pending()       # restoring a case: its lines are read but may not be in the pool yet
         ids = self._raw_ids_in_record_order(sid)
-        self._remapping[sid] = (ids, [e.raw if (e := self.event(i)) else None for i in ids])
+        self._remapping[sid] = (ids, self._raws_of(sid, ids))
         with self.lock:
             self.source_parsers[sid] = parser
             src.parser = parser.name
@@ -3222,34 +3253,41 @@ class Store:
             # enrichment assigns them itself: the whole point is to reuse the ids the raw phase handed
             # out, which are already cited by case sets, notes and indicators
             return events, skew, unmapped
-        ids, raws = self._remapping.get(sid, ((), ()))
-        if ids and len(ids) == len(events) and all(e.raw == r for e, r in zip(events, raws)):
-            # a remap that reads the same lines: whatever cites one of them stays true
-            for ev, eid in zip(events, ids):
-                ev.id = eid
-            return _sort_events(events), skew, unmapped
+        self._hand_back_ids(sid, events, *self._remapping.get(sid, ([], [])))
+        return _sort_events(events), skew, unmapped
+
+    def _raws_of(self, sid: str, ids: list[str]) -> list[str]:
+        """The lines these ids of one source stand for, in the order of `ids`."""
+        evs = self._events_of([sid])
+        if len(evs) == len(ids) and all(e.id == i for e, i in zip(evs, ids)):
+            return [e.raw for e in evs]
+        by_id = {e.id: e.raw for e in evs}
+        return [by_id.get(i, "") for i in ids]
+
+    def _hand_back_ids(self, sid: str, events: list[Event], ids: list[str], raws: list[str],
+                       pair: bool = False) -> None:
+        """Number a source's records, given in file order. Every id is quoted as plain text somewhere, so a
+        record whose line already had an id gets it back and the rest get numbers this source never used.
+
+        `ids`/`raws` are what the source holds now, in file order. `pair`: see `_keep_ids`.
+        """
+        new = _keep_ids(events, ids, raws, pair) if ids else range(len(events))
         with self.lock:
             prefix = self.source_prefix.get(sid, "")
-            base = self._event_seq
-            # Remember where this source's ids START. Persisted per source in case.json (`idBase`) and
-            # replayed by `restore`, because the legacy global counter is only stable if the SAME
-            # sources are parsed in the SAME order into a pool of the same size — and they are not: an
-            # upload lands in a pool that already holds other sources, while a restore starts from an
-            # empty one. That mismatch is what made a case's own event ids differ from the ids its
-            # case set cites.
-            self.source_id_base[sid] = base
-            if not prefix:
-                # legacy global counter: ids are e1, e2, … in ingest order. Case sources KEEP it so event
-                # ids already persisted in a case set do not move under an analyst's feet.
-                self._event_seq += len(events)
-        if prefix:
-            for i, ev in enumerate(events):
-                ev.id = f"{prefix}{i + 1:x}"
-        else:
-            for i, ev in enumerate(events):
-                ev.id = f"e{base + i + 1:x}"
-        events = _sort_events(events)
-        return events, skew, unmapped
+            if prefix:
+                top = self._id_top.get(sid, 0)
+                base = max(top, int(ids[-1][len(prefix):], 16)) if ids else 0
+                self._id_top[sid] = max(top, base + len(new))
+            else:
+                base = self._event_seq
+                self._event_seq += len(new)
+                if not ids:
+                    # Where this source's ids START, persisted as `idBase` and replayed by `restore`: a
+                    # reload reads the same sources into a pool of another size.
+                    self.source_id_base[sid] = base
+        prefix = prefix or "e"
+        for n, k in enumerate(new, base + 1):
+            events[k].id = f"{prefix}{n:x}"
 
     def _normalize(self, sid: str, filename: str, family: str, parsed: list[ParsedEvent]) -> tuple[list[Event], Optional[float], int]:
         """Single-batch normalization. The per-record work lives in parsers.parallel.normalize_batch so
@@ -3569,7 +3607,8 @@ class Store:
         Used to decide whether a case switch has to re-run detections. Sources are a few dozen entries,
         so this is free; the pass it can skip is minutes.
         """
-        return tuple(sorted((sid, s.events, s.range) for sid, s in self.sources.items()))
+        return tuple(sorted((sid, s.events, s.range, self.source_prefix.get(sid, ""))
+                            for sid, s in self.sources.items()))
 
     def _remove_events_of(self, sid: str) -> None:
         self._remove_events_of_many({sid})
@@ -4473,6 +4512,75 @@ def _clean_labels(labels: Optional[list[str]]) -> list[str]:
 # one. `ts_key` and `_iso_to_epoch` must agree on that ordering or the array and the list disagree.
 def ts_key(e: "Event") -> tuple[int, str]:
     return (1, "") if not e.ts else (0, e.ts)
+
+
+def _whole(v: Any) -> int:
+    """A number read back from case.json, 0 for anything that is not one."""
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _id_base(src: dict[str, Any]) -> int:
+    return _whole(src.get("idBase"))
+
+
+def _keep_ids(events: list[Event], ids: list[str], raws: list[str], pair: bool = False) -> list[int]:
+    """Give each record the id its line had; returns the positions of those that had none (id "").
+
+    Both sides are in file order. Reading a file another way drops lines (a header) or joins several into
+    one record (a quoted cell, a stack trace), so a record is the first line it holds, looked for from
+    where the last one was found and then anywhere: a line an earlier reading left out got a number after
+    all the others. `pair` also matches the records of a stretch nothing matched when it is as long as the
+    lines it stands for and the two sides are as long overall: a parser that respells each line.
+    """
+    left: list[int] = []
+    n = len(ids)
+    used = bytearray(n)
+    pair = pair and len(events) == n
+    i = gap = 0                   # the next line, and where in `left` the current stretch began
+    order = hashes = None         # an index over the lines, built when a near look fails
+
+    def settle(upto: int) -> None:
+        """Lines i..upto matched no record; neither did left[gap:]."""
+        nonlocal gap
+        if pair and len(left) - gap == upto - i and not any(used[i:upto]):
+            for k, p in zip(left[gap:], range(i, upto)):
+                events[k].id = ids[p]
+                used[p] = 1
+            del left[gap:]
+        gap = len(left)
+
+    for k, ev in enumerate(events):
+        raw = ev.raw
+        if i < n and raws[i] == raw and not used[i]:
+            j = i
+        else:
+            first = raw.split("\n", 1)[0].strip()
+            j = next((p for p in range(i, min(n, i + 8)) if raws[p].strip() == first and not used[p]), -1)
+            if j < 0 and first and n:
+                if order is None:
+                    h = np.fromiter((hash(r.strip()) for r in raws), dtype=np.int64, count=n)
+                    order = np.argsort(h, kind="stable")
+                    hashes = h[order]
+                at = int(np.searchsorted(hashes, hash(first)))
+                end = int(np.searchsorted(hashes, hash(first), side="right"))
+                here = at + int(np.searchsorted(order[at:end], i))
+                j = next((p for span in (order[here:end], order[at:here]) for p in map(int, span)
+                          if not used[p] and raws[p].strip() == first), -1)
+        if j < 0:
+            ev.id = ""
+            left.append(k)
+            continue
+        if len(left) > gap:
+            settle(j)
+        ev.id = ids[j]
+        used[j] = 1
+        i = j + 1
+    if len(left) > gap:
+        settle(n)
+    return left
 
 
 def _ids_in_suffix_order(ids: list[str], prefix: str) -> Optional[list[str]]:
