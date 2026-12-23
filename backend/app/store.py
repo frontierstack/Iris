@@ -13,6 +13,7 @@ accepted graph links, findings and the report.
 from __future__ import annotations
 
 import hashlib
+import io
 
 import json
 import os
@@ -44,6 +45,7 @@ from .normalize import to_iso   # the per-record normalization itself lives in p
 from .parsers import archives
 from .parsers.base import BaseParser, ParsedEvent
 from .parsers.delimited import DelimitedParser
+from .parsers.parallel import LogFile
 from .parsers.registry import fingerprint, state_for
 
 SYNC_LIMIT = 50 * 1024 * 1024
@@ -1367,6 +1369,21 @@ class Store:
             return path.read_bytes()
         return archives.read_member(path, member)
 
+    def source_log(self, sid: str, parser: BaseParser) -> "bytes | LogFile":
+        """`source_bytes` for a parser: a line parser gets the file to read a block at a time, so a
+        multi-gigabyte log is never in memory whole."""
+        with self.lock:
+            path = self.source_paths.get(sid)
+            member = self.source_member.get(sid, "")
+        if path is not None and parser.chunkable:
+            if not member:
+                return LogFile(lambda: open(path, "rb"), path.stat().st_size)
+            stream = archives.open_member_stream(path, member)
+            if stream is not None:
+                stream.close()
+                return LogFile(lambda: archives.open_member_stream(path, member), source_bytes_estimate(path))
+        return self.source_bytes(sid)
+
     def source_head(self, sid: str, limit: int) -> bytes:
         """A bounded prefix of `source_bytes`, for callers that only sniff (field suggestions, a binary
         check). A member is still read whole — a container cannot be sliced — but it is one member."""
@@ -2430,7 +2447,7 @@ class Store:
                 # THE bug this accessor exists for. `path` is the staged CONTAINER when this source is
                 # an archive member, so reading it here replaced a parsed syslog member with lines of
                 # decoded zip binary — and left the source reporting READY / enriched over the top.
-                data = self.source_bytes(sid)
+                data = self.source_log(sid, parser)
                 PARSE_PROGRESS.start(sid, src.file, len(data))
                 PARSE_PROGRESS.advance(sid, done=0, phase="enriching")
             except Exception as exc:  # OSError/KeyError/ValueError, but also BadZipFile, ReadError, MemoryError
@@ -2965,7 +2982,7 @@ class Store:
         src = self.sources[sid]
         if data is None:
             try:
-                data = self.source_bytes(sid)
+                data = self.source_log(sid, parser)
             except Exception as exc:  # OSError, a missing member, a MemoryError on a multi-GB capture
                 with self.lock:
                     src.state = "ERROR"
@@ -3047,34 +3064,35 @@ class Store:
         self._cache_library_source(sid, events_for_cache)
         PARSE_PROGRESS.finish(sid)
 
-    def _parse_batches(self, sid: str, src: Source, parser: BaseParser, data: bytes) -> list:
+    def _parse_batches(self, sid: str, src: Source, parser: BaseParser, data: "bytes | LogFile") -> list:
         """Tokenize + normalize one file into ordered chunks, in parallel when that pays.
 
-        The parallel path (parsers.parallel) hands byte-range chunks to worker PROCESSES — plain threads
+        The parallel path (parsers.parallel) hands pieces of the file to worker PROCESSES — plain threads
         cannot help, the work is pure-Python and CPU bound behind the GIL. It degrades to the single
         worker below whenever the parser is not chunkable, the file is small, or the pool will not start.
         """
         from .jobs import PARSE_PROGRESS, PROGRESS_EVERY_RECORDS, progress_step
         from .parsers import parallel as par
 
-        prep = par.prepare(parser, data)
-        if prep is not None:
-            plan, head_parsed, head_end = prep
-            PARSE_PROGRESS.start(sid, src.file, len(data), workers=plan.workers)
-            done = [head_end]
+        def tick(done: int, workers: int) -> None:
+            if done and not ticked:
+                ticked.append(1)
+                PARSE_PROGRESS.start(sid, src.file, len(data), workers=workers)
+            PARSE_PROGRESS.advance(sid, done=min(done, len(data)))
 
-            def tick(nbytes: int) -> None:
-                done[0] += nbytes
-                PARSE_PROGRESS.advance(sid, done=done[0])
-
-            chunks = par.run_parallel(plan, data, sid, src.file, parser.family, progress=tick)
+        ticked: list[int] = []
+        if parser.chunkable:
+            raw = data
+            log = raw if isinstance(raw, LogFile) else LogFile(lambda: io.BytesIO(raw), len(raw))
+            chunks = par.run_parallel(parser, log, sid, src.file, parser.family, progress=tick)
             if chunks is not None:
-                head_batch = par.normalize_batch(head_parsed, sid, src.file, parser.family)
-                head_batch.nbytes = head_end
-                return [head_batch] + chunks
-            # the pool would not start — fall back to one worker on a pristine copy of the parser
-            parser = plan.parser
-            PARSE_PROGRESS.start(sid, src.file, len(data))
+                return chunks
+            if ticked:
+                PARSE_PROGRESS.start(sid, src.file, len(data))
+            records = parser.parse(enrich._iter_lines(log.blocks()))
+        else:
+            records = parser.parse_bytes(data)
+        batches: list = []
         parsed: list[ParsedEvent] = []
         n = 0
         approx = 0
@@ -3083,14 +3101,18 @@ class Store:
         # the whole parse and then jumped to done. Whichever comes first wins; see jobs.progress_step.
         step = progress_step(len(data))
         next_at = step
-        for pe in parser.parse_bytes(data):
+        for pe in records:
             parsed.append(pe)
             n += 1
             approx += len(pe.raw) + 1
             if approx >= next_at or n % PROGRESS_EVERY_RECORDS == 0:
                 next_at = approx + step
                 PARSE_PROGRESS.advance(sid, done=min(approx, len(data)), events=n)
-        return [par.normalize_batch(parsed, sid, src.file, parser.family)]
+            if len(parsed) >= 50_000:       # so a big file's parser output is not held whole
+                batches.append(par.normalize_batch(parsed, sid, src.file, parser.family))
+                parsed = []
+        batches.append(par.normalize_batch(parsed, sid, src.file, parser.family))
+        return batches
 
     def _finish_batches(self, sid: str, batches: list, assign_ids: bool = True) -> tuple[list[Event], Optional[float], int]:
         """Stitch the chunks, assign event ids over the WHOLE file, then sort by timestamp.
