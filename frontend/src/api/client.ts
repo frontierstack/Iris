@@ -37,7 +37,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(url, init);
   } catch {
-    throw new ApiError(0, 'Backend unreachable — is the API running on :8000?');
+    throw new ApiError(0, `Backend unreachable at ${window.location.host}`);
   }
   if (!res.ok) throw await parseError(res);
   if (res.status === 204) return undefined as T;
@@ -106,7 +106,7 @@ async function uploadAttachment(caseId: string, file: File): Promise<Attachment>
   try {
     res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/attachments`, { method: 'POST', body: fd });
   } catch {
-    throw new ApiError(0, 'Backend unreachable — is the API running on :8000?');
+    throw new ApiError(0, `Backend unreachable at ${window.location.host}`);
   }
   if (!res.ok) throw await parseError(res);
   return (await res.json()) as Attachment;
@@ -134,7 +134,7 @@ async function graphAiReview(body: { scope?: Scope; focus?: string; question?: s
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') return;
-    throw new ApiError(0, 'Backend unreachable — is the API running on :8000?');
+    throw new ApiError(0, `Backend unreachable at ${window.location.host}`);
   }
   if (!res.ok) throw await parseError(res);
   if (!res.body) throw new ApiError(0, 'Empty stream');
@@ -179,7 +179,7 @@ async function aiInvestigate(body: AiInvestigateRequest, onEvent: (e: AiRunEvent
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') return;
-    throw new ApiError(0, 'Backend unreachable — is the API running on :8000?');
+    throw new ApiError(0, `Backend unreachable at ${window.location.host}`);
   }
   if (!res.ok) throw await parseError(res);
   if (!res.body) throw new ApiError(0, 'Empty stream');
@@ -222,7 +222,7 @@ async function aiAnalyze(body: AiAnalyzeRequest, onEvent: (e: AiStreamEvent) => 
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') return;
-    throw new ApiError(0, 'Backend unreachable — is the API running on :8000?');
+    throw new ApiError(0, `Backend unreachable at ${window.location.host}`);
   }
   if (!res.ok) throw await parseError(res);
   if (!res.body) throw new ApiError(0, 'Empty stream');

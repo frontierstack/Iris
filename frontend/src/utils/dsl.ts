@@ -71,6 +71,16 @@ export function fieldTerms(q: string): string[] {
   return [...new Set(seen)];
 }
 
+/** The text each filter looks for, unescaped, for marking matches. Negated filters are left out: what they
+ *  name is what the rows do not have. */
+export function literals(q: string): string[] {
+  return atoms(tokens(q)).filter((a) => !a.not).map((a) => {
+    if (a.text.startsWith('"')) return a.text.slice(1, -1).replace(/\\"/g, '"');
+    const value = a.text.replace(/^(?:\\.|[^:\\])+:(?=.)/, '');
+    return value.replace(/^"([^]*)"$/, '$1').replace(/^[><=]+/, '').replace(/\\([^])/g, '$1');
+  });
+}
+
 function join(toks: string[]): string {
   return toks.reduce((s, t, i) => s + (i && toks[i - 1] !== '(' && t !== ')' ? ' ' : '') + t, '');
 }

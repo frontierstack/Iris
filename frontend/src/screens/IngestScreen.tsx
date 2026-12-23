@@ -149,6 +149,7 @@ const RAW_PAGE = 500;
 // after this many lines are stacked in one window, infinite scroll stops and the user pages instead —
 // a 2M-line file must never end up as 2M DOM rows
 const RAW_WINDOW_MAX = 4000;
+const RAW_LINE_MAX = 2000;   // routers/sources._RAW_LINE_MAX: a longer line arrives cut
 const RECORDS_MAX = 5000;   // the most GET /api/events returns in one page
 
 /** What a structured/binary source looks like when you "view the log".
@@ -304,7 +305,8 @@ function RawLogViewer({ source }: { source: Source }) {
           {lines.map((l) => (
             <div key={l.n} className="rawlog__line">
               <button className="rawlog__n" onClick={() => nav(`/search?sources=${encodeURIComponent(sid)}`)} title="Search this file's events">{l.n}</button>
-              <span className="rawlog__text">{terms.length ? highlight(l.text, terms) : l.text}</span>
+              <span className="rawlog__text">{terms.length ? highlight(l.text, terms) : l.text}
+                {meta?.truncated && l.text.length >= RAW_LINE_MAX && <span className="muted"> … cut at {fmtInt(RAW_LINE_MAX)} characters; the download has the whole line</span>}</span>
             </div>
           ))}
         </pre>
