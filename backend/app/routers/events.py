@@ -37,12 +37,29 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _bound(name: str, text: Optional[str]) -> Optional[float]:
+    """One end of the time window. A time that cannot be read is refused: ignored, it answers for all time.
+    A bound may lie further ahead than any log line can, which parse_ts takes for a misread stamp."""
+    if not (text or "").strip():
+        return None
+    dt = parse_ts(text)
+    if dt is None:
+        try:
+            dt = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(400, f"{name}={text!r} is not a time Iris can read. Use ISO-8601 UTC, e.g. "
+                                     "2026-08-21T10:14:00Z") from None
+    return dt.timestamp()
+
+
 def _search_filters(sources: str, sev: str, from_: Optional[str], to: Optional[str], scope: str) -> tuple:
     """Resolve the shared list/fields filters into (events, ts, version, lo, hi, src_set, sev_set).
 
     Both endpoints must see the SAME result set for the same query string, so this is the single place
     that turns scope/from/to/sources/sev into search_engine.search() arguments.
     """
+    since, until = _bound("from", from_), _bound("to", to)
     with STORE.lock:
         if scope == "case":
             # search the curated subset only; it is small, so the vector index is not worth building
@@ -53,14 +70,11 @@ def _search_filters(sources: str, sev: str, from_: Optional[str], to: Optional[s
             ts = STORE.ts
         n = len(events)
         lo, hi = 0, n
-        if from_:
-            dt = parse_ts(from_)
-            if dt:
-                lo = int(np.searchsorted(ts, dt.timestamp(), side="left"))
-        if to:
-            dt = parse_ts(to)
-            if dt:
-                hi = int(np.searchsorted(ts, dt.timestamp(), side="right"))
+        if since is not None:
+            lo = int(np.searchsorted(ts, since, side="left"))
+            hi = int(np.searchsorted(ts, np.inf, side="left"))      # undated lines sort last: in no window
+        if until is not None:
+            hi = int(np.searchsorted(ts, until, side="right"))
         src_set = {s.strip() for s in sources.split(",") if s.strip()}
         sev_set = {s.strip().lower() for s in sev.split(",") if s.strip()}
         # a distinct cache key for the subset: its index must never be confused with the full corpus one
