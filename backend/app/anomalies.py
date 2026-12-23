@@ -71,15 +71,16 @@ def _build() -> list[Anomaly]:
                 r = rules.get(d.id)
                 a = agg[d.id] = {"ruleId": d.id, "name": r.name if r else d.name,
                                  "sev": r.sev if r else d.level, "hits": 0,
-                                 "firstSeen": e.ts, "lastSeen": e.ts, "sources": set(), "sample": [],
+                                 "firstSeen": e.ts or None, "lastSeen": e.ts or None, "sources": set(), "sample": [],
                                  "kind": r.kind if r else "builtin", "cases": {}}
             a["hits"] += 1
             ck = case_key if (case_id and origin.get(e.sourceId, "case") == "case") else lib_key
             a["cases"][ck] = a["cases"].get(ck, 0) + 1
-            if e.ts < a["firstSeen"]:
-                a["firstSeen"] = e.ts
-            if e.ts > a["lastSeen"]:
-                a["lastSeen"] = e.ts
+            if e.ts:        # an event without a timestamp was not "first seen" before all the others
+                if a["firstSeen"] is None or e.ts < a["firstSeen"]:
+                    a["firstSeen"] = e.ts
+                if a["lastSeen"] is None or e.ts > a["lastSeen"]:
+                    a["lastSeen"] = e.ts
             a["sources"].add(e.source)
             if len(a["sample"]) < 5:
                 a["sample"].append(e)
