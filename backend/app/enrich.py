@@ -277,20 +277,15 @@ class EnrichResult:
 class MergeProgress:
     """What `Store._swap_many` is doing, readable WHILE it does it.
 
-    The merge is the longest thing phase 2 does and the only part with nothing to show for itself. It is
-    O(THE WHOLE POOL) however little changed — rebuild the event list, sort it, build the id index,
-    build the timestamp array — so on a 13.8 M-event workspace it runs for minutes, and a 16.9 MB file
-    sitting behind it reported "1 queued to interpret" and not one word about what it was queued behind.
-
     Deliberately its own small lock and nothing else: `Store.enrichment()` reads this from a request
     thread, and making that wait on the STORE lock (which the merge takes to swap) would freeze the
     status in exactly the window it is worth having.
     """
 
     # `detecting` is the per-event rule pass over the NEWCOMERS (proportional to the batch); the rest
-    # are the O(pool) merge stages. The pool-wide burst correction runs afterwards in the background
+    # are the merge itself. The pool-wide burst correction runs afterwards in the background
     # and is not a stage of this — it does not hold anything up.
-    STAGES = ("detecting", "filtering", "sorting", "indexing", "timestamps", "curation")
+    STAGES = ("detecting", "filtering", "sorting", "curation")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

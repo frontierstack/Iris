@@ -19,27 +19,26 @@ import os
 import re
 import shutil
 import sys
-import operator
 import threading
 import time
 import traceback
 import uuid
-from calendar import timegm
 from collections import Counter, OrderedDict, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 import numpy as np
 
-from . import config, enrich, metrics, pool_store, resources
+from . import config, enrich, metrics, pool, pool_store, resources
 from .detect import RULES, run_rules
 from .exclusions import EXCLUSIONS
 from .rules import RULES_STORE
 from .models import (Case, CaseEnrichment, CaseNote, CaseSetEntry, CaseSnapshot, EnrichActivity, EnrichCounts, Event,
                      ParseProgressInfo, PoolFileProgress, PoolProgress, PoolSkip, Posture, QueueItem,
                      Source, max_sev)
+from .pool import epochs as _epochs, iso_to_epoch as _iso_to_epoch, sort_events as _sort_events
 from .normalize import to_iso   # the per-record normalization itself lives in parsers/parallel.py
 from .parsers import archives
 from .parsers.base import BaseParser, ParsedEvent
@@ -397,7 +396,7 @@ class Store:
         # derived from the file name, so their event ids survive a restart AND an attach.
         self.source_prefix: dict[str, str] = {}
         self.events: list[Event] = []
-        self.event_index: dict[str, int] = {}
+        self.event_index: Mapping[str, int] = pool.IdIndex()     # id -> position in `events`
         self.ts: np.ndarray = np.zeros(0, dtype=np.float64)
         # curated events that ARE the case (replaces pins). Ordered by insertion; keyed by event id.
         self.case_set: "OrderedDict[str, CaseSetEntry]" = OrderedDict()
@@ -650,8 +649,19 @@ class Store:
             lib = {s for s in self.sources if self.source_origin.get(s, "case") == "library"}
             if not lib:
                 return self.events
-            events = self.events
-        return [e for e in events if e.sourceId not in lib]
+            mine = [s for s in self.sources if s not in lib]
+        return self._events_of(mine)
+
+    def _pool_now(self) -> tuple[list[Event], np.ndarray, pool.IdIndex]:
+        """(events, epochs, index) as one coherent set, whatever put them there."""
+        with self.lock:
+            events, ts, index = self.events, self.ts, self.event_index
+        return events, (ts if len(ts) == len(events) else _epochs(events)), pool.index_of(events, index)
+
+    def _events_of(self, sids: Iterable[str]) -> list[Event]:
+        """These sources' events, in pool order, without a walk of anyone else's."""
+        events, _, index = self._pool_now()
+        return [events[i] for i in index.rows(sids).tolist()]
 
     def case_event_count(self) -> int:
         with self.lock:
@@ -698,10 +708,8 @@ class Store:
             # the hint routes `bump` to invalidate(), which is the default for everything but a
             # rolling merge - see search.note_append.
             self._append_hint = None
-            self.events = [e for e in self.events if e.sourceId in keep] if keep else []
-            self.event_index = {}
-            self.ts = np.zeros(0, dtype=np.float64)
-            self._reindex()
+            events, ts, index = self._pool_now()
+            self.events, self.ts, self.event_index, _ = pool.remove(events, ts, index, set(index.sids) - keep)
             self.case_set = OrderedDict()
             self.notes: list[CaseNote] = []
             self.summary = ""
@@ -1835,7 +1843,7 @@ class Store:
         # is corrected on a background thread that coalesces repeated loads.
         new_sids = {src.id for src in added}
         if new_sids:
-            fresh = [e for e in self.events if e.sourceId in new_sids]
+            fresh = self._events_of(new_sids)
             if fresh:
                 self._stamp_detections(fresh)
         self.bump()
@@ -2451,19 +2459,12 @@ class Store:
         one — if any of them are malformed the pairing is unsafe anyway, and `one_to_one` is the guard
         that matters there.
 
-        The walk of `self.events` stays, deliberately. It is 27-60 ms per million events and it is
-        the only thing here that OBSERVES what the pool actually holds: `one_to_one` is a length
-        check against this list, and it is what decides whether ids are reused positionally or
-        reassigned with a raw-text remap. Regenerating the ids arithmetically from
-        `source_id_base`/`source_prefix` and the source's recorded event count — proposed, and
-        refused — would make that guard compare a belief against itself. The pool and the belief do
-        come apart: a source's raw events can still be sitting in the bulk buffer (`_pending`) when
-        phase 2 lands, which is a real deficit this walk sees and arithmetic would not.
-
-        What DID go is the sort, which was the expensive half — see `_ids_in_suffix_order`.
+        The ids are read off the pool and never regenerated from the source's recorded count: `one_to_one`
+        is a length check against this list, and a source whose raw events are still in the bulk buffer is a
+        real deficit only the pool can show.
         """
         prefix = self.source_prefix.get(sid, "") or "e"
-        ids = [e.id for e in self.events if e.sourceId == sid]
+        ids = [e.id for e in self._events_of([sid])]
         placed = _ids_in_suffix_order(ids, prefix)
         if placed is not None:
             return placed
@@ -2559,8 +2560,8 @@ class Store:
                 by_raw: dict[str, str] = {}
                 for ev in events:
                     by_raw.setdefault(ev.raw, ev.id)
-                for e in self.events:
-                    if e.sourceId == sid and e.raw in by_raw:
+                for e in self._events_of([sid]):
+                    if e.raw in by_raw:
                         remap[e.id] = by_raw[e.raw]
             events = _sort_events(events)
             with self.lock:
@@ -2673,28 +2674,17 @@ class Store:
                        if pool_store.has_member(self.source_library.get(sid, ""), sid)]
             if not targets:
                 return 0
-            # ONE pass to group; the pass that just ran took minutes, so this is noise. Pool order,
-            # not record order: nothing downstream depends on it (every event carries its own id, and
-            # `_append_events` re-sorts the pool on restore).
-            want = set(targets)
-            grouped: dict[str, list[Event]] = {sid: [] for sid in targets}
-            for e in self.events:
-                bucket = grouped.get(e.sourceId)
-                if bucket is not None:
-                    bucket.append(e)
             t0 = time.time()
             done = 0
             skipped = 0
             for sid in targets:
-                if sid not in want:
-                    continue
                 # `save_member` refuses a source that is not FINISHED, which is the normal case on a
                 # boot that RE-PARSED (phase 2 is still on the queue when this pass runs). Count the
                 # writes that actually happened: a line claiming N rewrites when N of them were
                 # refused is exactly the kind of report that makes a cache look healthy while it is
                 # serving a stale stamp. Refusals are harmless - the enrichment path caches the
                 # source when it finishes, and the NEXT boot converges.
-                if self._cache_library_source(sid, grouped[sid], report=False):
+                if self._cache_library_source(sid, self._events_of([sid]), report=False):
                     done += 1
                 else:
                     skipped += 1
@@ -2827,24 +2817,14 @@ class Store:
                    tick: Optional[Callable[[str, float], None]] = None) -> dict[str, list[str]]:
         """Replace SEVERAL sources' events in one merge, moving any curation that cited the old ids.
 
-        The merge is the expensive part and it is O(the whole pool) however few events change: a new
-        list, a sort, an id index and a timestamp array over every event in the workspace. Measured on
-        the analyst's 11.4 M-event pool it was ~45 s PER SOURCE, so a queue of forty small text files
-        took half an hour — almost none of it parsing. Doing it once for a batch is the whole reason
-        this takes a mapping instead of a single sid.
-
-        Same optimistic off-lock build as `_append_events` / `_remove_events_of`: everything is built
-        on a snapshot and swapped in under a very short critical section, because building it under
-        the lock is seconds and the swap is a few assignments.
+        Built off the lock on a snapshot and swapped in under a short critical section, like every other
+        change to the pool.
         """
         sids = set(by_source)
         lost: dict[str, list[str]] = {sid: [] for sid in sids}
         if not sids:
             return lost
         incoming: list[Event] = [e for evs in by_source.values() for e in evs]
-        # Say what this is and how big it is BEFORE the first O(pool) stage. Everything below runs for
-        # minutes on a large workspace and used to be completely silent: the analyst saw "1 queued to
-        # interpret" for a 16.9 MB file and nothing about the 13.8 M-event merge it was queued behind.
         enrich.MERGE.start(len(sids), len(self.events), keep_clock=True)
         # A source's raw events may still be sitting in the BULK BUFFER when phase 2 lands: the raw
         # phase appends into `_pending` during a library load and the enrichment worker can swap that
@@ -2856,25 +2836,16 @@ class Store:
             if self._pending:
                 self._pending = [e for e in self._pending if e.sourceId not in sids]
         while True:
-            base = self.events
+            base, base_ts, base_index = self._pool_now()
             enrich.MERGE.step("filtering", len(base))
             if tick is not None:
                 tick("filtering", 10)
-            merged = [e for e in base if e.sourceId not in sids]
-            merged.extend(incoming)
-            enrich.MERGE.step("sorting", len(merged))
+            merged, ts, index, _ = pool.remove(base, base_ts, base_index, sids)
+            enrich.MERGE.step("sorting", len(merged) + len(incoming))
             if tick is not None:
                 tick("sorting", 30)
-            merged = _sort_events(merged)
-            enrich.MERGE.step("indexing", len(merged))
-            if tick is not None:
-                tick("indexing", 60)
-            index = _build_index(merged)
-            enrich.MERGE.step("timestamps", len(merged))
-            if tick is not None:
-                tick("timestamps", 80)
-            ts = _epochs(merged) if merged else np.zeros(0, dtype=np.float64)
-            fired = sum(len(e.detections) for e in merged)
+            merged, ts, index, _ = pool.merge(merged, ts, index, incoming)
+            fired = pool.fired(merged)
             enrich.MERGE.step("curation", len(merged))
             if tick is not None:
                 tick("curation", 95)
@@ -2904,35 +2875,17 @@ class Store:
                 # the hint routes `bump` to invalidate(), which is the default for everything but a
                 # rolling merge - see search.note_append.
                 self._append_hint = None
-                # `_owner_of` below needs the index that describes `base`, and the next statement
-                # overwrites it. It used to READ `self.event_index` after the swap, so it was handed
-                # the NEW index and `.get(<an id the merge dropped>)` was always None — which is the
-                # one question it is asked. `lost` therefore came back empty on every merge and no
-                # dropped citation was ever attributed to a source. The retry above has just confirmed
-                # `self.events is base` under this same lock, so this is base's index.
-                prev_index = self.event_index
                 self.events = merged
                 self.event_index = index
                 self.ts = ts
                 self.rules_fired = fired
                 if self.case_set:
                     # Which source a lost citation belonged to, so each one is reported to the source
-                    # whose enrichment dropped it rather than to whichever was first in the batch.
-                    #
-                    # This was a dict comprehension over `base` — the WHOLE pool — built HERE, inside
-                    # the store lock, on every phase-2 merge of a workspace that has any curation at
-                    # all. Everything else in this method is deliberately computed off the lock
-                    # (filter, sort, index, timestamps) precisely so the critical section is a few
-                    # assignments; this one line put an O(pool) walk back inside it, and at 11 M
-                    # events that is seconds during which no request is served.
-                    #
-                    # It is needed for at most `len(case_set)` ids, and the OLD index answers each in
-                    # O(1) — `prev_index`, captured above BEFORE the swap overwrote it.
-                    old_index = prev_index
-
+                    # whose enrichment dropped it. Answered by the index that describes `base`: the new
+                    # one no longer has the id being asked about.
                     def _owner_of(eid: str) -> Optional[str]:
-                        pos = old_index.get(eid)
-                        if pos is None or pos >= len(base):
+                        pos = base_index.get(eid)
+                        if pos is None:
                             return None
                         sid_of = base[pos].sourceId
                         return sid_of if sid_of in sids else None
@@ -3226,11 +3179,9 @@ class Store:
         and "bulk mode" is a property of the CALLING THREAD, so an upload that lands while a library
         load is running is merged immediately rather than waiting behind it.
 
-        Called WITHOUT the store lock: merging + sorting + reindexing 2 M events takes seconds, and doing
-        it under the lock is half of why `GET /api/case` stalled during ingest. The new list, index and
-        timestamp array are built off a snapshot and swapped in under a very short critical section; if
-        another writer got there first the work is redone (rare — writes are the slow path, not the
-        common one). Never mutate self.events in place: searches read events/ts without the lock.
+        Called WITHOUT the store lock: the new list, index and timestamp array are built off a snapshot and
+        swapped in under a very short critical section; if another writer got there first the work is redone.
+        Never mutate self.events in place: searches read events/ts without the lock.
         """
         if not events:
             return
@@ -3245,17 +3196,10 @@ class Store:
 
     def _merge_into_pool(self, events: list[Event], sid: str = "") -> None:
         while True:
-            base = self.events
+            base, base_ts, base_index = self._pool_now()
             if sid:
                 self._tail(sid, "merging", 10)
-            merged = _sort_events(base + events)
-            if sid:
-                self._tail(sid, "merging", 50)
-            index = {e.id: i for i, e in enumerate(merged)}
-            if sid:
-                self._tail(sid, "merging", 80)
-            ts = _epochs(merged) if merged else np.zeros(0, dtype=np.float64)
-            pure = _is_tail_append(base, events)
+            merged, ts, index, pure = pool.merge(base, base_ts, base_index, events)
             with self.lock:
                 if self.events is base:
                     # Stamped in the same critical section as the swap, so it always describes the
@@ -3268,14 +3212,15 @@ class Store:
                     return
 
     def _reindex(self) -> None:
-        if any(self.events[i].ts > self.events[i + 1].ts for i in range(len(self.events) - 1)):
+        """Rebuild order, index and epochs from `self.events` alone."""
+        if any(a.ts > b.ts for a, b in zip(self.events, self.events[1:])):
             # Not an append: these positions are not the ones the search index describes. Clearing
             # the hint routes `bump` to invalidate(), which is the default for everything but a
             # rolling merge - see search.note_append.
             self._append_hint = None
             self.events = _sort_events(self.events)
-        self.event_index = {e.id: i for i, e in enumerate(self.events)}
-        self.ts = _epochs(self.events) if self.events else np.zeros(0, dtype=np.float64)
+        self.event_index = pool.IdIndex.build(self.events)
+        self.ts = _epochs(self.events)
 
     @staticmethod
     def _tail(sid: str, phase: str, pct: Optional[float] = None) -> None:
@@ -3525,45 +3470,16 @@ class Store:
     def _remove_events_of_many(self, sids: set[str]) -> None:
         """Drop these sources' events from the pool in ONE pass. Must be FAST — a click, not a job.
 
-        Takes a SET because deleting a staged ARCHIVE deletes every member it expanded to, and one
-        pass per member is one rebuild of the whole pool per member: measured 139 ms each on a
-        200,000-event pool, so a 40-member container took 5.6 s and a 200-member one in a large
-        workspace takes minutes. The work here is proportional to the POOL, not to what is being
-        removed, so it must be paid once however many sources go.
-
-        It used to re-run the WHOLE detection catalogue inline, under the store lock: ~15 s at 1.2 M
-        events, during which every other request queued behind it, for a delete the analyst expects to
-        be instant. Removing events cannot create a detection on a surviving event, and each event
-        already carries the detections it matched, so nothing has to be recomputed for the answer to be
-        correct — only `rules_fired` (a count) and windowed BURST rules, whose density can legitimately
-        change when neighbouring events disappear. So: the count is recomputed in the same pass (no
-        regex, no rule evaluation), and the burst re-evaluation is handed to a background thread that
-        bumps the version again when it lands, exactly like the search index and the derived caches.
-
-        The old code also built a set of every SURVIVING event id purely to prune the case set — 1.3 M
-        strings to filter a curated list of a few dozen. The removed ids are collected in the one pass
-        that has to happen anyway.
+        A SET because deleting a staged ARCHIVE deletes every member it expanded to, in one pass. Each
+        survivor already carries the detections it matched, so the only thing that can change is a windowed
+        BURST rule whose neighbours left: that is re-evaluated in the background and bumps again when it lands.
         """
-        # The filter, the new index and the timestamp array are built OFF the lock on a snapshot and
-        # swapped in — the same optimistic pattern as _append_events. Building them under the lock was
-        # several seconds on a 1.7 M-event pool during which /api/case and every write queued; the swap
-        # itself is a few assignments. If another writer replaced the list meanwhile, do it again.
         while True:
-            base = self.events
-            removed: set[str] = set()
-            kept: list[Event] = []
-            fired = 0
-            for e in base:
-                if e.sourceId in sids:
-                    removed.add(e.id)
-                else:
-                    kept.append(e)
-                    fired += len(e.detections)   # exact for everything except bursts, see below
-            if not removed:
+            base, base_ts, base_index = self._pool_now()
+            kept, ts, index, gone = pool.remove(base, base_ts, base_index, sids)
+            if kept is base:
                 return
-            # `kept` preserves order, so it is already sorted; only the index and ts need rebuilding
-            index = {e.id: i for i, e in enumerate(kept)}
-            ts = _epochs(kept) if kept else np.zeros(0, dtype=np.float64)
+            fired = pool.fired(kept)              # exact for everything except bursts
             with self.lock:
                 if self.events is not base:
                     continue                      # lost the race — redo on the new list
@@ -3576,7 +3492,8 @@ class Store:
                 self.ts = ts
                 if self.case_set:
                     before = len(self.case_set)
-                    self.case_set = OrderedDict((k, v) for k, v in self.case_set.items() if k not in removed)
+                    self.case_set = OrderedDict((k, v) for k, v in self.case_set.items()
+                                                if (at := base_index.get(k)) is None or not gone[at])
                     if len(self.case_set) != before:
                         self.case_set_rev += 1
                 self.rules_fired = fired
@@ -4034,8 +3951,7 @@ class Store:
             # scope 'case' is a subset with its own positions, and small — no cache for it.
             groups, sigs = self._graph_groups(events)
             if scope == "all":
-                with self.lock:
-                    index = self.event_index
+                index = pool.index_of(events, self._pool_now()[2])
                 cache = graph_store.PARTS
             else:
                 index = {e.id: i for i, e in enumerate(events)}
@@ -4050,9 +3966,9 @@ class Store:
     def _graph_groups(self, events: list) -> tuple[list, dict]:
         """([(sourceId, pool positions)] in source order, {sourceId: content signature}).
 
-        The positions come from ONE numpy pass over a per-event source code, not a Python list per
-        source. The signature is what makes a cached partial safe to reuse: file, event count, time
-        range and phase-2 state — a re-parse, an enrichment or a remap changes at least one of them.
+        The positions come from the pool index's per-event source code. The signature is what makes a
+        cached partial safe to reuse: file, event count, time range and phase-2 state — a re-parse, an
+        enrichment or a remap changes at least one of them.
         """
         from .graph_store import GRAPH_FORMAT
         with self.lock:
@@ -4065,7 +3981,11 @@ class Store:
             meta = {sid: (self.sources[sid].file, self.sources[sid].events,
                           self.sources[sid].range, self.sources[sid].enrich) for sid in order}
         code = {sid: k for k, sid in enumerate(order)}
-        arr = np.fromiter((code.get(e.sourceId, -1) for e in events), dtype=np.int32, count=len(events))
+        live, _, index = self._pool_now()
+        if live is events:
+            arr = np.array([code.get(sid, -1) for sid in index.sids] or [-1], dtype=np.int32)[index.codes]
+        else:
+            arr = np.fromiter((code.get(e.sourceId, -1) for e in events), dtype=np.int32, count=len(events))
         # ONE stable counting split, not one `flatnonzero` pass per source — see `_split_by_code`,
         # which is byte-identical to the scan it replaced and is required to stay that way.
         groups = _split_by_code(arr, order, code)
@@ -4292,8 +4212,7 @@ class Store:
                 sources=n, events=ev, stage=stage,
                 stageIndex=int(merge.get("stageIndex") or 0), stageCount=int(merge.get("stageCount") or 0),
                 detail=(f"Merging {n} interpreted source{'' if n == 1 else 's'} into the pool "
-                        f"({ev:,} events) — {stage}. This rebuilds the whole pool index and takes "
-                        f"minutes at this size; anything queued waits for it."))
+                        f"({ev:,} events) — {stage}. Anything queued waits for it."))
         if phase == "noWorker":
             return EnrichActivity(kind="noWorker", elapsedSec=elapsed,
                                   detail="Nothing is servicing the interpretation queue — these sources "
@@ -4443,93 +4362,6 @@ def ts_key(e: "Event") -> tuple[int, str]:
     return (1, "") if not e.ts else (0, e.ts)
 
 
-def _sort_events(events: list) -> list:
-    """The pool's order: by timestamp STRING, unstamped events last, ties in arrival order.
-
-    This is `sorted(events, key=ts_key)` and must stay exactly that — event ORDER decides event IDS
-    on every path that assigns them, and ids are what every case-set entry, note and indicator cites.
-    It is written this way because `key=ts_key` is one Python call plus one tuple allocation per
-    event: measured at 1 M events, 2.07 s against 1.31 s here, on a step that runs on every commit.
-
-    Why it is identical: a stable sort with key `(1, "")` for every unstamped event and `(0, ts)` for
-    the rest is, by construction, "the stamped ones sorted by `ts` with ties in input order, then the
-    unstamped ones in input order". Partitioning first and sorting the stamped half with a C-level
-    `attrgetter` computes that same thing without the per-event Python frame. Timestamps are compared
-    as STRINGS on purpose, not as epochs: that is what today's order is, and an epoch key would reorder
-    a pool that mixed precisions. `tests/test_perf_equivalence.py` pins it on randomised input.
-    """
-    stamped = [e for e in events if e.ts]
-    if len(stamped) == len(events):
-        stamped.sort(key=_TS_GETTER)
-        return stamped
-    blank = [e for e in events if not e.ts]
-    stamped.sort(key=_TS_GETTER)
-    stamped.extend(blank)
-    return stamped
-
-
-def _is_tail_append(base: list, new: list) -> bool:
-    """Would `_sort_events(base + new)` leave every event of `base` exactly where it is?
-
-    `base` is already in pool order: stamped events by `ts` string, unstamped ones last. A stable
-    sort therefore keeps the whole of `base` in place whenever nothing in `new` sorts before its
-    last element - so this is the same question as "is every new event at or after the end", and it
-    costs one pass over `new` rather than a comparison against the whole pool.
-
-    Two cases, and the second is the one that is easy to get wrong: if `base` ends with an UNSTAMPED
-    event then `base` has unstamped events at its tail, and any stamped newcomer sorts in FRONT of
-    them - only more unstamped events can be appended. `new` may itself be reordered (its stamped
-    events sort before its own blanks); that is fine, this is a claim about `base`.
-    """
-    if not base:
-        return True
-    last = base[-1].ts
-    if not last:
-        return not any(e.ts for e in new)
-    return all(e.ts >= last for e in new if e.ts)
-
-
-_TS_GETTER = operator.attrgetter("ts")
-
-
-def _iso_to_epoch(s: str) -> float:
-    """Epoch seconds from the one timestamp format Iris stores (`to_iso`).
-
-    Hand-parsed rather than `datetime.strptime`, which costs ~8.6 us a call: this runs once per event on
-    every append, and the append re-indexes the WHOLE pool, so on a 1.7 M-event pool strptime alone was
-    ~15 s of the ingest. calendar.timegm on sliced ints is ~5x faster; anything that does not match the
-    fixed layout falls back to the general parser.
-    """
-    if not s:
-        return float("inf")   # unknown — sorts last, matches no window
-    try:
-        return float(timegm((int(s[0:4]), int(s[5:7]), int(s[8:10]),
-                             int(s[11:13]), int(s[14:16]), int(s[17:19]), 0, 0, 0)))
-    except (ValueError, IndexError):
-        try:
-            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
-        except ValueError:
-            return float("inf")
-
-
-def _build_index(events: list) -> dict:
-    """`{e.id: i}` over the whole pool.
-
-    This was briefly chunked with a `time.sleep(0)` between blocks, on the theory that a 13.8 M-iteration
-    Python loop starves every other thread and is why `/api/case` could not answer during a merge. That
-    theory is WRONG and the note is kept so it is not re-derived: CPython already releases the GIL every
-    `sys.getswitchinterval()` (5 ms by default) between bytecodes, so a long pure-Python loop is
-    preempted whether or not it yields, and the mutation test could not tell the two versions apart.
-
-    What actually made the merge unanswerable was memory pressure (the machine swapping) plus one core
-    saturated — and `merged.sort(key=...)`, which precomputes the keys in Python and then compares them
-    in C without releasing the GIL at all. That one is a genuine multi-second stall and no amount of
-    yielding elsewhere fixes it. The answer to "what is it waiting on?" is therefore to SAY so
-    (`enrich.MergeProgress`), not to pretend the wait can be chunked away.
-    """
-    return {e.id: i for i, e in enumerate(events)}
-
-
 def _ids_in_suffix_order(ids: list[str], prefix: str) -> Optional[list[str]]:
     """`ids` ordered by their hex suffix in ONE pass, or None when they are not a clean 1..k run.
 
@@ -4615,21 +4447,6 @@ def _split_by_code(arr: np.ndarray, order: list[str], code: dict[str, int]) -> l
     if e > s:
         groups.append(("", positions[s:e].copy()))   # a source that is gone: extracted, never cached
     return groups
-
-
-def _epochs(events: list[Event]) -> np.ndarray:
-    """Timestamp array for a ts-SORTED event list. Consecutive events almost always share a timestamp
-    (second granularity), so the previous conversion is reused instead of redone."""
-    out = np.empty(len(events), dtype=np.float64)
-    prev_s: Optional[str] = None
-    prev_v = 0.0
-    for i, e in enumerate(events):
-        s = e.ts
-        if s != prev_s:
-            prev_v = _iso_to_epoch(s)
-            prev_s = s
-        out[i] = prev_v
-    return out
 
 
 STORE = Store()
