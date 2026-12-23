@@ -56,7 +56,8 @@ def _unwrap(obj: object) -> list:
     return recs
 
 
-_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')         # never over a line end: a cut line leaves one open
+_SEARCH_HITS = re.compile(r'"hits"\s*:\s*\{[^{}\[]*(?:\{[^{}\[]*\}[^{}\[]*)?"hits"\s*:\s*\[$')
 _CONTAINER = re.compile(r'\s*\[|\{[^\[]{0,2000}?"(?:' + "|".join(LIST_KEYS) + r')"\s*:\s*\[')
 _FIRST_KEY = re.compile(r'\{\s*"[^"]*"')
 _JSON = json.JSONDecoder()
@@ -82,7 +83,9 @@ def _salvage(lines: list[str]) -> Iterator[tuple[object, str]]:
     short or damaged, else its lines one by one. What cannot be read comes out as (None, text)."""
     text = "\n".join(lines)
     m = _CONTAINER.match(text)
-    if m and not any(f'"{k}"' in m.group() for k in TS_KEYS):
+    # its own list, not one inside a record that was cut short (Elasticsearch puts its own one level down)
+    if (m and (_depth(m.group()) <= 2 or _SEARCH_HITS.search(m.group()))
+            and not any(f'"{k}"' in m.group() for k in TS_KEYS)):
         i, n, found = m.end(), len(text), []
         while True:
             while i < n and text[i] in " \t\r\n,":
@@ -105,7 +108,10 @@ def _salvage(lines: list[str]) -> Iterator[tuple[object, str]]:
     for line in lines:
         s = line.strip()
         if s:
-            yield _lone(s), s
+            try:
+                yield (orjson.loads(s) if s[0] in "{[" else None), s
+            except orjson.JSONDecodeError:
+                yield None, s
 
 
 def json_documents(lines: Iterable[str]) -> Iterator[tuple[object, str]]:
