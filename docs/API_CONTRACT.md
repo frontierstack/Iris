@@ -808,6 +808,10 @@ interface CaseSetResponse { entries:CaseSetEntry[]; events:Event[] /*resolved, s
 - `POST   /api/case-set/{eventId}` body `{labels?:string[]; note?:string}` → CaseSetEntry (idempotent; 404 if the event isn't in the active case)
 - `PATCH  /api/case-set/{eventId}` body `{labels?:string[]; note?:string}` → CaseSetEntry (only the given fields change)
 - `DELETE /api/case-set/{eventId}` → `{ok:true}`
+- `POST   /api/case-set/source/{sourceId}` body `{labels?:string[]; limit?:number}` → `{ok:true; added:number; total:number; truncated:boolean; file:string}`.
+  Adds the events of one log file; `labels` defaults to the file name. `truncated` means the file has more events
+  than `limit` and only the first `limit` were added.
+- `DELETE /api/case-set/source/{sourceId}` → `{ok:true; removed:number}` — takes that file's events back out.
 - `GET    /api/case-set/replay` → ReplayContext — read-only, drives the case timeline's Replay view.
   `{events: ReplayEvent[]; valuesChecked; valuesCapped; note}`, one `ReplayEvent` per stamped entry:
   `{eventId; tMs: number|null; precision: 'ms'|'s'|''; beats: ReplayBeat[]}`. `tMs` is the instant in epoch

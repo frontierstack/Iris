@@ -49,12 +49,12 @@ function niceCeil(v: number): number {
 function fmtCount(v: number): string {
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 0 : 1)}M`;
   if (v >= 1_000) return `${(v / 1_000).toFixed(v >= 10_000 ? 0 : 1)}k`;
-  return String(Math.round(v));
+  return String(Math.round(v * 10) / 10);       // the middle tick of 0..3 is 1.5, not 2
 }
 
 /** An x label the analyst can read a time off. Bucket size decides how much of the stamp matters. */
 function fmtX(raw: string, mode: string, bucketSec: number): string {
-  if (mode !== 'time') return raw;
+  if (mode !== 'time') return raw.length > 18 ? `${raw.slice(0, 17)}…` : raw;   // the readout has it whole
   const t = Date.parse(raw);
   if (Number.isNaN(t)) return raw;
   const d = new Date(t);
@@ -200,10 +200,11 @@ export function CaseChartView({ chart, onDelete }: { chart: CaseChart; onDelete?
         <span className="chart__prov">
           {series.map((s) => s.query || '(every event)').join('  ·  ')}
         </span>
-        {(!chart.exact || chart.withoutTimestamp > 0 || chart.truncated) && (
+        {(!chart.exact || chart.withoutTimestamp > 0 || chart.withoutField > 0 || chart.truncated) && (
           <span className="chart__caveat">
             {!chart.exact && `shape read from the first ${chart.counted.toLocaleString()} matches of ${chart.total.toLocaleString()}. `}
             {chart.withoutTimestamp > 0 && `${chart.withoutTimestamp.toLocaleString()} matching event${chart.withoutTimestamp === 1 ? '' : 's'} carr${chart.withoutTimestamp === 1 ? 'ies' : 'y'} no parsed timestamp and ${chart.withoutTimestamp === 1 ? 'is' : 'are'} in no bucket. `}
+            {chart.withoutField > 0 && `${chart.withoutField.toLocaleString()} matching event${chart.withoutField === 1 ? ' has' : 's have'} no ${chart.groupBy} and ${chart.withoutField === 1 ? 'is' : 'are'} in no bar. `}
             {chart.truncated && `${chart.distinctGroups.toLocaleString()} distinct values; the top ${n} are drawn.`}
           </span>
         )}
