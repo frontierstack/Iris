@@ -12,14 +12,6 @@ from ..parsers.memdump import EXTENSIONS as BIN_EXT
 router = APIRouter(prefix="/parsers", tags=["parsers"])
 
 
-def _evtx_available() -> bool:
-    try:
-        import Evtx  # noqa: F401
-        return True
-    except Exception:
-        return False
-
-
 def _entry(name: str, family: str, extensions: list[str], description: str, available: bool = True,
            note: Optional[str] = None) -> dict:
     d: dict = {"name": name, "family": family, "extensions": extensions, "description": description, "available": available}
@@ -40,7 +32,6 @@ def list_parsers() -> list[dict]:
     ocr_ok, ocr_note = _image.ocr_status()
     _sevenz_ok = _importable("py7zr")
     _rar_ok = _importable("rarfile")
-    evtx_ok = _evtx_available()
     xls_ok = True
     try:
         import xlrd  # noqa: F401
@@ -48,8 +39,7 @@ def list_parsers() -> list[dict]:
         xls_ok = False
     return [
         _entry("Windows EVTX", "windows.evtx", [".evtx", ".xml"],
-               "Windows event logs: binary .evtx (python-evtx) or exported XML; EventID, logon type, accounts and IPs.",
-               available=True, note=None if evtx_ok else "binary .evtx needs python-evtx; XML exports still parse"),
+               "Windows event logs: binary .evtx or events exported as XML; EventID, logon type, accounts and IPs."),
         _entry("AWS CloudTrail", "aws.cloudtrail", [".json", ".jsonl", ".gz"],
                "CloudTrail {\"Records\":[...]} documents or JSON lines; IAM identity, region, source IP, error codes."),
         _entry("Kubernetes audit", "k8s.audit", [".jsonl", ".json", ".log"],
@@ -77,14 +67,16 @@ def list_parsers() -> list[dict]:
                available=_xlsx.available(),
                note=None if (_xlsx.available() and xls_ok) else ("install openpyxl" if not _xlsx.available() else "legacy .xls needs xlrd")),
         _entry("Word document (DOCX)", "document.docx", [".docx", ".docm"],
-               "Paragraphs and table rows become lines/events (python-docx).",
-               available=_docx.available(), note=None if _docx.available() else "install python-docx"),
+               "Each line of text and each table row is an event, in the order of the document, then its headers, "
+               "footers, notes and comments.",
+               available=_docx.available(), note=None if _docx.available() else "install lxml"),
         _entry("Image (OCR)", "document.image", list(_image.EXTENSIONS),
                "OCR via tesseract (grayscale + 2x upscale for small images); each recognised line is an event with confidence.",
                available=ocr_ok, note=None if ocr_ok else ocr_note),
         _entry("Binary strings", "binary.strings", list(BIN_EXT),
                "Memory dumps, disk images and any non-UTF-8 file: printable ASCII + UTF-16LE strings (min 6 chars) like "
-               "`strings -a -el`; timestamps, IPs, URLs, e-mails, paths, registry keys and suspicious commands extracted; capped at 200k strings."),
+               "`strings -a -el`; timestamps, IPs, URLs, e-mails, paths, registry keys and suspicious commands extracted. Past 200,000 strings of one file only those that hold "
+               "an address, a path, a time or a suspicious command are listed."),
         _entry("SQLite database", "db.sqlite", list(_sqlite.EXTENSIONS),
                "Opened READ-ONLY (mode=ro&immutable=1 — the evidence file is never written to). Every user table is "
                "enumerated; timestamp columns are decoded from unix s/ms/us/ns, Julian day, WebKit/Chrome and .NET "
