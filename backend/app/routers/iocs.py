@@ -16,8 +16,8 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from ..models import IOC, IOCHit, IocMarker, IOCResponse
-from ..report import MAX_IOC_HITS, _iocs, sample_hit
+from ..models import IOC, IocMarker, IOCResponse
+from ..report import _iocs, note_seen, sample_hit
 from ..store import STORE
 
 router = APIRouter(prefix="/iocs", tags=["iocs"])
@@ -30,6 +30,14 @@ class IOCBody(BaseModel):
     note: str = ""
     # events this indicator came from. They become part of its timeline (see _apply_citations); ids that
     # are not real events are dropped rather than stored, so an indicator can never cite a phantom log.
+    citedEventIds: Optional[list[str]] = None
+
+
+class IOCPatch(BaseModel):
+    """An edit changes what it names: a field left out keeps its value (an empty note clears it)."""
+    kind: Optional[str] = None
+    value: Optional[str] = None
+    note: Optional[str] = None
     citedEventIds: Optional[list[str]] = None
 
 
@@ -63,9 +71,12 @@ def _candidates(value: str, events: list) -> list:
         return events
 
 
-def _locate(value: str, events: list) -> IOC:
-    """Find every place a literal indicator appears: raw, message, entities and field values."""
+def _locate(value: str, events: list, only: Optional[set[str]] = None) -> IOC:
+    """Find every place a literal indicator appears: raw, message, entities and field values.
+    `only` narrows it to those source ids."""
     events = _candidates(value, events)
+    if only is not None:
+        events = [e for e in events if e.sourceId in only]
     needle = value.lower()
     hit = IOC(id="", kind="", value=value, manual=True)
     for e in events:
@@ -77,10 +88,7 @@ def _locate(value: str, events: list) -> IOC:
         hit.count += 1
         if e.file and e.file not in hit.files:
             hit.files.append(e.file)
-        if not hit.firstSeen or e.ts < hit.firstSeen:
-            hit.firstSeen = e.ts
-        if not hit.lastSeen or e.ts > hit.lastSeen:
-            hit.lastSeen = e.ts
+        note_seen(hit, e.ts)
         sample_hit(hit, e)      # every file in `files` keeps a hit to click — see report.sample_hit
     return hit
 
@@ -98,10 +106,7 @@ def _apply_citations(ioc: IOC, cited: list[str]) -> None:
         e = STORE.event(eid)
         if e is None:
             continue  # a stale citation (its source was deleted) is dropped, never invented
-        if not ioc.firstSeen or e.ts < ioc.firstSeen:
-            ioc.firstSeen = e.ts
-        if not ioc.lastSeen or e.ts > ioc.lastSeen:
-            ioc.lastSeen = e.ts
+        note_seen(ioc, e.ts)
         if e.file and e.file not in ioc.files:
             ioc.files.append(e.file)
         if eid not in have:
@@ -110,11 +115,47 @@ def _apply_citations(ioc: IOC, cited: list[str]) -> None:
     ioc.hits.sort(key=lambda h: h.ts)
 
 
-def _all_iocs(scope: str) -> list[IOC]:
+# The last extraction per (scope, sources), with the state it was made from.
+_extracted: dict[tuple, tuple[tuple, list[IOC]]] = {}
+
+
+def _extract(scope: str, only: Optional[set[str]]) -> list[IOC]:
+    """`report._iocs` over the scope, kept until the pool or its detections change.
+
+    It walks every event and every screen that shows indicators asks for it: 0.5 s per million events.
+    Not kept while the detections are being corrected in place, because that pass moves the version
+    only at its end, and only if it changed something.
+    """
+    with STORE.lock:
+        events = STORE.events
+        state = (STORE.version, STORE.case_set_rev if scope == "case" else 0)
+    slot = (scope, None if only is None else frozenset(only))
+    kept = _extracted.get(slot)
+    if kept is None or kept[0] != state:
+        if scope == "case":
+            events = STORE.case_set_events()
+        elif only is not None:
+            events = [e for e in events if e.sourceId in only]
+        kept = (state, _iocs(events))
+        if not STORE._detect_busy and STORE.version == state[0]:
+            for old in [k for k, v in _extracted.items() if v[0][0] != state[0]]:
+                _extracted.pop(old, None)
+            _extracted[slot] = kept
+    # callers mark and extend what they get, so each gets its own copy
+    return [i.model_copy(update={"files": list(i.files), "hits": list(i.hits)}) for i in kept[1]]
+
+
+def _all_iocs(scope: str, case_only: bool = False) -> list[IOC]:
+    """Extracted and hand-added indicators, merged. `case_only` leaves the library's logs out — a
+    report is about the case, while the screen says where in the whole workspace a value turns up."""
     events = STORE.case_set_events() if scope == "case" else STORE.events
+    only: Optional[set[str]] = None
+    if case_only and scope != "case":
+        mine = set(STORE.case_source_ids())
+        only = mine if any(s not in mine for s in list(STORE.sources)) else None
     out: list[IOC] = []
     seen: set[str] = set()
-    for i in _iocs(events):
+    for i in _extract(scope, only):
         i.id = _ioc_id(i.kind, i.value)
         i.addedBy = "extracted"
         seen.add(i.id)
@@ -141,7 +182,7 @@ def _all_iocs(scope: str) -> list[IOC]:
                     existing.note = str(m.get("note") or "") or existing.note
                     _apply_citations(existing, cited)
             continue
-        located = _locate(value, events)
+        located = _locate(value, events, only)
         located.id, located.kind, located.manual = mid, kind, True
         located.note = str(m.get("note") or "")
         located.addedBy = by  # type: ignore[assignment]
@@ -185,6 +226,8 @@ def add_ioc(body: IOCBody) -> IOC:
     value = body.value.strip()
     if not value:
         raise HTTPException(400, "value is required")
+    if STORE.pending:
+        raise HTTPException(409, "no active case — create one first, an indicator is saved on a case")
     kind = (body.kind or "other").strip().lower() or "other"
     iid = _ioc_id(kind, value)
     with STORE.lock:
@@ -199,21 +242,24 @@ def add_ioc(body: IOCBody) -> IOC:
 
 
 @router.patch("/{ioc_id:path}", response_model=IOC)
-def update_ioc(ioc_id: str, body: IOCBody) -> IOC:
+def update_ioc(ioc_id: str, body: IOCPatch) -> IOC:
     with STORE.lock:
-        for m in STORE.manual_iocs:
-            if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == ioc_id:
-                if body.value.strip():
-                    m["value"] = body.value.strip()
-                if body.kind.strip():
-                    m["kind"] = body.kind.strip().lower()
-                m["note"] = body.note.strip()
-                new_id = _ioc_id(m["kind"], m["value"])
-                break
-        else:
+        by_id = {_ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")): m for m in STORE.manual_iocs}
+        m = by_id.get(ioc_id)
+        if m is None:
             raise HTTPException(404, "indicator not found (only manually added ones can be edited)")
+        kind = (body.kind or "").strip().lower() or str(m.get("kind") or "other")
+        value = (body.value or "").strip() or str(m.get("value") or "")
+        new_id = _ioc_id(kind, value)
+        if new_id != ioc_id and new_id in by_id:
+            raise HTTPException(409, "that indicator is already tracked on this case")
+        m["kind"], m["value"] = kind, value
+        if body.note is not None:
+            m["note"] = body.note.strip()
+        if body.citedEventIds is not None:
+            m["citedEventIds"] = [e for e in body.citedEventIds if STORE.event(e)]
     STORE.save_meta()
-    return next((i for i in _all_iocs("all") if i.id == new_id), IOC(id=new_id, kind=body.kind, value=body.value, manual=True))
+    return next((i for i in _all_iocs("all") if i.id == new_id), IOC(id=new_id, kind=kind, value=value, manual=True))
 
 
 @router.delete("/{ioc_id:path}")

@@ -50,9 +50,7 @@ class Attachment(BaseModel):
 def _dir_for(case_id: str) -> Path:
     if case_id != STORE.case_id and case_id not in cases.case_ids():
         raise HTTPException(404, "case not found")
-    d = config.attachment_dir(case_id)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return config.attachment_dir(case_id)
 
 
 def _materialise(case_id: str) -> None:
@@ -102,7 +100,11 @@ async def upload_attachment(case_id: str, file: UploadFile = File(...)) -> Attac
     _materialise(case_id)   # only once the bytes are known-good, so a rejected upload creates nothing
     d = _dir_for(case_id)
     name = f"att-{secrets.token_hex(16)}{ext}"
-    await asyncio.to_thread((d / name).write_bytes, data)   # bind-mount writes are slow; never on the loop
+
+    def write() -> None:                # bind-mount writes are slow; never on the loop
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data)
+    await asyncio.to_thread(write)
     return Attachment(id=name, name=_display_name(file.filename or "", "screenshot"),
                       url=f"/api/cases/{quote(case_id)}/attachments/{name}", contentType=ctype, size=len(data))
 
