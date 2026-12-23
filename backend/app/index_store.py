@@ -36,6 +36,7 @@ _MAGIC = b"IRISSEG2"
 _TAG = 32
 _BLOCK = 4 << 20            # bytes compressed as one block
 _WAITING = 16               # blocks in flight at once, which bounds the memory a save or load adds
+_INLINE = 256 << 10
 
 
 def enabled() -> bool:
@@ -126,6 +127,16 @@ def _pool() -> ThreadPoolExecutor:
     return ThreadPoolExecutor(max_workers=max(1, min(4, (os.cpu_count() or 2) - 1)), thread_name_prefix="iris-index")
 
 
+def _start(pool: ThreadPoolExecutor, size: int, work: Callable, *args: Any) -> Future:
+    """A small block is done here and now: handing it to a thread takes longer than the block does, and a
+    workspace of many small files is nothing but small blocks."""
+    if size >= _INLINE:
+        return pool.submit(work, *args)
+    done: Future = Future()
+    done.set_result(work(*args))
+    return done
+
+
 # --------------------------------------------------------------------------- save
 def _write(seg: Segment, pool: ThreadPoolExecutor) -> int:
     path = _path(seg.sid)
@@ -150,7 +161,8 @@ def _write(seg: Segment, pool: ThreadPoolExecutor) -> int:
                     a = np.diff(a, prepend=a.dtype.type(0))
                 view = memoryview(np.ascontiguousarray(a)).cast("B") if a.size else memoryview(b"")
                 for s in range(0, view.nbytes, _BLOCK):
-                    waiting.append(pool.submit(blockcodec.compress, view[s:s + _BLOCK]))
+                    part = view[s:s + _BLOCK]
+                    waiting.append(_start(pool, part.nbytes, blockcodec.compress, part))
                     if len(waiting) >= _WAITING:
                         put(waiting.popleft().result())
             while waiting:
@@ -227,7 +239,8 @@ class _In:
             view[s:s + size] = blockcodec.decompress(block, size)
 
         for s in range(0, view.nbytes, _BLOCK):
-            self.jobs.append(self.pool.submit(fill, self.take(), s, min(_BLOCK, view.nbytes - s)))
+            size = min(_BLOCK, view.nbytes - s)
+            self.jobs.append(_start(self.pool, size, fill, self.take(), s, size))
             if len(self.jobs) >= _WAITING:
                 self.jobs.popleft().result()
         if rising:

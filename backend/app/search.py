@@ -995,6 +995,7 @@ def _segment(sid: str, events: Sequence[Event], save: bool, tick: Callable[[int]
         seg = index_store.load(sid, len(events))
         if seg is not None:
             off = np.flatnonzero(checksums(events) != seg.sums)
+            seg.sums = None                             # it is on disk already: nothing to write again
             if off.shape[0] <= most:
                 live = _Live(seg, ident, _witnesses(events))
                 changed = {int(addr[r]): events[r] for r in off.tolist()}
