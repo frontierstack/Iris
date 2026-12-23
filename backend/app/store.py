@@ -1205,6 +1205,9 @@ class Store:
                 if path.is_file():
                     self.source_paths[sid] = path
                 return here
+        cached = self._restore_from_cache(src, sid, library, path, opened)
+        if cached is not None:
+            return cached
         kw = {"sid": sid, "path": path, "library_name": library}
         try:
             data, member, codec = self._saved_bytes(src, sid, path, opened)
@@ -1222,6 +1225,26 @@ class Store:
             with self.lock:
                 self.source_unread[sid] = src
         return got
+
+    def _restore_from_cache(self, src: dict[str, Any], sid: str, library: str, path: Path,
+                            opened: dict[str, Any]) -> Optional[Source]:
+        """An attached library file from the parsed-file cache. None = it has to be read.
+
+        The case's copy is the staged file byte for byte, so the size settles that both are still whole.
+        A mapping accepted in the case is in case.json, not in the cache."""
+        if not library or src.get("mapping") or str(src.get("idPrefix") or "") != f"l{sid}":
+            return None
+        try:
+            if path.stat().st_size != (config.LIBRARY_DIR / Path(library).name).stat().st_size:
+                return None
+            if opened.get("cached") != library:
+                opened["cached"], opened["events"] = library, {m[0].id: m for m in pool_store.load(library) or []}
+        except OSError:
+            return None
+        found = opened["events"].pop(sid, None)
+        if found is None or found[0].file != src["file"]:
+            return None
+        return (self._install_cached([found], library, path, "case") or [None])[0]
 
     def _saved_bytes(self, src: dict[str, Any], sid: str, path: Path,
                      opened: dict[str, Any]) -> tuple[Optional[bytes], str, str]:
@@ -1576,20 +1599,22 @@ class Store:
         return source_bytes <= head
 
     def _install_cached_library_file(self, name: str, display: str, path: Path) -> Optional[list[Source]]:
-        """Put a staged file's members straight into the pool from the cache. None = no usable entry.
-
-        This is the whole point of `pool_store`: no read of the file, no parse, no normalization, and
-        no phase-2 queue for a source that was interpreted. The
-        registrations below mirror `add_file` exactly; anything it sets and this does not is a source
-        that behaves subtly differently from a parsed one, which is the failure mode to watch for.
-        """
+        """Put a staged file's members straight into the pool from the cache. None = no usable entry."""
         try:
             members = pool_store.load(name)
         except Exception as exc:  # noqa: BLE001 — a cache may never break a library load
             print(f"[iris] pool cache: {name} failed to load ({type(exc).__name__}: {exc}); parsing it")
             return None
-        if not members:
-            return None
+        return self._install_cached(members, name, path, "library") if members else None
+
+    def _install_cached(self, members: list, name: str, path: Path, origin: str) -> Optional[list[Source]]:
+        """Register cached members and their events. None = this build cannot use them.
+
+        This is the whole point of `pool_store`: no read of the file, no parse, no normalization, and
+        no phase-2 queue for a source that was interpreted. The registrations below mirror `add_file`
+        exactly; anything it sets and this does not is a source that behaves subtly differently from a
+        parsed one, which is the failure mode to watch for.
+        """
         from .parsers.registry import parser_by_name
 
         # Decided before anything is registered: giving up half way would leave the earlier members listed
@@ -1602,6 +1627,7 @@ class Store:
         out: list[Source] = []
         events: list[Event] = []
         for src, evs, errors, member in members:
+            src.origin = origin  # type: ignore[assignment]
             if src.state == "ERROR" and not evs and not src.events:
                 # The refusal the container came with (see `_add_library_members`). It never had a
                 # parser — `_failed_source` registers no `source_parsers` entry either — so it is
@@ -1613,7 +1639,7 @@ class Store:
                         continue
                     self.sources[src.id] = src
                     self.source_paths[src.id] = path
-                    self.source_origin[src.id] = "library"
+                    self.source_origin[src.id] = origin
                     self.source_library[src.id] = name
                     if member:
                         self.source_member[src.id] = member
@@ -1631,7 +1657,7 @@ class Store:
                 self.sources[src.id] = src
                 self.source_paths[src.id] = path
                 self.source_parsers[src.id] = parser
-                self.source_origin[src.id] = "library"
+                self.source_origin[src.id] = origin
                 self.source_library[src.id] = name
                 self.source_prefix[src.id] = f"l{src.id}"
                 self.source_parse_errors[src.id] = errors
@@ -2338,7 +2364,7 @@ class Store:
         if self._raw_first_ok(parser):
             # Phase 1: the lines land in the pool and the index NOW; the parse and the normalization that
             # cost 85% of ingest are queued behind it. See app/enrich.py for the measurements.
-            sig = pool_store.signature(library_name) if origin == "library" and pool_store.enabled() else ""
+            sig = pool_store.signature(library_name) if id_prefix == f"l{sid}" and pool_store.enabled() else ""
             events = self._raw_source(sid, data, fp.state, fp.confidence, path=path if streamed else None,
                                       size=size, codec=stream_codec)
             if not self._settle_raw(sid) and sig:
@@ -2391,11 +2417,10 @@ class Store:
                     name = self.source_library.get(sid, "")
                     member = self.source_member.get(sid, "")
 
-                def still() -> bool:            # not interpreted meanwhile, nor deleted, nor filed into a case
+                def still() -> bool:            # not interpreted meanwhile, nor deleted
                     with self.lock:
                         now = self.sources.get(sid)
-                        return (now is not None and now.enrich != "enriched" and now.events == len(events)
-                                and self.source_origin.get(sid) == "library")
+                        return now is not None and now.enrich != "enriched" and now.events == len(events)
                 if still():
                     pool_store.save_member(name, src, events, 0, member, sig=sig, still=still)
             except Exception as exc:  # noqa: BLE001 — a cache write may never fail an ingest
@@ -2796,20 +2821,18 @@ class Store:
 
         With `spool` most of the entry is on disk already and `in_file_order` completes it.
 
-        Case-origin sources are deliberately not cached: their bytes live under `cases/<id>/uploads/`,
-        they are restored from case.json with ids allocated by that file's order, and a case can be
-        deleted, restored from the trash or detached — an extra copy of its events keyed on a library
-        path would be a second source of truth for evidence that already has one.
+        One filed into a case is still that library file, with the same ids. A log uploaded straight into
+        a case is not cached, not even after it is taken out: its ids are numbered by the case.
         """
         try:
             with self.lock:
                 name = self.source_library.get(sid, "")
                 src = self.sources.get(sid)
-                origin = self.source_origin.get(sid, "case")
+                ours = self.source_prefix.get(sid) == f"l{sid}"
                 errors = self.source_parse_errors.get(sid, 0)
                 member = self.source_member.get(sid, "")
             tick = (lambda done, n: self._tail(sid, "caching", 100.0 * done / max(1, n))) if report else None
-            if not name or src is None or origin != "library":
+            if not name or src is None or not ours:
                 return False
             if spool is not None and spool.finish(src, in_file_order or [], errors, member):
                 return True
@@ -2845,8 +2868,7 @@ class Store:
         """
         try:
             with self.lock:
-                targets = [sid for sid, origin in self.source_origin.items()
-                           if origin == "library" and self.source_library.get(sid)]
+                targets = [sid for sid in self.source_origin if self.source_library.get(sid)]
             targets = [sid for sid in targets
                        if pool_store.has_member(self.source_library.get(sid, ""), sid)]
             if not targets:
