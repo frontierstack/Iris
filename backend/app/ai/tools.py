@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import ipaddress
 import json
 import os
 import re
@@ -3863,6 +3864,16 @@ def _remove_events_from_case(args: dict[str, Any], ctx: RunContext) -> dict[str,
     return out
 
 
+def _ioc_kind(kind: Any, value: str) -> str:
+    """The kind to file an indicator under: an address is the version it is, whatever it was called."""
+    said = _s(kind, 60).strip().lower() or "other"
+    try:
+        version = ipaddress.ip_address(value.strip()).version
+    except ValueError:
+        return said
+    return f"ipv{version}" if said in ("ip", "ipv4", "ipv6", "address", "ip-address", "other") else said
+
+
 @tool("add_ioc",
       "Record an indicator of compromise on the case. Cite the event ids it came from: they become the "
       "indicator's timeline, which is how the analyst answers 'when did we first see this'. Unknown "
@@ -3883,7 +3894,7 @@ def _add_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     value = _s(args.get("value"), 500).strip()
     if not value:
         raise ToolError("value is required")
-    kind = (_s(args.get("kind"), 60).strip().lower() or "other")
+    kind = _ioc_kind(args.get("kind"), value)
     # WHY is required. An indicator with no note is a bare value on the case — reported as "not much
     # reference as to why those iocs were added" — and the analyst cannot act on, or stand behind, a
     # value nobody explained. Refused rather than accepted empty, so the model supplies it now.
@@ -5059,7 +5070,7 @@ def _update_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                 after["value"] = _s(args.get("value"), 500).strip()
                 if not after["value"]:
                     raise ToolError("value cannot be blanked — delete_ioc removes an indicator")
-            after["kind"] = _s(args.get("kind"), 60).strip().lower() or before["kind"]
+            after["kind"] = _ioc_kind(args.get("kind") or before["kind"], str(after["value"] or ""))
             if args.get("note") is not None:
                 after["note"] = _prose(args.get("note"), 600)
             new_id = _ioc_id(str(after["kind"] or "other"), str(after["value"] or ""))
