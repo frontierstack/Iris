@@ -148,7 +148,7 @@ def binary_hint(filename: str, data: bytes) -> Optional[BaseParser]:
     if head.startswith(SQLITE_MAGIC) or head.startswith(SQLITE_SIBLING_MAGIC) or lower.endswith(SQLITE_SIBLINGS):
         return SqliteParser(filename)
     # Outlook .msg is an OLE2 compound document — same magic as legacy .xls, so key off the extension.
-    if lower.endswith((".msg", ".eml", ".mbox", ".mbx")):
+    if lower.endswith(EmailParser.extensions):
         return EmailParser()
     if image_magic(head) or lower.endswith(ImageParser.extensions):
         return ImageParser()
