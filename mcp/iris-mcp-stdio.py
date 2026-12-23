@@ -32,7 +32,7 @@ import sys
 import urllib.error
 import urllib.request
 
-BASE = os.environ.get("IRIS_URL", "http://localhost:8000").rstrip("/")
+BASE = os.environ.get("IRIS_URL", "http://127.0.0.1:8000").rstrip("/")
 URL = BASE if BASE.endswith("/api/mcp") else BASE + "/api/mcp"
 TOKEN = os.environ.get("IRIS_MCP_TOKEN", "").strip()
 TIMEOUT = float(os.environ.get("IRIS_MCP_TIMEOUT", "180"))
@@ -44,28 +44,41 @@ def log(msg: str) -> None:
     print(f"[iris-mcp] {msg}", file=sys.stderr, flush=True)
 
 
-def post(payload: dict) -> dict | None:
+session = ""      # the id Iris hands out on initialize; it is how later calls carry the client's name
+
+
+def post(payload: dict | list) -> dict | list | None:
+    global session
     body = json.dumps(payload).encode()
     req = urllib.request.Request(URL, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json, text/event-stream")
     if TOKEN:
         req.add_header("Authorization", f"Bearer {TOKEN}")
+    if session:
+        req.add_header("Mcp-Session-Id", session)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        session = resp.headers.get("Mcp-Session-Id") or session
         if resp.status == 202:
             return None
         raw = resp.read()
         return json.loads(raw) if raw else None
 
 
-def error_for(msg: dict, code: int, text: str) -> dict:
-    return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": code, "message": text}}
+def error_for(msg: dict | list, code: int, text: str) -> dict | list | None:
+    """The error reply for a request, one per request for a batch, None when nobody expects a reply."""
+    if isinstance(msg, list):
+        return [e for e in (error_for(m, code, text) for m in msg) if e] or None
+    if not isinstance(msg, dict) or "id" not in msg:
+        return None
+    return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": text}}
 
 
 def main() -> int:
     log(f"bridging stdio → {URL}")
-    for line in sys.stdin:
-        line = line.strip()
+    # MCP is UTF-8. sys.stdin decodes with the system code page on Windows, which garbles or rejects it.
+    for raw in sys.stdin.buffer:
+        line = raw.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
@@ -89,7 +102,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             reply = error_for(msg, -32000, f"{type(exc).__name__}: {exc}")
         # A notification gets no reply — writing one would break the client's request/response pairing.
-        if reply is None or "id" not in msg:
+        if reply is None or (isinstance(msg, dict) and "id" not in msg):
             continue
         sys.stdout.write(json.dumps(reply) + "\n")
         sys.stdout.flush()
