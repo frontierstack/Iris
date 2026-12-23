@@ -235,7 +235,7 @@ def get_settings() -> Settings:
 def mask_key(key: str) -> str:
     if not key:
         return ""
-    return "••••" + key[-4:]
+    return "••••" + (key[-4:] if len(key) >= 12 else "")    # the last 4 of a short one is most of it
 
 
 def is_masked(value: str) -> bool:

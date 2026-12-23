@@ -270,8 +270,5 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         # this — same-origin fetch/XHR send the cookie on their own. HttpOnly so a script cannot read
         # it back out; SameSite=strict so it is never attached to a cross-site request, which is what
         # keeps the cookie from re-opening the CSRF hole the Origin check just closed.
-        token = security.auth_token()
-        if security.constant_eq(request.query_params.get("token", ""), token):
-            response.set_cookie(security.COOKIE_NAME, token, httponly=True, samesite="strict",
-                                path="/", max_age=30 * 24 * 3600)
+        security.plant_token_cookie(request.query_params.get("token", ""), response)
         return response
