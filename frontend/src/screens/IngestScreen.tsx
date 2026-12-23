@@ -763,7 +763,7 @@ export function IngestScreen() {
   // freshly loaded tab rebuilds its progress UI from.
   const jobsQ = useQuery({
     queryKey: ['jobs'],
-    queryFn: () => api.jobs(50),
+    queryFn: () => api.jobs(500),   // the most the server gives: a failure behind a long queue still shows
     refetchInterval: (q) => (q.state.data?.active ? JOB_POLL_ACTIVE : JOB_POLL_IDLE),
   });
   // bytes this tab has pushed, per job id — the server cannot know it until the body is complete
@@ -909,7 +909,9 @@ export function IngestScreen() {
   }, [dropped, jobRows]);
   const failedJobs = jobRows.filter((j) => j.state === 'error').length;
   const finishedJobs = jobRows.filter((j) => j.state === 'ready').length + failedJobs;
-  const activeJobs = jobRows.length - finishedJobs;
+  // ...and the running ones past that page are counted, though not listed
+  const beyond = Math.max(0, (jobsQ.data?.active ?? 0) - (jobsQ.data?.jobs ?? []).filter((j) => j.state !== 'ready' && j.state !== 'error').length);
+  const activeJobs = jobRows.length - finishedJobs + beyond;
   const clearJobs = useMutation({ mutationFn: api.clearJobs, onSuccess: refreshJobs, onError: (e) => toast.error('Could not clear the list', e) });
   const lib = useLibrary();
   const stagedCount = (lib.data ?? []).filter((f) => !f.caseId && !f.inActiveCase).length;
@@ -1087,8 +1089,8 @@ export function IngestScreen() {
                 </div>
               ))}
               {shownRows.map((j) => <JobRow key={j.id} job={j} pct={localPct[j.id]} localError={localErr[j.id]} />)}
-              {hiddenRows > 0 && (
-                <div className="upload-more">and {fmtInt(hiddenRows)} more waiting their turn</div>
+              {hiddenRows + beyond > 0 && (
+                <div className="upload-more">and {fmtInt(hiddenRows + beyond)} more waiting their turn</div>
               )}
             </div>
           </div>
