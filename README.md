@@ -34,7 +34,7 @@ is off until you configure it.
 
 | | |
 |---|---|
-| **Ingest** | Syslog, nginx, EVTX, CloudTrail, k8s audit, JSONL, CSV and delimited text, XLSX, DOCX, PDF, `.eml`/`.mbox`/`.msg`, SQLite databases, pcap/pcapng, memory dumps, screenshots (OCR), archives, and unknown text. Format is decided by content, not by extension. |
+| **Ingest** | Syslog, nginx, Zeek, EVTX, CloudTrail, k8s audit, JSONL, CSV and delimited text, XLSX, DOCX, PDF, `.eml`/`.mbox`/`.msg`, SQLite databases, pcap/pcapng, memory dumps, screenshots (OCR), archives, and unknown text. Format is decided by content, not by extension. |
 | **Two-phase ingest** | Raw lines are searchable *before* they are interpreted. Splitting fields out of a line is roughly 15 % of ingest and normalizing it is the other 85 %, so Iris does the second half in the background, per source, on demand. |
 | **Search** | `user:svc_deploy AND src_ip:45.83.140.22`, free text, `NOT`/`OR`, quotes, wildcards, `\:` escaping. Columns are configurable over any parsed field, and every value on screen is a one-click include (`+`) or exclude (`−`). |
 | **Detections** | 118 Sigma-like built-ins — 106 per-event, plus 12 that read the entity graph — across web, identity, Windows, Linux, AWS, Azure/Entra ID, Microsoft 365, Defender, Kubernetes, mail and packet captures. Every constant is editable, and a custom rule is a regex or a set of typed conditions. Each one carries a second opinion where a bare pattern would be noisy: a public API key in a news-feed URL is not a leaked secret, `whoami` is not an attack, and NTLM between computer accounts is not lateral movement. |

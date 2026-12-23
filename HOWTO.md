@@ -532,7 +532,7 @@ with no case at all. A case adds curation: a timeline, notes, indicators, accept
 Drop files on the drop zone or click **Choose files**. Everything lands in the workspace, parsed and searchable at
 once; filing a log into a case is a separate step on the row afterwards.
 
-Supported: text logs (nginx/syslog/plaintext), `.evtx` and EVTX XML, JSON/JSONL/CloudTrail/k8s audit, CSV/TSV/
+Supported: text logs (nginx/syslog/Zeek/plaintext), `.evtx` and EVTX XML, JSON/JSONL/CloudTrail/k8s audit, CSV/TSV/
 pipe-delimited, SQLite databases, packet captures (`.pcap`/`.pcapng`/`.cap`), `.eml`/`.mbox`/`.msg`, PDF, XLSX/XLS, DOCX, images via OCR, memory/binary dumps
 (strings + IOC extraction), and `zip`/`tar`/`gz`/`bz2`/`xz`/`7z` archives (nested to depth 3). Unknown layouts land
 in state **MAP** — click the row to edit the field mapping or press **Suggest with AI**.
