@@ -212,10 +212,8 @@ def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], t
     # The cache matters more than it looks: an export is mostly runs of lines sharing one second, so
     # this turns the parse into a dict hit for nearly every line after the first of each second.
     ts_cache: dict[str, str] = {}
-    # ...and it must be BOUNDED. It is keyed on the matched TEXT, and a Zeek log writes a distinct
-    # microsecond epoch on nearly every line, so on a 22.7 M-line conn.log the "cache" held an entry
-    # per line on top of the pool it was building. The runs it exists for are consecutive, so a small
-    # window keeps every hit that matters.
+    # ...and it must be BOUNDED: it holds an entry per distinct second (or per refused stamp), and the
+    # runs it exists for are consecutive, so a small window keeps every hit that matters.
     ts_cap = TS_CACHE_MAX
     lead = leading_ts
     # The read stops BEFORE the machine runs out, rather than at it. Past the floor the next
@@ -246,11 +244,8 @@ def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], t
         # No fields/entities/detections and no explicit msg: `Event` derives msg from raw[:200] and
         # points the three containers at the shared frozen empties. On a gigabyte of DNS log that is
         # the difference between ~666 and ~386 bytes an event — see the note in models.py.
-        append(Event(
-            id=f"{pre}{n:x}",
-            ts=lead(line, ts_cache), source=family, sourceId=sid, file=filename, host="", user="",
-            msg=line[:MAX_RAW_PREVIEW], sev="info", raw=line,
-        ))
+        append(Event(f"{pre}{n:x}", lead(line, ts_cache), family, sid, filename, "", "",
+                     line[:MAX_RAW_PREVIEW], "info", line))
         n += 1
         # the raw phase is fast but not instant on a gigabyte, and a progress bar that only ever reads
         # 0% or 100% is the same "is it hung?" question this whole change exists to answer

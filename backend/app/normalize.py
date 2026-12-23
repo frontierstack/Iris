@@ -50,6 +50,8 @@ _KIBANA_RE = re.compile(
 # value as text and a `1724580000123.456` as nothing at all. The unit is decided by the INTEGER digit
 # count in `epoch_to_datetime`, never by magnitude guessing past that.
 _EPOCH_RE = re.compile(r"^(\d{10}|\d{13}|\d{16}|\d{19})(\.\d+)?$")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_EPOCH_DIGITS = frozenset((10, 13, 16, 19))
 _MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
 # "08/21/2024 1:14 pm", "21/08/2024 10:14:02" - the Windows / Excel / US export shape, and the one common
 # stamp that had NO fast path: it fell all the way to dateutil at ~150 us a call, i.e. ~40 % of a plain
@@ -93,6 +95,18 @@ _DATEISH_RE = re.compile(
 )
 
 
+# A time with no date. dateutil would put it on 1 January; it dates nothing on its own.
+_TIME_OF_DAY_RE = re.compile(
+    r"(?:[A-Za-z]{3,9},? +)?T?\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)? ?(?:[ap]\.?m\.?)? ?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2})?", re.I)
+
+
+def _future_day(dt: datetime) -> bool:
+    """Is `dt` after tomorrow? By whole days, so the answer holds until midnight."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp() // 86_400 > time.time() // 86_400 + 1
+
+
 def _tz_from(text: Optional[str]) -> timezone:
     if not text or text == "Z":
         return UTC
@@ -111,16 +125,28 @@ _TS_MIN_YEAR = 1990
 _TS_FUTURE_SLACK = timedelta(days=2)   # clock skew and genuinely-ahead-of-UTC hosts, nothing more
 
 
+_FUTURE_LIMIT = [datetime(_TS_MIN_YEAR, 1, 1, tzinfo=UTC)]    # the last limit read off the clock
+
+
 def _plausible(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
         return None
     try:
-        if dt.year < _TS_MIN_YEAR or dt > datetime.now(UTC) + _TS_FUTURE_SLACK:
+        if dt.year < _TS_MIN_YEAR:
             return None
+        # The limit only ever moves forward, so a stamp under the last one read needs no new reading.
+        if dt > _FUTURE_LIMIT[0]:
+            _FUTURE_LIMIT[0] = datetime.now(UTC) + _TS_FUTURE_SLACK
+            if dt > _FUTURE_LIMIT[0]:
+                return None
     except (ValueError, OverflowError):
         return None
     return dt
 
+
+# " +0200": the offset set apart by a space, as Ruby, git and strftime("%z") write it. The bounds keep a
+# number that merely follows the time (" -1234") from moving it.
+SPACED_OFFSET = r" [+-](?:0\d|1[0-4]):?[0-5]\d(?![\d:.-])"
 
 # One pass over the head of a line to find a timestamp, for the RAW phase — where the whole point is
 # to spend almost nothing per line. It matches only the shapes that actually lead a log line, and it
@@ -129,7 +155,7 @@ def _plausible(dt: Optional[datetime]) -> Optional[datetime]:
 # timestamp in the middle of a line is as likely to be something else's.
 _LEAD_TS = re.compile(
     r"^[\"'\[( \t]{0,3}("
-    r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?'      # ISO-8601
+    r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2}|' + SPACED_OFFSET + r')?'   # ISO-8601
     r'|[A-Za-z]{3,9}\s+\d{1,2},\s*\d{4}\s*@\s*\d{1,2}:\d{2}:\d{2}(?:\.\d{1,6})?'        # Kibana export
     r'|\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s[+-]\d{4})?'                          # nginx
     r'|[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}'                                          # syslog
@@ -144,28 +170,139 @@ _BRACKET_TS = re.compile(r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s[+-]
 _BRACKET_SCAN = 120
 
 
-def leading_ts(line: str, cache: Optional[dict] = None) -> str:
-    """The ISO-8601 UTC timestamp a line STARTS with, or "" — cheap enough for every line of a GB.
+# What the fast paths below format with. A stamp they cannot place with certainty (an offset, a day that
+# is not wholly in the plausible past, a digit outside 0-9) takes the regex road instead.
+_LEAD_PUNCT = frozenset("\"'[( \t")
+_D2 = tuple(f"{i:02d}" for i in range(60))
+_HOURS = frozenset(_D2[:24])
+_SIXTY = frozenset(_D2)
+_EPOCH_MIN = int(datetime(_TS_MIN_YEAR, 1, 1, tzinfo=UTC).timestamp())
+_FUTURE_SEC = int(_TS_FUTURE_SLACK.total_seconds())
+_ISO_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_DAYS: dict[str, str] = {}       # "2026-08-17" -> "2026-08-17T"; at most one entry per day since 1990
+_EPOCH_DAYS: dict[int, str] = {}     # days since 1970 -> the same prefix
 
-    Returns text, not a datetime, because that is what `Event.ts` holds. A `cache` keyed on the
-    matched text is worth passing when whole runs of lines share a second (a DNS or proxy export is
-    mostly that), which turns the parse into a dict hit.
+
+def _iso_day(text: str) -> str:
+    """`YYYY-MM-DDT` when `text` is a real day that lies wholly inside `_plausible`'s window, else ""."""
+    if not _ISO_DAY_RE.fullmatch(text):
+        return ""
+    try:
+        start = int(datetime(int(text[:4]), int(text[5:7]), int(text[8:]), tzinfo=UTC).timestamp())
+    except ValueError:
+        return ""
+    if start < _EPOCH_MIN or start + 86_400 > time.time() + _FUTURE_SEC:
+        return ""
+    out = _ISO_DAYS[text] = text + "T"
+    return out
+
+
+def _epoch_iso(sec: int) -> str:
+    """`to_iso` of a whole epoch second, or "" when `_plausible` might refuse it."""
+    if not _EPOCH_MIN <= sec < time.time() + _FUTURE_SEC - 1:
+        return ""
+    day, s = divmod(sec, 86_400)
+    pre = _EPOCH_DAYS.get(day)
+    if pre is None:
+        pre = _EPOCH_DAYS[day] = datetime.fromtimestamp(day * 86_400, tz=UTC).isoformat()[:11]
+    return f"{pre}{_D2[s // 3600]}:{_D2[s // 60 % 60]}:{_D2[s % 60]}Z"
+
+
+def leading_ts(line: str, cache: Optional[dict] = None) -> str:
+    """The ISO-8601 UTC timestamp a line STARTS with, or "" - cheap enough for every line of a GB.
+
+    `Event.ts` holds whole seconds, so everything here is keyed on the second: a log that writes a
+    distinct microsecond on every line still hits `cache` for every line but the first of each second.
 
     This reads the line; it does not GUESS. Anything it cannot recognise returns "" and the event is
-    honestly timestampless — see the raw-phase rule in CLAUDE.md.
+    honestly timestampless. The ISO and epoch branches answer only what the regexes below would answer,
+    and leave everything else to them (`tests/test_fast_timestamps.py` fuzzes one against the other).
     """
-    m = _LEAD_TS.match(line, 0, _LEAD_SCAN) or _BRACKET_TS.search(line, 0, _BRACKET_SCAN)
-    if m is None:
-        return ""
-    text = m.group(1)
-    if cache is not None:
-        got = cache.get(text)
+    if cache is None:
+        cache = {}
+    s = line
+    c = line[:1]
+    if c in _LEAD_PUNCT:
+        i = 1
+        while i < 3 and line[i:i + 1] in _LEAD_PUNCT:
+            i += 1
+        s = line[i:i + _LEAD_SCAN]
+        c = s[:1]
+    key = ""
+    if c.isdecimal():
+        if s[4:5] == "-":
+            sep = s[10:11]
+            if sep == "T" or sep == " ":
+                tail = s[19:20]
+                if tail == ".":
+                    frac = s[20:31]
+                    whole = "+" not in frac and "-" not in frac
+                elif tail == " ":
+                    tail = s[20:21]
+                    whole = tail != "+" and tail != "-"
+                else:
+                    whole = tail != "+" and tail != "-"
+                if whole:                       # nothing after the second can move it
+                    key = s[:19]
+                    got = cache.get(key)
+                    if got is not None:
+                        return got
+                    day = _ISO_DAYS.get(s[:10]) or _iso_day(s[:10])
+                    if (day and s[13:14] == ":" and s[16:17] == ":" and s[11:13] in _HOURS
+                            and s[14:16] in _SIXTY and s[17:19] in _SIXTY):
+                        got = cache[key] = f"{day}{s[11:19]}Z"
+                        return got
+        elif s[:10].isdecimal() and len(s) > 9:
+            n = 10
+            while n < 20 and s[n:n + 1].isdecimal():
+                n += 1
+            if n in _EPOCH_DIGITS:              # s / ms / us / ns: the first ten digits are the second
+                key = s[:10]
+                got = cache.get(key)
+                if got is not None:
+                    return got
+                got = _epoch_iso(int(key))
+                if got:
+                    cache[key] = got
+                    return got
+        elif "/" not in s[1:3] and "-" not in s[1:3]:
+            c = ""                              # an address, a counter: no leading shape starts this way
+    elif c == "<":                              # syslog on the wire: `<34>Oct 11 ...`, `<165>1 2026-...`
+        i = line.find(">", 1, 5)
+        if i > 1 and line[1:i].isdecimal():
+            i += 3 if line[i + 1:i + 3] == "1 " else 1
+            return leading_ts(line[i:], cache)
+    elif s[3:4] == " ":                         # a month name: syslog, or the Kibana export's "Aug 17, 2026 @ "
+        got = cache.get(s[:23] if s[6:7] == "," else s[:22] if s[5:6] == "," else s[:15])
         if got is not None:
             return got
-    dt = parse_ts(text)
-    out = to_iso(dt) if dt is not None else ""
-    if cache is not None:
-        cache[text] = out
+    m = _LEAD_TS.match(line, 0, _LEAD_SCAN) if c else None
+    if m is None:
+        # An access log: `[` + 26 characters + `]`. Runs of lines share it, so look before scanning.
+        i = line.find("[", 0, _BRACKET_SCAN)
+        if i < 0:
+            return ""
+        if line[i + 3:i + 4] == "/" and line[i + 27:i + 28] == "]" and i + 28 <= _BRACKET_SCAN:
+            got = cache.get(line[i + 1:i + 27])
+            if got is not None:
+                return got
+        m = _BRACKET_TS.search(line, 0, _BRACKET_SCAN)
+        if m is None:
+            return ""
+    text = base = m.group(1)
+    dot = text.find(".")
+    if dot > 0:
+        j = dot + 1
+        while text[j:j + 1].isdecimal():
+            j += 1
+        base = text[:dot] + text[j:]
+    got = cache.get(base)
+    if got is not None:
+        return got
+    dt = parse_ts(base)
+    if dt is not None and base is not text and dt > datetime.now(UTC) + timedelta(days=1):
+        dt = parse_ts(text)                     # near the plausibility limit the fraction decides
+    out = cache[base] = to_iso(dt) if dt is not None else ""
     return out
 
 
@@ -182,15 +319,10 @@ def _now_year() -> int:
     return _YEAR_CACHE[0]
 
 
-# (text, year) -> datetime | None for text that does NOT parse. Consecutive log lines share a second,
-# an export shares a second across dozens of rows, and every parser asks for the same stamp again on
-# every line of it, so on a real corpus most calls are a dict hit (~0.15 us) instead of a regex
-# dispatch plus a datetime construction (~2-3 us) or, for the dateutil fallback, ~150 us. Keyed on the
-# RESOLVED year, because the syslog shape and the dateutil default read it, so a process that crosses
-# New Year cannot serve last year's answer. Two kinds of result are never stored: a stamp `_plausible`
-# refused (that verdict depends on the clock - a stamp two days ahead is refused today and accepted
-# next week) and nothing else; an unparseable string IS stored, because "-" and a header cell repeat
-# as hard as a real stamp. Bounded by clearing: a pool of distinct stamps cannot grow it without limit.
+# (text, year asked for, today) -> datetime | None for text that does NOT parse. Consecutive lines share
+# a second and every parser asks for the same stamp again, so on a real log most calls are a dict hit.
+# The day is in the key because a stamp with no year is read against today. A stamp `_plausible` refused
+# is not stored: that verdict depends on the clock. Bounded by clearing.
 _TS_MEMO: dict = {}
 _TS_MEMO_MAX = 200_000
 _MISS = object()
@@ -200,19 +332,53 @@ def parse_ts(text: str, default_year: Optional[int] = None) -> Optional[datetime
     """Parse many timestamp formats into an aware UTC datetime. Returns None on failure.
 
     "Failure" INCLUDES a successful parse of something that cannot be a log timestamp — see `_plausible`.
+    A stamp with no year in it is the latest one that is not in the future: in January, a December line
+    is last year's. `default_year` pins the year instead.
     """
-    year = default_year or _now_year()
-    key = (text, year)
+    key = (text, default_year, time.time() // 86_400)
     got = _TS_MEMO.get(key, _MISS)
     if got is not _MISS:
         return got
-    dt = _parse_ts_raw(text, year)
+    dt = _direct_ts(text)
+    if dt is not None and dt.microsecond:
+        return _plausible(dt)       # a stamp to the microsecond does not repeat: nothing to remember
+    if dt is None:
+        dt = _parse_ts_raw(text, default_year)
     out = _plausible(dt)
     if dt is None or out is not None:
         if len(_TS_MEMO) >= _TS_MEMO_MAX:
             _TS_MEMO.clear()
         _TS_MEMO[key] = out
     return out
+
+
+def _direct_ts(text: str) -> Optional[datetime]:
+    """The two commonest written forms, read by position: ISO-8601 to the second in UTC (`Z` or no zone,
+    any fraction) and an epoch. None for anything else, including a malformed one of these - the caller
+    then asks `_parse_ts_raw`, which is the definition of what each string means."""
+    if text[4:5] == "-":
+        if (text[7:8] != "-" or text[13:14] != ":" or text[16:17] != ":" or text[10:11] not in ("T", " ")
+                or text[11:13] > "23"):
+            return None
+        tail = text[19:]
+        if tail == "" or tail == "Z":
+            us = "000000"
+        elif tail[0] == "." or tail[0] == ",":
+            digits = tail[1:-1] if tail[-1] == "Z" else tail[1:]
+            if not digits.isdecimal() or len(digits) > 9:
+                return None
+            us = digits[:6].ljust(6, "0")
+        else:
+            return None
+        try:
+            return datetime.fromisoformat(f"{text[:10]}T{text[11:19]}.{us}+00:00")
+        except ValueError:
+            return None
+    if text[:10].isdecimal():
+        digits, dot, frac = text.partition(".")
+        if len(digits) in _EPOCH_DIGITS and digits.isdecimal() and (frac.isdecimal() if dot else True):
+            return epoch_to_datetime(digits, dot + frac)
+    return None
 
 
 def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[datetime]:
@@ -250,11 +416,19 @@ def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[dat
     m = _SYSLOG_RE.match(text)
     if m:
         mon, d, h, mi, s = m.groups()
-        year = default_year or datetime.now(UTC).year
-        try:
-            return datetime(year, _MONTHS[mon.lower()], int(d), int(h), int(mi), int(s), tzinfo=UTC)
-        except (ValueError, KeyError):
+        month = _MONTHS.get(mon.lower())
+        if month is None:
             return None
+        year = default_year or _now_year()
+        # one year back for a date still to come; up to eight for 29 February
+        for y in (year,) if default_year else range(year, year - 9 if (month, int(d)) == (2, 29) else year - 2, -1):
+            try:
+                dt = datetime(y, month, int(d), int(h), int(mi), int(s), tzinfo=UTC)
+            except ValueError:
+                continue
+            if default_year or not _future_day(dt):
+                return dt
+        return None
     m = _KIBANA_RE.match(text)
     if m:
         mon, d, y, h, mi, sec, frac, tzs = m.groups()
@@ -274,10 +448,14 @@ def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[dat
     # dateutil is the last resort and by far the loosest: it happily reads "1.6", "2096" or a version
     # string as a date. Require a separator-bearing shape (2026-08-18, 18/08/2026, 08.18.26 …) or a month
     # name before handing it the string at all.
-    if not _DATEISH_RE.search(text):
+    if not _DATEISH_RE.search(text) or _TIME_OF_DAY_RE.fullmatch(text):
         return None
+    year = default_year or _now_year()
     try:
-        dt = dtparser.parse(text, fuzzy=False, default=datetime(default_year or datetime.now(UTC).year, 1, 1, tzinfo=UTC))
+        dt = dtparser.parse(text, fuzzy=False, default=datetime(year, 1, 1, tzinfo=UTC))
+        if not default_year and dt.year == year and _future_day(dt):
+            # still to come: last year's, unless the year was written (then this reads the same again)
+            dt = dtparser.parse(text, fuzzy=False, default=datetime(year - 1, 1, 1, tzinfo=UTC))
     except (ValueError, OverflowError, TypeError):
         return None
     if dt.tzinfo is None:
@@ -307,42 +485,31 @@ def epoch_to_datetime(digits: str, frac: str = "") -> Optional[datetime]:
         keep = {1: 6, 1_000: 3}.get(scale, 0)
         if frac and keep:
             micro += int(frac[1:1 + keep].ljust(keep, "0"))
-        return datetime.fromtimestamp(secs, tz=UTC).replace(microsecond=min(micro, 999_999))
+        return _EPOCH + timedelta(0, secs, micro)
     except (OverflowError, OSError, ValueError):
         return None
 
 
+_DAY_PREFIX: dict[int, str] = {}     # date ordinal -> "YYYY-MM-DDT"
+
+
 def to_iso(dt: datetime) -> str:
-    """The one format `Event.ts` is ever written in. Byte-identical to the `strftime` it replaced.
+    """The one format `Event.ts` is ever written in: `YYYY-MM-DDTHH:MM:SSZ`, whole seconds, UTC.
 
-    This is called once per STAMPED event, on every parse, every re-parse and every pool-cache miss,
-    so it sits directly in the ingest hot loop. `strftime` re-derives the whole `struct_time` and
-    walks a format string in the C library for it: measured on this machine, **4.79 us per call
-    against 1.59 us** for the same characters built from the datetime's own integer fields — ~6 % of
-    `normalize_batch` end to end (49.9 -> 46.8 us/event on a 20-column proxy CSV), and ~36 s of pure
-    formatting per pass over the analyst's 11.4 M-event pool.
-
-    Two details are load-bearing, and both are what make it byte-identical rather than merely close:
-
-      * `astimezone(UTC)` is SKIPPED only when `dt.tzinfo is UTC` — an identity test, not `==`. A
-        naive datetime must still go through `astimezone`, which reads it as LOCAL time; changing
-        that would silently re-date every event from a parser that hands back a naive stamp. Another
-        object that merely compares equal to UTC (`dateutil`'s `tzutc()`, a `timezone(timedelta(0))`)
-        also still goes through it, which costs a conversion that is a no-op and cannot be wrong.
-      * The year is padded to four digits. `%Y` is the one field `strftime` delegates to the platform,
-        and glibc does NOT pad a year below 1000 where the Windows CRT does — so the old function was
-        platform-dependent exactly there. `_plausible` refuses anything before 1990, so no parsed log
-        timestamp can reach it; four digits is the ISO-8601 answer and it is now the same on both.
-
-    `tests/test_to_iso_equivalence.py` fuzzes this against the original expression over 20,000 random
-    stamps across naive, UTC, fixed-offset, half-hour, 45-minute and DST-carrying zones. `Event.ts`
-    is how every event is ordered, dated, windowed and cited, and `store._iso_to_epoch` slices this
-    exact layout at fixed offsets: a changed format here is an evidence change, not a formatting one.
+    Two details are load-bearing. `astimezone` is skipped only for the UTC singleton itself, because a
+    NAIVE datetime must still go through it (it is read as local time). And the year is padded to four
+    digits, which `strftime` leaves to the platform. `store._iso_to_epoch` slices this layout at fixed
+    offsets; `tests/test_to_iso_equivalence.py` pins it against the `strftime` it replaced.
     """
     if dt.tzinfo is not UTC:
         dt = dt.astimezone(UTC)
-    return (f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T"
-            f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z")
+    day = dt.toordinal()
+    pre = _DAY_PREFIX.get(day)
+    if pre is None:
+        if len(_DAY_PREFIX) > 40_000:       # a century of days: only a parser gone wrong gets here
+            _DAY_PREFIX.clear()
+        pre = _DAY_PREFIX[day] = dt.isoformat()[:11]
+    return f"{pre}{_D2[dt.hour]}:{_D2[dt.minute]}:{_D2[dt.second]}Z"
 
 
 def iso_ms(dt: datetime) -> str:
@@ -442,7 +609,7 @@ USER_FIELDS = ("user", "user.name", "username", "userName", "TargetUserName", "S
                "userIdentity.userName", "user.username", "principal", "account", "remote_user", "uid_name")
 HOST_FIELDS = ("host", "hostname", "Computer", "computer", "svc", "service", "node", "instance")
 IP_FIELDS = ("src_ip", "src", "dst", "dst_ip", "sourceIPAddress", "IpAddress", "client_ip", "remote_addr", "ip",
-             "sourceIPs", "source.ip", "destination.ip", "client.ip", "server.ip")
+             "sourceIPs", "source.ip", "destination.ip", "client.ip", "server.ip", "id.orig_h", "id.resp_h")
 # frozensets of the same names: `extract_entities` asks "does this event carry ANY of these?" once per
 # group with `dict.keys().isdisjoint`, instead of one `.get` per name per event (36 lookups on a
 # 20-column CSV whose columns are called "Source IP"). The tuples above still drive the ORDER in which

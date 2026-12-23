@@ -7,47 +7,47 @@ shares the first:
     ``Event``s, split so it can run on a SLICE of a file and be stitched back together afterwards.
     ``Store._normalize`` calls it with one batch; the parallel path calls it with one batch per chunk.
     One implementation, so single-worker and parallel output cannot drift.
-  * ``parse_parallel`` — byte-range chunking of a text log across ``ProcessPoolExecutor`` workers.
+  * ``run_parallel`` — a text log parsed in pieces across ``ProcessPoolExecutor`` workers.
 
 Why processes and not threads: parsing is pure-Python and CPU bound (measured on a 67 MB CSV: 7.8 s
 tokenizing, 25.3 s building Events — regex entity extraction is the single biggest item), so the GIL
 makes ``threading`` strictly slower. Processes cost a pickle round trip of the resulting Events
 (measured ~15 s per million events on the parent side), but that overlaps with the workers.
 
+The file is never held whole. The parent reads it a block at a time (from disk, or out of the
+decompressor), cuts it where no record is open, and hands the pieces to the workers.
+
 Correctness rules the design has to keep:
 
   * **Order and ids.** Workers return their events in RECORD order with a blank id; the parent
-    concatenates the chunks in submission order, assigns ids over the whole file exactly as the
-    single-worker path does, and only then sorts by timestamp (a stable sort, so equal timestamps keep
-    record order either way). Ids are load-bearing — case sets reference them.
+    concatenates the pieces in file order, assigns ids over the whole file exactly as the single-worker
+    path does, and only then sorts by timestamp (a stable sort). Ids are load-bearing — case sets
+    reference them.
   * **Parser warm-up.** Line parsers resolve their delimiter / header / column names from the first
-    ~100-200 non-blank lines. A worker holding bytes from the middle of the file has none of that, so
-    every chunk is prefixed with the file's HEAD and the worker discards the records the head produces.
-    The parent parses the head itself and contributes those records, so the file is covered exactly once
-    and every worker warms up on identical text. This needs no per-parser support beyond the
-    ``chunkable`` flag.
-  * **Chunk boundaries** are snapped forward to a newline, and (for quote-aware parsers) to a newline
-    with an even running count of ``"`` so a multi-line quoted CSV record is never split.
-  * **Timestamps.** ``_normalize`` forward-fills missing timestamps across the whole file. A chunk can
-    only fill its own; it reports how many LEADING records it could not fill plus its first/last known
-    timestamp, and ``merge_batches`` carries the fill across the seam. Same for the clock-skew estimate.
+    ~100-200 filled lines. The parent parses the head of the file and sends each worker the warmed
+    parser, which continues with ``resume``.
+  * **Cuts.** A piece ends after a line break, and at a point the parser itself calls the end of a
+    record (``BaseParser.unfinished``): a quoted CSV cell or a JSON document may span lines.
+  * **Timestamps.** ``normalize_batch`` forward-fills missing timestamps. A piece can only fill its own;
+    it reports how many LEADING records it could not fill plus its first/last known timestamp, and
+    ``merge_batches`` carries the fill across the seam. Same for the clock-skew estimate.
 
-Bounded memory: chunks are small (``CHUNK_BYTES``) and only ``workers + 2`` are ever in flight, so N
-workers never hold N copies of the file. Results are consumed strictly in order and released as they go.
-
-Everything degrades to the single-worker path: small file, a parser that is not ``chunkable``, a head
-that is too short to warm a parser on, ``IRIS_PARSE_WORKERS=1``, or a process pool that will not start
-(restricted spawn, no fork available) all just return None from ``plan_parallel``.
+Only ``workers + 2`` pieces are ever in flight. Everything degrades to the single-worker path: a small
+file, a parser that is not ``chunkable``, a head too short to warm a parser on, ``IRIS_PARSE_WORKERS=1``,
+or a process pool that will not start.
 """
 from __future__ import annotations
 
+import codecs
 import copy
 import os
+import pickle
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from multiprocessing import get_context
-from typing import Callable, Iterable, Optional
+from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
 from ..models import Event
 from ..normalize import decodes_field, extract_entities, infer_severity, pct_decode, to_iso
@@ -55,10 +55,9 @@ from .base import BaseParser, ParsedEvent
 
 UTC = timezone.utc
 
-# Lines of the file every worker is warmed up on. Must comfortably exceed the biggest per-parser
-# warm-up buffer (DelimitedParser reads 200 non-blank lines, CsvParser 100).
+# Filled lines the parent warms the parser on. At least twice the biggest per-parser warm-up buffer
+# (DelimitedParser reads 200, CsvParser 100): `_head` may hand back half.
 HEAD_LINES = 400
-HEAD_MAX_BYTES = 4 * 1024 * 1024
 # Small chunks on purpose: a chunk's events live in the worker AND as a pickled blob in flight, so the
 # chunk size is what bounds the transient memory of the parallel path (~27x the chunk in Event objects).
 CHUNK_BYTES = 4 * 1024 * 1024
@@ -363,91 +362,63 @@ def merge_batches(batches: Iterable[Batch]) -> tuple[list[Event], Optional[float
     return events, (max_back if max_back > 0 else None), unmapped
 
 
-# ------------------------------------------------------------------------------------- chunking
-def _head_slice(data: bytes, quoted: bool = False) -> Optional[tuple[int, int]]:
-    """(end offset of the warm-up head, non-blank lines it holds), or None if the file is too short.
+# ------------------------------------------------------------------------------------- pieces
+class LogFile:
+    """One source's bytes, read a block at a time. `len()` is its size (an estimate for .bz2 and .xz)."""
 
-    The head must contain at least HEAD_LINES non-blank lines within HEAD_MAX_BYTES, otherwise a worker
-    in the middle of the file would warm up on less text than the head-only parse did and could resolve
-    a different delimiter or header.
+    def __init__(self, open_: Callable[[], BinaryIO], size: int) -> None:
+        self._open, self._size = open_, size
 
-    For a `quoted` parser it must ALSO end on an even running quote count. A CSV cell may contain a
-    newline, so counting newlines alone can cut the head INSIDE a quoted cell — and then a worker's
-    `head + chunk` is not "the head's records, then the chunk's": the still-open quote swallows the
-    start of the chunk, the two merge into one record, and discarding `head_records` of them discards
-    real evidence. Silently — the source still reads READY/enriched, just with fewer events, which is
-    the silent-omission failure this project refuses everywhere else. `_chunk_ranges` already tracks
-    this parity for the chunk boundaries; the head was the one cut nobody checked.
+    def __len__(self) -> int:
+        return self._size
 
-    A head that never balances inside the byte budget returns None, which means "parse this file with
-    one worker". Slower and correct beats parallel and wrong.
-    """
-    lines = 0
-    pos = 0
-    quotes = 0
-    limit = min(len(data), HEAD_MAX_BYTES)
-    # `quotes % 2` keeps the loop going past HEAD_LINES until the cell closes; the running count is
-    # carried rather than recomputed, because `data.count(b'"', 0, pos)` per line is quadratic.
-    while pos < limit and (lines < HEAD_LINES or (quoted and quotes % 2)):
-        nl = data.find(b"\n", pos)
-        if nl < 0:
-            return None
-        if quoted:
-            quotes += data.count(b'"', pos, nl + 1)
-        if data[pos:nl].strip():
-            lines += 1
-        pos = nl + 1
-    if lines < HEAD_LINES:
-        return None
-    return None if (quoted and quotes % 2) else (pos, lines)
+    def blocks(self, size: int = CHUNK_BYTES) -> Iterator[bytes]:
+        with self._open() as fh:
+            while block := fh.read(size):
+                yield block
 
 
-def _chunk_ranges(data: bytes, start: int, size: int, quoted: bool) -> list[tuple[int, int]]:
-    """Byte ranges from `start` to EOF, each ending just after a newline.
+def _cut(buf: bytes, parser: BaseParser) -> tuple[bytes, bytes]:
+    """`buf` as (whole records, the rest)."""
+    end = buf.rfind(b"\n") + 1
+    body, rest = buf[:end], buf[end:]
+    if not body or type(parser).unfinished is BaseParser.unfinished or (parser.quoted and b'"' not in body):
+        return body, rest
+    text = body.decode("utf-8", errors="replace")
+    keep = parser.unfinished(text.splitlines())
+    if not keep:
+        return body, rest
+    lines = text.splitlines(keepends=True)
+    at = len(lines) - keep
+    return "".join(lines[:at]).encode(), "".join(lines[at:]).encode() + rest
 
-    `quoted` also requires an EVEN running count of double quotes at the boundary, so a CSV record with
-    an embedded newline inside a quoted cell is never cut in half.
-    """
-    out: list[tuple[int, int]] = []
-    n = len(data)
-    pos = start
-    odd = bool(data.count(b'"', 0, start) % 2) if quoted else False
-    while pos < n:
-        want = min(n, pos + size)
-        end = want
-        while True:
-            if end >= n:
-                end = n
-                break
-            nl = data.find(b"\n", end)
-            if nl < 0:
-                end = n
-                break
-            end = nl + 1
-            if not quoted:
-                break
-            if not (odd ^ bool(data.count(b'"', pos, end) % 2)):
-                break
-        if quoted:
-            odd = odd ^ bool(data.count(b'"', pos, end) % 2)
-        out.append((pos, end))
-        pos = end
-    return out
+
+def _head(buf: bytes, parser: BaseParser) -> Optional[tuple[list[str], bytes]]:
+    """(the lines to warm the parser on, the bytes after them), or None when `buf` is too short."""
+    end = buf.rfind(b"\n") + 1
+    lines = buf[:end].decode("utf-8", errors="replace").splitlines(keepends=True)
+    trial = copy.deepcopy(parser)
+    next(iter(trial.parse([l.rstrip("\r\n") for l in lines])), None)   # finds the delimiter and the header
+    n = filled = 0
+    want = HEAD_LINES
+    while n < len(lines):
+        while n < len(lines) and filled < want:
+            filled += bool(lines[n].strip())
+            n += 1
+        head = "".join(lines[:n]).splitlines()
+        head = head[:len(head) - trial.unfinished(head)]
+        if sum(1 for l in head if l.strip()) >= HEAD_LINES // 2:
+            return head, "".join(lines[len(head):]).encode() + buf[end:]
+        want *= 4
+    return None
 
 
 # ------------------------------------------------------------------------------------- the workers
-def _run_chunk(parser: BaseParser, head: str, chunk: bytes, skip: int, sid: str, filename: str,
-               family: str, nbytes: int) -> Batch:
-    """Worker entry point. Warms `parser` on `head`, discards the `skip` records the head produces and
-    normalizes the rest. Module level and picklable so it works under `spawn` (Windows AND Linux)."""
-    text = head + chunk.decode("utf-8", errors="replace")
-    parsed: list[ParsedEvent] = []
-    for i, pe in enumerate(parser.parse(text.splitlines())):
-        if i >= skip:
-            parsed.append(pe)
-    del text
-    batch = normalize_batch(parsed, sid, filename, family)
-    batch.nbytes = nbytes
+def _run_piece(parser: bytes, piece: bytes, sid: str, filename: str, family: str) -> Batch:
+    """Worker entry point. Module level and picklable so it works under `spawn` (Windows AND Linux)."""
+    lines = piece.decode("utf-8", errors="replace").splitlines()
+    batch = normalize_batch(list(pickle.loads(parser).resume(lines)), sid, filename, family)
+    batch.nbytes = len(piece)
     return batch
 
 
@@ -469,100 +440,75 @@ def parse_whole(path, member: str, parser: BaseParser, sid: str, filename: str, 
     return [normalize_batch(parsed, sid, filename, family)]
 
 
-@dataclass
-class Plan:
-    parser: BaseParser              # a pristine copy for the workers
-    head: str                       # warm-up text, ends on a line boundary
-    head_records: int               # records the head alone produces (workers drop these)
-    ranges: list[tuple[int, int]]   # chunk byte ranges after the head
-    workers: int
-
-
-def prepare(parser: BaseParser, data: bytes) -> Optional[tuple[Plan, list[ParsedEvent], int]]:
-    """Decide whether this file is worth parsing in parallel, and set it up.
-
-    Returns (plan, the records the HEAD produced, head byte length) or None for "use one worker". The
-    head is parsed with the CALLER's parser instance, which both warms it (the store reads
-    `guessed`/`delimiter` off it afterwards, exactly as in the single-worker path) and gives the exact
-    number of records every worker has to discard from its own head-prefixed chunk.
+def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, family: str,
+                 progress: Optional[Callable[[int, int], None]] = None) -> Optional[list[Batch]]:
+    """Parse `log` in pieces across processes. Returns batches in FILE ORDER, or None for "use one
+    worker", with `parser` untouched. On success `parser` has read the head, so the store finds
+    `guessed`/`delimiter` on it exactly as in the single-worker path. `progress` gets (bytes done, workers).
     """
+    callers = parser
     workers = parallel_workers()
-    if workers < 2 or not getattr(parser, "chunkable", False) or len(data) < min_parallel_bytes():
+    if workers < 2 or not parser.chunkable or len(log) < min_parallel_bytes():
         return None
-    quoted = bool(getattr(parser, "quoted", False))
-    head = _head_slice(data, quoted)
-    if head is None:
+    size = chunk_bytes()
+    workers = min(workers, -(-len(log) // size))
+    if workers < 2:
         return None
-    head_end, _ = head
-    ranges = _chunk_ranges(data, head_end, chunk_bytes(), quoted)
-    if len(ranges) < 2:
-        return None
-    try:
-        pristine = copy.deepcopy(parser)   # copied BEFORE the head parse, so workers start where it did
-    except Exception:
-        return None
-    _reset_parser(pristine)
-    # the head starts the file, so it is where a byte-order mark is dropped (chunks start after it)
-    head_text = data[:head_end].decode("utf-8-sig", errors="replace")
-    head_parsed = list(parser.parse(head_text.splitlines()))
-    plan = Plan(parser=pristine, head=head_text, head_records=len(head_parsed), ranges=ranges,
-                workers=min(workers, len(ranges)))
-    return plan, head_parsed, head_end
-
-
-def _reset_parser(parser: BaseParser) -> None:
-    """Undo the warm-up state a head parse leaves behind, so every worker starts where chunk 0 did.
-
-    Only touches attributes the line parsers set during `parse()`; an explicit mapping/delimiter the
-    ANALYST supplied is passed in through the constructor and lives on `mapping`, which is left alone.
-    """
-    if getattr(parser, "mapping", None) is None:
-        for attr in ("delimiter", "header"):
-            if hasattr(parser, attr):
-                setattr(parser, attr, None)
-    if hasattr(parser, "guessed"):
-        parser.guessed = []
-
-
-def run_parallel(plan: Plan, data: bytes, sid: str, filename: str, family: str,
-                 progress: Optional[Callable[[int], None]] = None) -> Optional[list[Batch]]:
-    """Parse `data` chunk-wise across processes. Returns batches in FILE ORDER, or None if the pool
-    could not be started (restricted environment) — the caller then falls back to one worker.
-
-    Only `workers + 2` chunks are ever in flight, so the transient memory is bounded by the chunk size
-    and not by the size of the file.
-    """
-    try:
-        ctx = get_context("spawn")   # fork is not available on Windows and unsafe next to threads
-        pool = ProcessPoolExecutor(max_workers=plan.workers, mp_context=ctx, initializer=background_worker_init)
-    except Exception:
-        return None
-    ranges = plan.ranges
+    parser = copy.deepcopy(parser)
+    blocks = log.blocks(size)
+    pool = None
+    inflight: deque = deque()
     out: list[Batch] = []
-    inflight: list = []
-    nxt = 0
-    window = plan.workers + 2
     try:
-        while nxt < len(ranges) and len(inflight) < window:
-            s, e = ranges[nxt]
-            inflight.append(pool.submit(_run_chunk, plan.parser, plan.head, data[s:e], plan.head_records,
-                                        sid, filename, family, e - s))
-            nxt += 1
-        while inflight:
-            batch = inflight.pop(0).result()
-            out.append(batch)
-            if progress is not None:
-                progress(batch.nbytes)
-            if nxt < len(ranges):
-                s, e = ranges[nxt]
-                inflight.append(pool.submit(_run_chunk, plan.parser, plan.head, data[s:e], plan.head_records,
-                                            sid, filename, family, e - s))
-                nxt += 1
-    except Exception:
+        buf = next(blocks, b"").removeprefix(codecs.BOM_UTF8)
+        warm = _head(buf, parser)
+        if warm is None:
+            return None
+        head, buf = warm
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                                   initializer=background_worker_init)
+        first = normalize_batch(list(parser.parse(head)), sid, filename, family)
+        first.nbytes = sum(map(len, head))
+        out.append(first)
+        blob = pickle.dumps(parser)
+        moves = type(parser).advance is not BaseParser.advance
+        done, more = first.nbytes, True
+        while more or inflight:
+            while more and len(inflight) < workers + 2:
+                block = next(blocks, b"")
+                more = bool(block)
+                buf += block
+                if more:
+                    piece, rest = _cut(buf, parser)
+                    if not piece:
+                        # one record longer than a block: read on, twice as far each time
+                        while len(block) < len(buf) and (extra := next(blocks, b"")):
+                            block += extra
+                            buf += extra
+                        continue
+                    buf = rest
+                else:
+                    piece, buf = buf, b""
+                if piece:
+                    inflight.append(pool.submit(_run_piece, blob, piece, sid, filename, family))
+                    if moves:
+                        parser.advance(piece)
+                        blob = pickle.dumps(parser)
+            if inflight:
+                batch = inflight.popleft().result()
+                out.append(batch)
+                done += batch.nbytes
+                if progress is not None:
+                    progress(done, workers)
+    except Exception as exc:
+        print(f"[iris] {filename}: parsing in one process ({type(exc).__name__}: {exc})", flush=True)
         for f in inflight:
             f.cancel()
-        pool.shutdown(wait=False, cancel_futures=True)
         return None
     finally:
-        pool.shutdown(wait=True)
+        blocks.close()
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+    callers.__dict__.update(parser.__dict__)
+    return out
     return out

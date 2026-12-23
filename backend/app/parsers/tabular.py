@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Optional
 
-from ..normalize import parse_ts
+from ..normalize import SPACED_OFFSET, parse_ts
 from .base import ParsedEvent, clean
 
-TS_NAMES = ("ts", "time", "timestamp", "@timestamp", "date", "datetime", "eventtime", "event_time", "created", "created_at",
+# In order of preference. `@timestamp` leads: it is the one name that always means "when the event
+# happened", where a `timestamp` or a `time` beside it is a payload column that is often empty.
+TS_NAMES = ("@timestamp", "ts", "time", "timestamp", "date", "datetime", "eventtime", "event_time", "created", "created_at",
             "logged", "logged_at", "occurred", "start_time", "starttime", "when", "generated", "receipttime", "receipt_time",
             "date_time", "date/time", "time_generated", "timegenerated", "utc", "epoch", "epoch_ms", "epochmillis",
             "epoch_millis", "unix_time", "unixtime", "unix_ts", "timestamp_ms", "ts_ms", "time_ms", "_time", "time_t")
@@ -24,12 +27,16 @@ LEVEL_NAMES = ("level", "severity", "sev", "priority", "loglevel", "log_level", 
 _TS_MINUTE_ONLY = re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})\b")
 
 TS_IN_TEXT = [
-    re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"),
+    re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2}|" + SPACED_OFFSET + ")?)"),
     _TS_MINUTE_ONLY,
     re.compile(r"(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?)"),
     re.compile(r"((?:[A-Z][a-z]{2}\s+){1,2}\d{1,2},?\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2})"),
     re.compile(r"(\d{1,2}/\d{1,2}/\d{4}[ ,T]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)", re.I),
     re.compile(r"(\d{4}/\d{2}/\d{2}[ ,T]+\d{2}:\d{2}:\d{2})"),
+    # Kibana / OpenSearch Discover, and BIND
+    re.compile(r"([A-Z][a-z]{2,8} \d{1,2}, \d{4} @ \d{1,2}:\d{2}:\d{2}(?:\.\d{1,6})?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?)"),
+    re.compile(r"(\d{1,2}-[A-Z][a-z]{2}-\d{4}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)"),
+    # last: memdump leaves it off by position
     re.compile(r"\b(\d{10}(?:\d{3}|\d{6}|\d{9})?(?:\.\d{1,9})?)\b"),
 ]
 _LEVEL_RE = re.compile(r"\b(EMERG|FATAL|CRIT(?:ICAL)?|ALERT|ERR(?:OR)?|WARN(?:ING)?|NOTICE|INFO|DEBUG|TRACE)\b", re.I)
@@ -51,40 +58,56 @@ def _alternative(p: "re.Pattern[str]") -> str:
     return f"(?{on}:{p.pattern})" if on else f"(?:{p.pattern})"
 
 
-# The per-cell fallback scan in ColumnRoles.event, as ONE pattern. It is DERIVED from TS_IN_TEXT —
-# never maintained beside it — so a format added to that list joins the scan by construction.
-#
-# Why it exists: the fallback runs for every cell of every row whose declared timestamp column was
-# not recognised, and it used to rebuild `TS_IN_TEXT[:1] + TS_IN_TEXT[2:]` per CELL and run six
-# fullmatches over it. Measured on a 20-column proxy export, this host: a row whose ts column IS
-# recognised costs 10.1 us; the same row with the column renamed costs 32.0 us when no cell looks
-# like a timestamp and 36.4 us when the timestamp is the last column. The scan itself went 21.8 ->
-# 4.6 us/row. On a 10 M-row CSV that is ~170 s of a parse spent looking for a timestamp that is not
-# there. fullmatch(A|B) is exactly fullmatch(A) or fullmatch(B), and the old code used only the
-# BOOLEAN (it re-parses the cell text, never m.group), so the events out are unchanged.
-#
-# `_TS_MINUTE_ONLY` is excluded because the old slice excluded it, and for no other reason: putting
-# it back would make a bare `2024-08-21 10:14` cell start being adopted as the row's timestamp,
-# which is a change to what Iris dates events by. That belongs in its own change with its own test,
-# not smuggled in behind a performance fix.
+# The per-cell fallback scan in ColumnRoles.event, as ONE pattern derived from TS_IN_TEXT (4.6 us a row
+# against 21.8 for the list). The minute-only shape has never dated an event from a stray cell.
 _TS_CELL = re.compile("|".join(_alternative(p) for p in TS_IN_TEXT if p is not _TS_MINUTE_ONLY))
+# The same without the bare epoch, for a table that HAS a time column: a ten-digit number in some other
+# column of it is an id or a counter, and read as a time it dates the event 2004.
+_TS_CELL_WRITTEN = re.compile("|".join(_alternative(p) for p in TS_IN_TEXT[:-1] if p is not _TS_MINUTE_ONLY))
+
+_TIME_ONLY = re.compile(r"\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?: ?[AaPp][Mm])?")
+_DATE_ONLY = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|\d{1,2}[- ][A-Za-z]{3}[- ]\d{4}")
+# How Kibana prints a number (a port, an event id). Its lists are written with a space after the comma,
+# so in one of its exports this can only be one number.
+_GROUPED_NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9@/_]", "", name.strip().lower().replace(" ", "_").replace("-", "_"))
 
 
+# What may not follow a role's name in a compound column: `user_agent` is not a user, `event_type` not a
+# message, `time_taken` not a time, `host_count` not a host.
+_QUALIFIER = re.compile(r"_(?:agent|type|kind|group|groups|role|roles|port|count|total|status|state|code|size|length"
+                        r"|bytes|taken|elapsed|by|zone|timezone|tz|version|category|class|score)(?:_|\d|$|original|keyword)")
+
+
+def _exact(header: list[str], names: tuple[str, ...]) -> list[int]:
+    """Every column called one of `names`, best name first."""
+    normed = [_norm(h) for h in header]
+    return [i for cand in names for i, h in enumerate(normed) if h == cand]
+
+
 def _find(header: list[str], names: tuple[str, ...]) -> Optional[int]:
+    hit = _exact(header, names)
+    if hit:
+        return hit[0]
     normed = [_norm(h) for h in header]
     for cand in names:
         for i, h in enumerate(normed):
-            if h == cand:
-                return i
-    for cand in names:
-        for i, h in enumerate(normed):
-            if len(cand) > 3 and (h.endswith("_" + cand) or h.startswith(cand + "_") or h.endswith("." + cand)):
+            if len(cand) > 3 and (h.endswith("_" + cand)
+                                  or (h.startswith(cand + "_") and not _QUALIFIER.match(h, len(cand)))):
                 return i
     return None
+
+
+def _filled(vals: list[str], cols: list[int]) -> str:
+    """The first of `cols` that says something: an export writes an empty column as nothing or as `-`."""
+    n = len(vals)
+    for i in cols:
+        if i < n and vals[i] not in ("", "-"):
+            return vals[i]
+    return ""
 
 
 class ColumnRoles:
@@ -92,52 +115,80 @@ class ColumnRoles:
 
     def __init__(self, header: list[str]) -> None:
         self.header = header
+        self.names = [h or f"col{i + 1}" for i, h in enumerate(header)]
         self.ts = _find(header, TS_NAMES)
         self.host = _find(header, HOST_NAMES)
         self.user = _find(header, USER_NAMES)
         self.msg = _find(header, MSG_NAMES)
         self.level = _find(header, LEVEL_NAMES)
+        self._cols = [[i] if i is not None else [] for i in (self.host, self.user, self.msg)]
+        # a time and a level may sit in a second column on the rows where the first is empty
+        self._ts_cols = _exact(header, TS_NAMES) or ([self.ts] if self.ts is not None else [])
+        self._level_cols = _exact(header, LEVEL_NAMES) or ([self.level] if self.level is not None else [])
+        # an Elastic export repeats a text column as `<name>.keyword`: keep one string, not two
+        at = {h: i for i, h in enumerate(header)}
+        self._twins = [(at[h[:-8]], i) for h, i in at.items() if h.endswith(".keyword") and h[:-8] in at]
+
+    def _time(self, vals: list[str]) -> tuple[Optional[datetime], str]:
+        """(when, the text it was read from): the first time column that holds a full timestamp, else a
+        date column and a time column put together, else the date on its own."""
+        date = time = tried = ""
+        for i in self._ts_cols:
+            v = vals[i] if i < len(vals) else ""
+            if v == "" or v == "-":
+                continue
+            if len(v) <= 16 or v.endswith(" 00:00:00"):        # the latter: a date cell of a workbook
+                if _TIME_ONLY.fullmatch(v):
+                    time = time or v
+                    continue
+                if _DATE_ONLY.fullmatch(v.removesuffix(" 00:00:00")):
+                    date = date or v.removesuffix(" 00:00:00")
+                    continue
+            ts = parse_ts(v)
+            if ts is not None:
+                return ts, v
+            tried = tried or v
+        if date:
+            text = f"{date} {time}" if time else date
+            ts = parse_ts(text)
+            if ts is not None:
+                return ts, text
+        cell = (_TS_CELL_WRITTEN if self._ts_cols else _TS_CELL).fullmatch
+        for v in vals:
+            if len(v) < 40 and cell(v):
+                ts, tried = parse_ts(v), v
+                if ts is not None:
+                    return ts, v
+        return None, tried or time
 
     def event(self, raw: str, cells: list[str], extra: Optional[dict[str, str]] = None) -> ParsedEvent:
-        fields: dict[str, str] = dict(extra or {})
-        # Every cell is cleaned ONCE. The fields loop, the role columns, the timestamp fallback scan
-        # and the message body used to each call `clean` again on the same cells - 25 calls per row
-        # on a 20-column export, ~10 us of a 46 us row. `clean` is a pure function of the cell.
-        vals = [clean(c) for c in cells]
-        header = self.header
-        nh = len(header)
-        for i, v in enumerate(vals):
-            if v != "":
-                fields[header[i] if i < nh and header[i] else f"col{i + 1}"] = v
+        vals = [c.strip() if type(c) is str else clean(c) for c in cells]
         nv = len(vals)
-
-        def col(i: Optional[int]) -> str:
-            return vals[i] if i is not None and i < nv else ""
-
-        ts_text = col(self.ts)
-        ts = parse_ts(ts_text) if ts_text else None
-        if ts is None:
-            # fall back to any timestamp-looking cell. One combined fullmatch, not six — see _TS_CELL.
-            # A cell that matches but does not PARSE still stamps ts_text and lets the scan carry on to
-            # the next cell, exactly as the six-pattern loop did.
-            for c in vals:
-                if len(c) < 40 and _TS_CELL.fullmatch(c):
-                    ts, ts_text = parse_ts(c), c
-                    if ts is not None:
-                        break
-        msg = col(self.msg)
+        for i, j in self._twins:
+            if j < nv and vals[i] == vals[j]:
+                vals[j] = vals[i]
+        ts, ts_text = self._time(vals)
+        if "@" in ts_text:
+            grouped = _GROUPED_NUMBER.fullmatch
+            vals = [v.replace(",", "") if "," in v and len(v) < 32 and grouped(v) else v for v in vals]
+        names = self.names
+        if nv > len(names):
+            names = names + [f"col{i + 1}" for i in range(len(names), nv)]
+        fields = {k: v for k, v in zip(names, vals) if v != ""}
+        if extra:
+            fields = {**extra, **fields}
+        host, user, msg = (_filled(vals, c) for c in self._cols)
         if not msg:
-            body = [c for i, c in enumerate(vals) if i != self.ts and c]
-            msg = " ".join(body)
-        level = col(self.level)
+            msg = " ".join([c for i, c in enumerate(vals) if i != self.ts and c != "" and c != "-"])
+        level = _filled(vals, self._level_cols)
         if level:
             fields.setdefault("level", level)
-        return ParsedEvent(raw=raw, msg=msg[:300], ts=ts, ts_text=ts_text, host=col(self.host), user=col(self.user), fields=fields)
+        return ParsedEvent(raw=raw, msg=msg[:300], ts=ts, ts_text=ts_text, host=host, user=user, fields=fields)
 
 
 def looks_like_header(row: list[str], next_row: Optional[list[str]]) -> bool:
     """A header row is short-ish text without timestamps/numbers, ideally distinct from the data row below."""
-    cells = [clean(c) for c in row]
+    cells = [" ".join(clean(c).split()) for c in row]      # a quoted name may be broken over two lines
     if not cells or not any(cells):
         return False
     filled = [c for c in cells if c]

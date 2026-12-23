@@ -23,6 +23,7 @@ from .plaintext import PlaintextParser
 from .sqlitedb import JOURNAL_MAGIC, MAGIC as SQLITE_MAGIC, WAL_MAGIC, WAL_MAGIC_ALT, SqliteParser
 from .syslog import SyslogParser
 from .xlsx import XLS_MAGIC, XlsxParser
+from .zeek import ZeekParser
 
 READY_THRESHOLD = 0.9
 REVIEW_THRESHOLD = 0.7
@@ -50,6 +51,7 @@ def all_parsers() -> list[BaseParser]:
         NginxParser(),
         SyslogParser(),
         JsonlParser(),
+        ZeekParser(),
         CsvParser(),
         DelimitedParser(),
         PdfParser(),
@@ -232,6 +234,9 @@ def trial_error_ratio(parser: BaseParser, lines: list[str]) -> Optional[float]:
     """
     try:
         probe = type(parser)()
+        if isinstance(probe, (JsonlParser, CloudTrailParser)):
+            # a document the sample cuts off is not a document the parser failed on
+            lines = lines[:len(lines) - probe.unfinished(lines)]
     except Exception:
         return None
     total = 0

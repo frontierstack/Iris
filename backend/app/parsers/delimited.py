@@ -1,6 +1,8 @@
 """Delimited (pipe / comma / tab / semicolon) parser for unknown formats with role guessing."""
 from __future__ import annotations
 
+import csv as _csv
+import itertools
 import re
 from collections import Counter
 from typing import Iterable, Iterator, Optional
@@ -35,6 +37,14 @@ def guess_delimiter(lines: list[str]) -> Optional[str]:
         if score > best_score:
             best, best_score = d, score
     return best
+
+
+def split_cells(line: str, d: str) -> list[str]:
+    """The cells of one line, a quoted cell read as one (`"Doe, Jane"`). A line whose quotes do not pair
+    up is split plainly: the quote is text."""
+    if '"' not in line or line.count('"') % 2:
+        return line.split(d)
+    return next(_csv.reader((line.replace("\x00", " "),), delimiter=d))
 
 
 def guess_roles(rows: list[list[str]]) -> list[str]:
@@ -106,7 +116,7 @@ class DelimitedParser(BaseParser):
         d = self.delimiter or guess_delimiter(lines)
         if not d:
             return 0.0
-        rows = [l.split(d) for l in lines]
+        rows = [split_cells(l, d) for l in lines]
         widths = Counter(len(r) for r in rows)
         common, freq = widths.most_common(1)[0]
         consistency = freq / len(rows)
@@ -127,7 +137,7 @@ class DelimitedParser(BaseParser):
                 break
         d = self.delimiter or guess_delimiter(buffer) or "|"
         self.delimiter = d
-        rows = [l.split(d) for l in buffer]
+        rows = [split_cells(l, d) for l in buffer]
         header: Optional[list[str]] = None
         if rows and self.mapping is None:
             first = rows[0]
@@ -143,13 +153,14 @@ class DelimitedParser(BaseParser):
         self.header = header
         self.guessed = names
         start = 1 if header else 0
-        for row_text in buffer[start:]:
-            yield self._make(row_text, row_text.split(d), names)
-        for line in it:
+        yield from self.resume(itertools.chain(buffer[start:], it))
+
+    def resume(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
+        d, names = self.delimiter, self.guessed
+        for line in lines:
             l = line.rstrip("\r\n")
-            if not l.strip():
-                continue
-            yield self._make(l, l.split(d), names)
+            if l.strip():
+                yield self._make(l, split_cells(l, d), names)
 
     def _make(self, raw: str, cells: list[str], names: list[str]) -> ParsedEvent:
         fields: dict[str, str] = {}

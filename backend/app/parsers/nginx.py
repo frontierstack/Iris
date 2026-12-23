@@ -7,11 +7,14 @@ from typing import Iterable, Iterator
 from ..normalize import parse_ts
 from .base import BaseParser, ParsedEvent
 
+# A quoted value: Apache writes a quote inside one as \\" and a backslash as \\\\.
+_TEXT = r'[^"\\]*(?:\\.[^"\\]*)*'
 _LINE = re.compile(
-    r'^(?P<ip>\S+)\s+(?P<ident>\S+)\s+(?P<user>\S+)\s+\[(?P<ts>[^\]]+)\]\s+'
-    r'"(?P<method>[A-Z]+)?\s?(?P<path>[^" ]*)\s?(?P<proto>HTTP/[\d.]+)?"\s+'
+    r'^(?:(?P<vhost>[\w.-]+:\d+)\s+(?=[\da-fA-F]*[.:]))?'
+    r'(?P<ip>\S+)\s+(?P<ident>\S+)\s+(?P<user>\S+(?: [^\s\["]+)*)\s+\[(?P<ts>[^\]]+)\]\s+'
+    r'"(?P<method>[A-Z]+)?\s?(?P<path>[^" \\]*(?:(?:\\.| (?!HTTP/[\d.]+"|"))[^" \\]*)*)\s?(?P<proto>HTTP/[\d.]+)?"\s+'
     r'(?P<status>\d{3})\s+(?P<bytes>\d+|-)'
-    r'(?:\s+"(?P<referer>[^"]*)"\s+"(?P<ua>[^"]*)")?'
+    rf'(?:\s+"(?P<referer>{_TEXT}|[^"]*)"\s+"(?P<ua>{_TEXT}|[^"]*)")?'
     r'(?P<extra>.*)$'
 )
 _KV = re.compile(r'(\w+)=("[^"]*"|\S+)')
@@ -64,6 +67,8 @@ class NginxParser(BaseParser):
                 "http.status": g["status"],
                 "bytes": "0" if g["bytes"] in (None, "-") else g["bytes"],
             }
+            if g["vhost"]:
+                fields["http.host"] = g["vhost"]
             if g["referer"] and g["referer"] != "-":
                 fields["referer"] = g["referer"]
             if g["ua"]:

@@ -571,7 +571,7 @@ GET -> { exclusions: Exclusion[], suggestions: ExclusionSuggestion[], suppressed
   `rules.json` and `settings.json`.
 
 ## Supported input types (parsers)
-Text logs: nginx/apache access, syslog, EVTX (.evtx binary + .xml export), CloudTrail JSON, k8s audit JSONL, generic JSON / JSONL / JSON arrays,
+Text logs: nginx/apache access, syslog, Zeek, EVTX (.evtx binary + .xml export), CloudTrail JSON, k8s audit JSONL, generic JSON / JSONL / JSON arrays,
 CSV/TSV/pipe-delimited (header row auto-detected → field names), plaintext (timestamp regex). Documents: PDF (text extraction per page → lines),
 XLSX/XLS (each row → event; header row → fields; sheet name in fields), DOCX (paragraphs). Images (.png .jpg .jpeg .tif .bmp .webp): OCR via
 tesseract → lines, after a preprocessing search (rescale to a measured text height, deskew, contrast/binarize/denoise variants scored by
