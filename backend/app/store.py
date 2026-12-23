@@ -2421,6 +2421,7 @@ class Store:
                 self._raw_cache_thread.start()
 
     def _cache_raw_worker(self) -> None:
+        time.sleep(0.5)            # the upload that asked is still being answered, and this would hold it up
         while True:
             with self._raw_cache_lock:
                 if not self._raw_cache_queue:
