@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
 from typing import Iterable, Iterator
 
-from ..normalize import parse_ts
+from ..normalize import SPACED_OFFSET, parse_ts
 from .base import BaseParser, ParsedEvent
 
 _TS_PATTERNS = [
-    re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"),
+    re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2}|" + SPACED_OFFSET + ")?)"),
     re.compile(r"(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?)"),
     re.compile(r"(\d{1,2}-[A-Za-z]{3}-\d{4}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)"),   # BIND named
     re.compile(r"((?:[A-Z][a-z]{2}\s+){1,2}\d{1,2}\s+\d{2}:\d{2}:\d{2})"),
@@ -38,7 +37,6 @@ class PlaintextParser(BaseParser):
         return round(0.2 + 0.3 * ts_hits / len(lines), 3)
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
-        year = datetime.now(timezone.utc).year
         for line in lines:
             line = line.rstrip("\r\n")
             if not line.strip():
@@ -56,5 +54,5 @@ class PlaintextParser(BaseParser):
             msg = line
             if ts_text and line.startswith(ts_text):
                 msg = line[len(ts_text):].strip(" :-[]")
-            yield ParsedEvent(raw=line, msg=msg[:300], ts=parse_ts(ts_text, default_year=year) if ts_text else None,
+            yield ParsedEvent(raw=line, msg=msg[:300], ts=parse_ts(ts_text) if ts_text else None,
                               ts_text=ts_text, fields=fields)

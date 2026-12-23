@@ -95,6 +95,18 @@ _DATEISH_RE = re.compile(
 )
 
 
+# A time with no date. dateutil would put it on 1 January; it dates nothing on its own.
+_TIME_OF_DAY_RE = re.compile(
+    r"(?:[A-Za-z]{3,9},? +)?T?\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)? ?(?:[ap]\.?m\.?)? ?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2})?", re.I)
+
+
+def _future_day(dt: datetime) -> bool:
+    """Is `dt` after tomorrow? By whole days, so the answer holds until midnight."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp() // 86_400 > time.time() // 86_400 + 1
+
+
 def _tz_from(text: Optional[str]) -> timezone:
     if not text or text == "Z":
         return UTC
@@ -132,6 +144,10 @@ def _plausible(dt: Optional[datetime]) -> Optional[datetime]:
     return dt
 
 
+# " +0200": the offset set apart by a space, as Ruby, git and strftime("%z") write it. The bounds keep a
+# number that merely follows the time (" -1234") from moving it.
+SPACED_OFFSET = r" [+-](?:0\d|1[0-4]):?[0-5]\d(?![\d:.-])"
+
 # One pass over the head of a line to find a timestamp, for the RAW phase — where the whole point is
 # to spend almost nothing per line. It matches only the shapes that actually lead a log line, and it
 # never reaches the dateutil fallback (that is what makes `parse_ts` expensive enough to dominate
@@ -139,7 +155,7 @@ def _plausible(dt: Optional[datetime]) -> Optional[datetime]:
 # timestamp in the middle of a line is as likely to be something else's.
 _LEAD_TS = re.compile(
     r"^[\"'\[( \t]{0,3}("
-    r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?'      # ISO-8601
+    r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2}|' + SPACED_OFFSET + r')?'   # ISO-8601
     r'|[A-Za-z]{3,9}\s+\d{1,2},\s*\d{4}\s*@\s*\d{1,2}:\d{2}:\d{2}(?:\.\d{1,6})?'        # Kibana export
     r'|\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s[+-]\d{4})?'                          # nginx
     r'|[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}'                                          # syslog
@@ -219,8 +235,11 @@ def leading_ts(line: str, cache: Optional[dict] = None) -> str:
             if sep == "T" or sep == " ":
                 tail = s[19:20]
                 if tail == ".":
-                    frac = s[20:30]
+                    frac = s[20:31]
                     whole = "+" not in frac and "-" not in frac
+                elif tail == " ":
+                    tail = s[20:21]
+                    whole = tail != "+" and tail != "-"
                 else:
                     whole = tail != "+" and tail != "-"
                 if whole:                       # nothing after the second can move it
@@ -248,6 +267,11 @@ def leading_ts(line: str, cache: Optional[dict] = None) -> str:
                     return got
         elif "/" not in s[1:3] and "-" not in s[1:3]:
             c = ""                              # an address, a counter: no leading shape starts this way
+    elif c == "<":                              # syslog on the wire: `<34>Oct 11 ...`, `<165>1 2026-...`
+        i = line.find(">", 1, 5)
+        if i > 1 and line[1:i].isdecimal():
+            i += 3 if line[i + 1:i + 3] == "1 " else 1
+            return leading_ts(line[i:], cache)
     elif s[3:4] == " ":                         # a month name: syslog, or the Kibana export's "Aug 17, 2026 @ "
         got = cache.get(s[:23] if s[6:7] == "," else s[:22] if s[5:6] == "," else s[:15])
         if got is not None:
@@ -295,15 +319,10 @@ def _now_year() -> int:
     return _YEAR_CACHE[0]
 
 
-# (text, year) -> datetime | None for text that does NOT parse. Consecutive log lines share a second,
-# an export shares a second across dozens of rows, and every parser asks for the same stamp again on
-# every line of it, so on a real corpus most calls are a dict hit (~0.15 us) instead of a regex
-# dispatch plus a datetime construction (~2-3 us) or, for the dateutil fallback, ~150 us. Keyed on the
-# RESOLVED year, because the syslog shape and the dateutil default read it, so a process that crosses
-# New Year cannot serve last year's answer. Two kinds of result are never stored: a stamp `_plausible`
-# refused (that verdict depends on the clock - a stamp two days ahead is refused today and accepted
-# next week) and nothing else; an unparseable string IS stored, because "-" and a header cell repeat
-# as hard as a real stamp. Bounded by clearing: a pool of distinct stamps cannot grow it without limit.
+# (text, year asked for, today) -> datetime | None for text that does NOT parse. Consecutive lines share
+# a second and every parser asks for the same stamp again, so on a real log most calls are a dict hit.
+# The day is in the key because a stamp with no year is read against today. A stamp `_plausible` refused
+# is not stored: that verdict depends on the clock. Bounded by clearing.
 _TS_MEMO: dict = {}
 _TS_MEMO_MAX = 200_000
 _MISS = object()
@@ -313,9 +332,10 @@ def parse_ts(text: str, default_year: Optional[int] = None) -> Optional[datetime
     """Parse many timestamp formats into an aware UTC datetime. Returns None on failure.
 
     "Failure" INCLUDES a successful parse of something that cannot be a log timestamp — see `_plausible`.
+    A stamp with no year in it is the latest one that is not in the future: in January, a December line
+    is last year's. `default_year` pins the year instead.
     """
-    year = default_year or _now_year()
-    key = (text, year)
+    key = (text, default_year, time.time() // 86_400)
     got = _TS_MEMO.get(key, _MISS)
     if got is not _MISS:
         return got
@@ -323,7 +343,7 @@ def parse_ts(text: str, default_year: Optional[int] = None) -> Optional[datetime
     if dt is not None and dt.microsecond:
         return _plausible(dt)       # a stamp to the microsecond does not repeat: nothing to remember
     if dt is None:
-        dt = _parse_ts_raw(text, year)
+        dt = _parse_ts_raw(text, default_year)
     out = _plausible(dt)
     if dt is None or out is not None:
         if len(_TS_MEMO) >= _TS_MEMO_MAX:
@@ -396,11 +416,19 @@ def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[dat
     m = _SYSLOG_RE.match(text)
     if m:
         mon, d, h, mi, s = m.groups()
-        year = default_year or datetime.now(UTC).year
-        try:
-            return datetime(year, _MONTHS[mon.lower()], int(d), int(h), int(mi), int(s), tzinfo=UTC)
-        except (ValueError, KeyError):
+        month = _MONTHS.get(mon.lower())
+        if month is None:
             return None
+        year = default_year or _now_year()
+        # one year back for a date still to come; up to eight for 29 February
+        for y in (year,) if default_year else range(year, year - 9 if (month, int(d)) == (2, 29) else year - 2, -1):
+            try:
+                dt = datetime(y, month, int(d), int(h), int(mi), int(s), tzinfo=UTC)
+            except ValueError:
+                continue
+            if default_year or not _future_day(dt):
+                return dt
+        return None
     m = _KIBANA_RE.match(text)
     if m:
         mon, d, y, h, mi, sec, frac, tzs = m.groups()
@@ -420,10 +448,14 @@ def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[dat
     # dateutil is the last resort and by far the loosest: it happily reads "1.6", "2096" or a version
     # string as a date. Require a separator-bearing shape (2026-08-18, 18/08/2026, 08.18.26 …) or a month
     # name before handing it the string at all.
-    if not _DATEISH_RE.search(text):
+    if not _DATEISH_RE.search(text) or _TIME_OF_DAY_RE.fullmatch(text):
         return None
+    year = default_year or _now_year()
     try:
-        dt = dtparser.parse(text, fuzzy=False, default=datetime(default_year or datetime.now(UTC).year, 1, 1, tzinfo=UTC))
+        dt = dtparser.parse(text, fuzzy=False, default=datetime(year, 1, 1, tzinfo=UTC))
+        if not default_year and dt.year == year and _future_day(dt):
+            # still to come: last year's, unless the year was written (then this reads the same again)
+            dt = dtparser.parse(text, fuzzy=False, default=datetime(year - 1, 1, 1, tzinfo=UTC))
     except (ValueError, OverflowError, TypeError):
         return None
     if dt.tzinfo is None:

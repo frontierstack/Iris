@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
 from typing import Iterable, Iterator
 
 from ..normalize import parse_ts
@@ -15,9 +14,10 @@ _RFC3164 = re.compile(
 )
 _RFC5424 = re.compile(
     r"^(?:<(?P<pri>\d{1,3})>)?1\s+(?P<ts>\S+)\s+(?P<host>\S+)\s+(?P<app>\S+)\s+(?P<pid>\S+)\s+(?P<msgid>\S+)\s+"
-    r"(?P<sd>-|(?:\[[^\]]*\])+)\s?(?P<msg>.*)$"
+    r"(?P<sd>-|(?:\[(?:[^\]\"]|\"(?:[^\"\\]|\\.)*\")*\])+)\s?(?P<msg>.*)$"
 )
-_SD_KV = re.compile(r'(\w[\w.@-]*)="([^"]*)"')
+_SD_KV = re.compile(r'(\w[\w.@-]*)="((?:[^"\\]|\\.)*)"')
+_SD_ESCAPE = re.compile(r'\\(["\\\]])')      # the three characters RFC 5424 escapes inside a value
 # modern systemd/journald: "2026-03-30T21:48:38.820117-05:00 HOST program[pid]: message" (no <pri>, no version)
 _ISO_SYSLOG = re.compile(
     r"^(?:<\d{1,3}>)?(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+"
@@ -66,29 +66,28 @@ class SyslogParser(BaseParser):
         return round(conf, 3)
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
-        year = datetime.now(timezone.utc).year
         for line in lines:
             line = line.rstrip("\r\n")
             if not line.strip():
                 continue
             m = _RFC5424.match(line)
             if m:
-                g = m.groupdict()
-                fields: dict[str, str] = {"program": g["app"], "msgid": g["msgid"] if g["msgid"] != "-" else ""}
-                if g["pid"] and g["pid"] != "-":
+                g = {k: "" if v == "-" else v for k, v in m.groupdict().items()}     # RFC 5424's nil value
+                fields: dict[str, str] = {"program": g["app"], "msgid": g["msgid"]}
+                if g["pid"]:
                     fields["pid"] = g["pid"]
-                if g["sd"] and g["sd"] != "-":
+                if g["sd"]:
                     for k, v in _SD_KV.findall(g["sd"]):
-                        fields[k] = v
+                        fields[k] = _SD_ESCAPE.sub(r"\1", v) if "\\" in v else v
                 sev = None
                 if g["pri"]:
                     pri = int(g["pri"])
                     fields["facility"] = str(pri // 8)
                     fields["severity_num"] = str(pri % 8)
                     sev = _SEV_BY_PRI.get(pri % 8)
-                msg = g["msg"] or ""
+                msg = (g["msg"] or "").lstrip("\ufeff")
                 user = self._enrich(fields, g["app"], msg)
-                yield ParsedEvent(raw=line, msg=f"{g['app']}: {msg}"[:300], ts=parse_ts(g["ts"]), ts_text=g["ts"],
+                yield ParsedEvent(raw=line, msg=(f"{g['app']}: {msg}" if g["app"] else msg)[:300], ts=parse_ts(g["ts"]), ts_text=g["ts"],
                                   host=g["host"], user=user, sev=sev, fields=fields)
                 continue
             m = _RFC3164.match(line)
@@ -105,7 +104,7 @@ class SyslogParser(BaseParser):
                     sev = _SEV_BY_PRI.get(pri % 8)
                 msg = g["msg"] or ""
                 user = self._enrich(fields, g["prog"], msg)
-                yield ParsedEvent(raw=line, msg=f"{g['prog']}: {msg}"[:300], ts=parse_ts(g["ts"], default_year=year),
+                yield ParsedEvent(raw=line, msg=f"{g['prog']}: {msg}"[:300], ts=parse_ts(g["ts"]),
                                   ts_text=g["ts"], host=g["host"], user=user, sev=sev, fields=fields)
                 continue
             m = _ISO_SYSLOG.match(line)
