@@ -589,7 +589,7 @@ export type AiRunEvent =
   | { type: 'error'; message: string; actions?: AiAction[] };
 /** What the loop guard refused during a run (each is also a tool_result with ok:false) and, if it ended the run
     (reason 'loop'), the sentence saying why. Not a budget: it applies with the run limits off. */
-export interface AiLoopGuard { refusedRepeats: number; refusedWrites: number; refusedPages: number; refusedTurnCap: number; tripped: string }
+export interface AiLoopGuard { refusedRepeats: number; refusedWrites: number; refusedPages: number; refusedTurnCap: number; recoveries?: number; tripped: string }
 export interface AiToolInfo { name: string; description: string; writes: boolean; parameters: string[] }
 export interface AiToolsResponse { tools: AiToolInfo[]; limits: { maxSteps: number; maxSeconds: number; maxContextTokens: number; maxWrites: number; maxCompactions: number; maxToolSeconds?: number } }
 /** Every turn of one conversation, oldest first — what the panel renders as a single chat. */
