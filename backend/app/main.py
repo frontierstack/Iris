@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from typing import Any
 
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +17,7 @@ from . import compute, metrics
 # A native crash (cupy, sqlite3, a parser C extension) kills the process with SIGSEGV and, without this,
 # leaves no trace of where. Three exit-139s during library loads were invisible until it was on.
 faulthandler.enable(all_threads=True)
+from . import cases as case_store
 from . import security
 from .config import VERSION, load_settings
 from .routers import (admin, ai, anomalies, attachments, auth as auth_router, case, case_set, cases, charts as charts_router, compute as compute_router, events, exclusions as exclusions_router, graph, iocs, jobs, library, mcp, parsers,
@@ -109,6 +110,13 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Iris", version=VERSION, lifespan=lifespan)
+
+
+@app.exception_handler(case_store.CaseUnreadable)
+@app.exception_handler(case_store.CaseInUse)
+async def _case_conflict(_: Request, exc: Exception) -> JSONResponse:
+    """A case that could not be opened, changed or deleted, and was therefore left exactly as it was."""
+    return JSONResponse({"detail": str(exc)}, status_code=409)
 
 
 # Formats that are ALREADY compressed, so gzip is pure loss. Measured on this bundle's own
