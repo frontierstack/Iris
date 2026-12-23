@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { SEVERITIES, type Event, type EventSort, type EventsHistogram, type FieldFacet, type Severity } from '../api/types';
@@ -11,8 +11,10 @@ import { ErrorState, SevTag, SkeletonRows } from '../components/ui';
 import { qk, useCase, useEventFields } from '../hooks/queries';
 import { useDebounce } from '../hooks/useDebounce';
 import { useHotkey } from '../hooks/useHotkey';
+import { useToast } from '../hooks/useToast';
 import { Link } from 'react-router-dom';
-import { cx, fmtBytes, fmtInt, fmtTs, fromLocalInputValue, toLocalInputValue } from '../utils/format';
+import { appendTerm, fieldTerm, fieldTerms, freeTerm, hasTerm, removeTerm, tokens } from '../utils/dsl';
+import { cx, errMsg, fmtBytes, fmtInt, fmtTs, fromLocalInputValue, toLocalInputValue } from '../utils/format';
 import { highlight, queryTerms } from '../utils/highlight';
 
 const PAGE = 200;
@@ -28,50 +30,10 @@ function presetRange(p: Preset): { from?: string; to?: string } {
   return {};
 }
 
-/* ───────────── Query DSL helpers (mirror backend/app/query.py) ─────────────
-   `field:value` splits on the first UNESCAPED colon; a backslash makes the next char literal (`\:`, `\ `),
-   `\\` is a literal backslash; a quoted value (`field:"a b"`) keeps everything but `\"`. */
 const FIELDS_RAIL_KEY = 'iris.search.fields';
 const MAX_FIELD_VALUES = 500;   // the endpoint's own ceiling for values-per-field
-const FIELDS_LIMIT = 300;
-const SAFE_FIELD = /^[\w.\-]+$/;
-
-/** Build one `field:value` term the DSL parses back to exactly this field and value. */
-export function dslTerm(field: string, value: string): string {
-  const f = field.replace(/([\\:\s()"])/g, '\\$1');
-  // whitespace, quotes or parens → quoted (the tokenizer only quotes after a plain [\w.-] field name);
-  // a colon (or anything else) → bare with `\:` escaping, the same fix the "no results" tip offers
-  if (SAFE_FIELD.test(field) && /[\s"()]/.test(value)) return `${f}:"${value.replace(/"/g, '\\"')}"`;
-  return `${f}:${value.replace(/([\\:\s()"])/g, '\\$1')}`;
-}
-
-/** Tokens the same way the backend does: parens, field:"quoted", "quoted", bare words with escapes. */
-const TOKEN_RX = /\(|\)|[\w.\-]+:"(?:[^"\\]|\\.)*"|"(?:[^"\\]|\\.)*"|(?:\\.|[^\s()])+/g;
-function tokens(q: string): string[] {
-  return q.match(TOKEN_RX) ?? [];
-}
-/** Is this term already in the query? A term may be SEVERAL tokens (`NOT user:"svc"`), so this looks for
- *  a consecutive run, not a single token — otherwise every − click appended another copy. */
-function hasTerm(q: string, term: string): boolean {
-  const want = tokens(term);
-  if (want.length <= 1) return tokens(q).includes(term);
-  const have = tokens(q);
-  return have.some((_, i) => want.every((w, j) => have[i + j] === w));
-}
-function appendTerm(q: string, term: string): string {
-  return hasTerm(q, term) ? q : (q.trim() ? `${q.trim()} ${term}` : term);
-}
-function removeTerm(q: string, term: string): string {
-  const want = tokens(term);
-  const have = tokens(q);
-  const out: string[] = [];
-  for (let i = 0; i < have.length;) {
-    if (want.length && want.every((w, j) => have[i + j] === w)) { i += want.length; continue; }
-    out.push(have[i]!);
-    i++;
-  }
-  return out.join(' ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')');
-}
+const FIELDS_LIMIT = 500;       // and for fields; a log with more says how many are not listed
+const CELL_MAX = 1000;          // characters of a cell that are drawn: more than any screen is wide
 
 /* ───────────── Which fields a raw source can never answer ─────────────
    Two-phase ingest lands a source as RAW LINES first: searchable as text, but with no timestamp, no
@@ -118,11 +80,13 @@ function splitFieldTerm(text: string): [string, string] | null {
 }
 
 /** Left-hand sides that are almost never a field name: an IPv4, a bare number (a clock time), a URL
- *  scheme, or anything holding a slash. `12:30` and `https://x/y` parse as field:value and match
+ *  scheme, a drive letter, the first group of an IPv6 address, or anything holding a slash. `12:30` and `https://x/y` parse as field:value and match
  *  NOTHING — enriched or not — so they are a typo, not incompleteness. The "no results" tip already
  *  offers the `\:` escape for them, and this is the same test so the two can never disagree. */
-function looksLikeColonTypo(lhs: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(lhs) || /^\d+$/.test(lhs) || /^https?$/i.test(lhs) || lhs.includes('/');
+function looksLikeColonTypo(lhs: string, rest = ''): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(lhs) || /^\d+$/.test(lhs) || /^https?$/i.test(lhs) || lhs.includes('/')
+    || (/^[a-z]$/i.test(lhs) && rest.startsWith('\\'))                       // C:\Windows
+    || (/^[0-9a-f]{1,4}$/i.test(lhs) && /^[0-9a-f:.]*:[0-9a-f:.]*$/i.test(rest)); // fe80::1, a MAC address
 }
 
 /** The distinct field names this query scopes on that a raw source cannot answer, in the order typed
@@ -141,7 +105,7 @@ export function unqueryableFields(q: string): string[] {
     const parts = splitFieldTerm(t);
     if (!parts) continue;
     const typed = unescapeDsl(parts[0]);
-    if (looksLikeColonTypo(typed)) continue;
+    if (looksLikeColonTypo(typed, parts[1])) continue;
     const key = typed.toLowerCase();
     const field = FIELD_ALIASES[key] ?? key;
     if (RAW_SAFE_FIELDS.has(field)) continue;
@@ -211,15 +175,8 @@ function cellValue(e: Event, col: ColDef): string {
   }
 }
 
-/** `field:value` for a cell, escaped so a colon or a space in the value cannot re-split the term. */
-function termFor(col: ColDef, value: string): string {
-  const field = col.kind === 'file' ? 'file' : col.key;
-  return `${field}:${quoteValue(value)}`;
-}
-function quoteValue(v: string): string {
-  const esc = v.split('\\').join('\\\\').split('"').join('\\"');
-  return /[\s:()"]/.test(v) ? `"${esc}"` : esc;
-}
+/** What a cell draws. A 20 KB line has a few hundred visible characters; the rest costs layout. */
+const clip = (v: string) => (v.length > CELL_MAX ? `${v.slice(0, CELL_MAX)}…` : v);
 
 /** The + / − that turn any cell into a filter. Include appends `field:value`, exclude appends
  *  `NOT field:value` — the two questions an analyst asks of a value they can see ("only these" and
@@ -236,7 +193,7 @@ function FilterPins({ term, onAppend }: { term: string; onAppend: (t: string) =>
 }
 
 /* ───────────── Fields rail ───────────── */
-function FieldsRail({ params, query, onAppend, onRemove, onClose }: {
+const FieldsRail = memo(function FieldsRail({ params, query, onAppend, onRemove, onClose }: {
   params: { q: string; sources: string[]; sev: Severity[]; from?: string; to?: string };
   query: string;
   onAppend: (term: string) => void;
@@ -249,13 +206,10 @@ function FieldsRail({ params, query, onAppend, onRemove, onClose }: {
   // `source` on a workspace with hundreds of logs: eight of them, with the rest behind a count, reads
   // as "these are the sources you can pick". One click asks the server for the rest.
   const [valueCap, setValueCap] = useState(8);
-  const facets = useEventFields({ q: params.q, sources: params.sources, sev: params.sev, from: params.from,
-                                  to: params.to, limit: FIELDS_LIMIT, values: valueCap });
+  const facets = useEventFields({ ...params, limit: FIELDS_LIMIT, values: valueCap });
 
-  const active = useMemo(() => {
-    // field:value terms currently in the query — shown as removable chips
-    return tokens(query).filter((t) => !t.startsWith('"') && !t.startsWith('-') && !t.startsWith('(') && !t.startsWith(')') && /^(?:\\.|[^:\\])+:/.test(t) && !/^(AND|OR|NOT)$/i.test(t));
-  }, [query]);
+  // field:value filters currently in the query, shown as removable chips
+  const active = useMemo(() => fieldTerms(query), [query]);
 
   const list = useMemo(() => {
     const all = facets.data?.fields ?? [];
@@ -297,6 +251,9 @@ function FieldsRail({ params, query, onAppend, onRemove, onClose }: {
         {facets.isLoading && <div className="fields-rail__empty">Loading fields…</div>}
         {facets.isError && <div className="fields-rail__empty">Could not load fields.</div>}
         {facets.data && list.length === 0 && <div className="fields-rail__empty">{filter ? 'No field matches the filter.' : 'No fields in this result set.'}</div>}
+        {facets.data && facets.data.total > facets.data.fields.length && (
+          <div className="fields-rail__empty">The {fmtInt(facets.data.fields.length)} most common of {fmtInt(facets.data.total)} fields are listed.</div>
+        )}
         {list.map((f) => (
           <FieldRow key={f.name} facet={f} open={open.has(f.name)} onToggle={() => toggle(f.name)} query={query}
             onAppend={onAppend} onRemove={onRemove}
@@ -308,7 +265,7 @@ function FieldsRail({ params, query, onAppend, onRemove, onClose }: {
       )}
     </aside>
   );
-}
+});
 
 function FieldRow({ facet, open, onToggle, query, onAppend, onRemove, onShowAll }: {
   facet: FieldFacet; open: boolean; onToggle: () => void; query: string; onAppend: (t: string) => void;
@@ -324,16 +281,17 @@ function FieldRow({ facet, open, onToggle, query, onAppend, onRemove, onShowAll 
       {open && (
         <div className="field-row__values">
           {facet.topValues.length === 0 && <div className="fields-rail__empty">no values</div>}
-          {facet.topValues.map((tv) => {
-            const term = dslTerm(facet.name, tv.value);
+          {facet.topValues.map((tv, i) => {
+            const term = fieldTerm(facet.name, tv.value);
             const on = hasTerm(query, term);
-            const off = hasTerm(query, `NOT ${term}`) || hasTerm(query, `-${term}`);
+            const off = hasTerm(query, `NOT ${term}`);
               // The 3px meter under a value is driven from here: CSS cannot derive a ratio, and an
               // always-empty track under every value would read as "0 %" — a claim about the data
               // that nothing supports. `--val-pct` is this value's share of the field's own events.
               const pct = facet.count ? Math.max(1, Math.round((tv.count / facet.count) * 100)) : 0;
               return (
-              <div key={tv.value} className={cx('field-val', on && 'on', off && 'off')}
+              // by position: values are cut at 200 characters, so two long ones can read the same
+              <div key={i} className={cx('field-val', on && 'on', off && 'off')}
                 style={{ ['--val-pct' as string]: `${pct}%`, ['--val-on' as string]: on ? 1 : 0 }}
                 title={`${tv.value} — ${fmtInt(tv.count)} of ${fmtInt(facet.count)} (${pct}%)`}>
                 <button className="field-val__btn" onClick={() => (on ? onRemove(term) : onAppend(term))} title={on ? `Remove ${term} from the query` : `Add ${term} to the query`} aria-pressed={on}>
@@ -357,7 +315,8 @@ function FieldRow({ facet, open, onToggle, query, onAppend, onRemove, onShowAll 
           {facet.distinct > facet.topValues.length && (
             onShowAll
               ? <button className="field-row__more field-row__more--btn" onClick={onShowAll}>
-                  show all {fmtInt(facet.distinct)} value{facet.distinct === 1 ? '' : 's'}
+                  {facet.distinct > MAX_FIELD_VALUES ? `show ${MAX_FIELD_VALUES} of ${fmtInt(facet.distinct)} values`
+                    : `show all ${fmtInt(facet.distinct)} value${facet.distinct === 1 ? '' : 's'}`}
                 </button>
               : <div className="field-row__more">{fmtInt(facet.distinct - facet.topValues.length)} more distinct value{facet.distinct - facet.topValues.length === 1 ? '' : 's'}</div>
           )}
@@ -390,13 +349,14 @@ function bucketLabel(sec: number): string {
   if (sec < 86400) return `${Math.round(sec / 3600)}h`;
   return `${Math.round(sec / 86400)}d`;
 }
-/** hh:mm for a same-day window, else a date — a chronology is read by day first. */
+/** hh:mm for a same-day window, else a date — a chronology is read by day first. Past a year the day
+ *  alone would name two different dates. */
 function tickLabel(iso: string, spanSec: number): string {
-  const t = iso.slice(11, 16);
-  return spanSec > 86400 ? iso.slice(5, 10) : t;
+  if (spanSec > 366 * 86400) return iso.slice(0, 7);
+  return spanSec > 86400 ? iso.slice(5, 10) : iso.slice(11, 16);
 }
 
-function SearchHistogram({ h, loading }: { h?: EventsHistogram; loading: boolean }) {
+function SearchHistogram({ h, loading, error }: { h?: EventsHistogram; loading: boolean; error: unknown }) {
   const view = useMemo(() => {
     if (!h || h.buckets.length === 0) return null;
     const idx = new Map(h.levels.map((l, i) => [l, i]));
@@ -475,12 +435,13 @@ function SearchHistogram({ h, loading }: { h?: EventsHistogram; loading: boolean
         </svg>
         <div className="histo__y">
           <span className="num">{view ? fmtInt(view.yMax) : ''}</span>
-          <span className="num">{view ? fmtInt(Math.round(view.yMax / 2)) : ''}</span>
+          <span className="num">{view && view.yMax % 2 === 0 ? fmtInt(view.yMax / 2) : ''}</span>
           <span className="num">{view ? '0' : ''}</span>
         </div>
         {!view && (
           <div className="histo__empty">
-            {loading ? 'reading the matches…' : h?.withoutTimestamp ? 'none of these events carries a parsed timestamp' : 'nothing to plot'}
+            {loading ? 'reading the matches…' : error ? `could not read the chart: ${errMsg(error)}`
+              : h?.withoutTimestamp ? 'none of these events carries a parsed timestamp' : 'nothing to plot'}
           </div>
         )}
       </div>
@@ -575,20 +536,81 @@ function SevSegs({ picked, onToggle }: { picked: Severity[]; onToggle: (s: Sever
   );
 }
 
+/** One result. Memoised: with thousands loaded, re-rendering them all made every keystroke lag. */
+const ResultRow = memo(function ResultRow({ e, colDefs, gridStyle, terms, caseId, onOpen, onAppend }: {
+  e: Event; colDefs: ColDef[]; gridStyle: React.CSSProperties; terms: string[]; caseId: string | undefined;
+  onOpen: (id: string) => void; onAppend: (term: string) => void;
+}) {
+  return (
+    <div className="table__row results-grid clickable" style={{ ['--row-sev' as string]: `var(--sev-${e.sev})`, ...gridStyle }} role="link" tabIndex={0}
+      onClick={() => onOpen(e.id)} onKeyDown={(k) => { if (k.key === 'Enter' && k.target === k.currentTarget) onOpen(e.id); }}>
+      {/* The row opens on its severity, the way the template's does. It replaces the
+          left rail rather than joining it: a rail AND a dot AND the level tag would
+          state one fact three times on one line. */}
+      <div className="res__dot" aria-hidden><i style={{ background: `var(--sev-${e.sev})` }} /></div>
+      {colDefs.map((col) => {
+        const v = cellValue(e, col);
+        if (col.kind === 'sev') return <div key={col.key}><SevTag sev={e.sev} /></div>;
+        if (col.kind === 'file') {
+          return (
+            <div key={col.key} className="cell-mono cell-dim ellipsis res__cell" title={`${e.file}  ·  parsed as ${e.source}`}>
+              <span className="res__file">{highlight(e.file, terms)}</span>
+              <span className="res__family">{e.source}</span>
+              <FilterPins term={fieldTerm('file', e.file)} onAppend={onAppend} />
+            </div>
+          );
+        }
+        if (col.kind === 'ts') return <div key={col.key} className="cell-mono cell-ts">{fmtTs(e.ts)}</div>;
+        const isMessage = col.kind === 'raw' || col.kind === 'msg';
+        const shown = clip(v);
+        return (
+          <div key={col.key}
+            className={cx('cell-mono ellipsis res__cell', isMessage ? 'cell-msg' : 'cell-small')}
+            title={shown || undefined}>
+            {shown ? highlight(shown, terms) : <span className="muted">—</span>}
+            {isMessage && !!e.labels?.length && <span className="row-labels">{e.labels.map((l) => <span key={l} className="tag tag--label">{l}</span>)}</span>}
+            {!isMessage && v && <FilterPins term={fieldTerm(col.key, v)} onAppend={onAppend} />}
+          </div>
+        );
+      })}
+      <div className="row-actions">
+        <AddToCaseButton event={e} compact />
+        {caseId && <NoteAboutButton caseId={caseId} compact refToAttach={{ kind: 'event', value: e.id, label: e.msg.slice(0, 60) }} />}
+      </div>
+    </div>
+  );
+});
+
+/** What the URL asks for. The URL wins when it names sources, else `sources` is undefined and the last
+ *  selection on this browser stands. */
+function readUrl(sp: URLSearchParams) {
+  const range = sp.get('range');
+  return {
+    q: sp.get('q') ?? '',
+    sources: sp.get('sources') ? sp.get('sources')!.split(',').filter(Boolean) : undefined,
+    sevs: (sp.get('sev') ?? '').split(',').filter((s): s is Severity => (SEVERITIES as string[]).includes(s)),
+    preset: (range && Object.keys(PRESET_LABEL).includes(range) ? range : 'all') as Preset,
+    from: sp.get('from') ?? '',
+    to: sp.get('to') ?? '',
+    sort: (sp.get('sort') === 'ts_asc' ? 'ts_asc' : 'ts_desc') as EventSort,
+  };
+}
+
 export function SearchScreen() {
   const [sp, setSp] = useSearchParams();
   const nav = useNavigate();
   const c = useCase();
+  const toast = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
+  const [initial] = useState(() => readUrl(sp));
 
-  const [q, setQ] = useState(sp.get('q') ?? '');
-  const [submitted, setSubmitted] = useState(sp.get('q') ?? '');
+  const [q, setQ] = useState(initial.q);
+  const [submitted, setSubmitted] = useState(initial.q);
   const debounced = useDebounce(q, 350);
   // Same rule as the graph: the URL wins when it names sources, else the last selection on this browser.
   // A source chip that unticks itself on every navigation is a chip nobody trusts.
   const [sources, setSourcesState] = useState<string[]>(() => {
-    const fromUrl = (sp.get('sources') ?? '').split(',').filter(Boolean);
-    if (fromUrl.length) return fromUrl;
+    if (initial.sources) return initial.sources;
     try { return JSON.parse(localStorage.getItem('iris.search.sources') ?? '[]') as string[]; } catch { return []; }
   });
   const setSources = useCallback((next: string[] | ((cur: string[]) => string[])) => {
@@ -598,14 +620,17 @@ export function SearchScreen() {
       return v;
     });
   }, []);
-  const [sevs, setSevs] = useState<Severity[]>(() => (sp.get('sev') ?? '').split(',').filter((s): s is Severity => (SEVERITIES as string[]).includes(s)));
-  const [preset, setPreset] = useState<Preset>(() => (sp.get('range') as Preset | null) ?? 'all');
-  const [from, setFrom] = useState(sp.get('from') ?? '');
-  const [to, setTo] = useState(sp.get('to') ?? '');
-  const [sort, setSort] = useState<EventSort>(() => (sp.get('sort') === 'ts_asc' ? 'ts_asc' : 'ts_desc'));
+  const [sevs, setSevs] = useState<Severity[]>(initial.sevs);
+  const [preset, setPreset] = useState<Preset>(initial.preset);
+  const [from, setFrom] = useState(initial.from);
+  const [to, setTo] = useState(initial.to);
+  const [sort, setSort] = useState<EventSort>(initial.sort);
+  // "Last 1h" is counted back from when the query was last run, so Run moves it forward
+  const [ranAt, setRanAt] = useState(0);
   const [rangeOpen, setRangeOpen] = useState(false);
   const [cols, setCols] = useState<ColKey[]>(readCols);
   const [colsOpen, setColsOpen] = useState(false);
+  const [colFilter, setColFilter] = useState('');
   const setColumns = useCallback((next: ColKey[]) => {
     setCols(next);
     try { localStorage.setItem(COLS_KEY, JSON.stringify(next)); } catch { /* private mode */ }
@@ -617,6 +642,7 @@ export function SearchScreen() {
   useEffect(() => {
     try { localStorage.setItem(FIELDS_RAIL_KEY, railOpen ? '1' : '0'); } catch { /* private mode */ }
   }, [railOpen]);
+  const closeRail = useCallback(() => setRailOpen(false), []);
   // rail clicks apply immediately (no debounce): the user asked for a filter, not a keystroke
   const applyQuery = useCallback((next: string) => { setQ(next); setSubmitted(next); }, []);
   const appendToQuery = useCallback((term: string) => applyQuery(appendTerm(submitted, term)), [applyQuery, submitted]);
@@ -624,7 +650,21 @@ export function SearchScreen() {
 
   useEffect(() => setSubmitted(debounced), [debounced]);
 
-  // sync to URL
+  // The state and the URL follow each other. `written` is the query string this screen put there, so a
+  // different one means a link was followed while Search was already open, and the screen has to obey it
+  // (it used to write its own state back over the link). A bare /search asks for nothing: state stands.
+  const written = useRef<string | null>(null);
+  const setSpRef = useRef(setSp);
+  setSpRef.current = setSp;
+  useEffect(() => {
+    if (written.current === null || sp.toString() === written.current) return;
+    if (!sp.toString()) { setSpRef.current(new URLSearchParams(written.current), { replace: true }); return; }
+    written.current = sp.toString();
+    const u = readUrl(sp);
+    applyQuery(u.q);
+    if (u.sources) setSources(u.sources);
+    setSevs(u.sevs); setPreset(u.preset); setFrom(u.from); setTo(u.to); setSort(u.sort);
+  }, [sp, applyQuery, setSources]);
   useEffect(() => {
     const p = new URLSearchParams();
     if (submitted) p.set('q', submitted);
@@ -636,8 +676,10 @@ export function SearchScreen() {
       if (from) p.set('from', from);
       if (to) p.set('to', to);
     }
-    setSp(p, { replace: true });
-  }, [submitted, sources, sevs, preset, from, to, sort, setSp]);
+    if (p.toString() === written.current) return;
+    written.current = p.toString();
+    setSpRef.current(p, { replace: true });
+  }, [submitted, sources, sevs, preset, from, to, sort]);
 
   useHotkey('/', (e) => {
     e.preventDefault();
@@ -661,7 +703,7 @@ export function SearchScreen() {
     };
   }, [rangeOpen]);
 
-  const range = useMemo(() => (preset === 'custom' ? { from: from || undefined, to: to || undefined } : presetRange(preset)), [preset, from, to]);
+  const range = useMemo(() => (preset === 'custom' ? { from: from || undefined, to: to || undefined } : presetRange(preset)), [preset, from, to, ranAt]);
   const params = useMemo(() => ({ q: submitted, sources, sev: sevs, from: range.from, to: range.to, sort }), [submitted, sources, sevs, range, sort]);
 
   // terms come from the SUBMITTED query, so highlights match the rows actually on screen
@@ -679,22 +721,24 @@ export function SearchScreen() {
       if (t.startsWith('"') || t.includes('\\:')) return false; // quoted or already escaped
       const i = t.indexOf(':');
       if (i <= 0) return false;
-      return looksLikeColonTypo(t.slice(0, i));
+      return looksLikeColonTypo(t.slice(0, i), t.slice(i + 1));
     }) ?? null;
   }, [submitted]);
+
+  const colonFix = colonTypoTerm ? (colonTypoTerm.includes('\\') ? freeTerm(colonTypoTerm) : colonTypoTerm.replace(/:/g, '\\:')) : '';
 
   // The chart's own request. It describes every match, so it cannot be derived from the page of
   // rows below it; `placeholderData` keeps the previous shape on screen while a new one is read,
   // which is what stops the panel collapsing to zero height on every keystroke.
   const histogram = useQuery({
     queryKey: qk.eventsHistogram(params),
-    queryFn: () => api.eventsHistogram({ ...params, buckets: 56 }),
+    queryFn: ({ signal }) => api.eventsHistogram({ ...params, buckets: 56 }, signal),
     placeholderData: (prev) => prev,
   });
 
   const query = useInfiniteQuery({
     queryKey: qk.events(params),
-    queryFn: ({ pageParam }) => api.events({ ...params, limit: PAGE, offset: pageParam }),
+    queryFn: ({ pageParam, signal }) => api.events({ ...params, limit: PAGE, offset: pageParam }, signal),
     initialPageParam: 0,
     getNextPageParam: (last, pages) => {
       const loaded = pages.reduce((n, p) => n + p.rows.length, 0);
@@ -703,7 +747,9 @@ export function SearchScreen() {
     placeholderData: (prev) => prev,
   });
 
-  const rows: Event[] = useMemo(() => query.data?.pages.flatMap((p) => p.rows) ?? [], [query.data]);
+  // Pages are read by offset, so a file landing between two reads can shift a row into both.
+  const rows: Event[] = useMemo(
+    () => [...new Map((query.data?.pages ?? []).flatMap((p) => p.rows).map((e) => [e.id, e])).values()], [query.data]);
   const total = query.data?.pages[0]?.total ?? 0;
   // A floor, not a total: while the index is still building the scan stops counting once it has the
   // page plus a margin (counting every match took minutes on a large pool). Shown as "10,000+", never
@@ -725,39 +771,71 @@ export function SearchScreen() {
     return list;
   }, [c.data, sources]);
 
+  // A remembered selection can name a log that has since been deleted; it would match nothing, forever.
+  // Wait for the library to finish loading first: until then a log that is coming back looks deleted.
+  useEffect(() => {
+    if (!c.data || c.data.poolLoading) return;
+    const live = new Set([...c.data.sources, ...c.data.librarySources].map((x) => x.id));
+    const gone = sources.filter((id) => /^[0-9a-f]{8}$/.test(id) && !live.has(id));
+    if (!gone.length) return;
+    setSources((cur) => cur.filter((id) => !gone.includes(id)));
+    toast.info('Source filter changed', `${gone.length === 1 ? 'A selected log is' : `${gone.length} selected logs are`} no longer in the workspace.`);
+  }, [c.data, sources, setSources, toast]);
+
   const toggleSource = (s: string) => setSources((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]));
   const toggleSev = (s: Severity) => setSevs((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]));
 
   const rangeLabel = preset === 'custom' ? `${from ? fmtTs(from).slice(0, 16) : '…'} → ${to ? fmtTs(to).slice(0, 16) : '…'}` : PRESET_LABEL[preset];
 
+  /** Enter and Run always ask again, also when the text has not changed: that is what they are for. */
+  const run = useCallback(() => {
+    setRanAt(Date.now());
+    if (q === submitted) { void query.refetch(); void histogram.refetch(); }
+    setSubmitted(q);
+  }, [q, submitted, query.refetch, histogram.refetch]);
   const onKey = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
-      if (e.key === 'Enter') setSubmitted(q);
+      if (e.key === 'Enter') run();
       if (e.key === 'Escape') {
         setQ('');
         setSubmitted('');
       }
     },
-    [q],
+    [run],
   );
+  const openEvent = useCallback((id: string) => nav(`/events/${encodeURIComponent(id)}`), [nav]);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
+  // Never while a refetch is running (asking for a page cancels it) and never after a page failed, or
+  // the sentinel, still in view, would ask again without end. The button is the way to retry.
+  const canAutoLoad = query.hasNextPage && !query.isFetching && !query.isFetchNextPageError;
+  const fetchNextPage = query.fetchNextPage;
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !query.hasNextPage) return;
+    if (!el || !canAutoLoad) return;
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && !query.isFetchingNextPage) void query.fetchNextPage();
+      if (entries.some((e) => e.isIntersecting)) void fetchNextPage();
     });
     io.observe(el);
     return () => io.disconnect();
-  }, [query.hasNextPage, query.isFetchingNextPage, query.fetchNextPage, query]);
+  }, [canAutoLoad, fetchNextPage]);
 
   const activeFilters = sources.length + sevs.length + (preset !== 'all' || from || to ? 1 : 0);
   const clearFilters = () => { setSources([]); setSevs([]); setFrom(''); setTo(''); setPreset('all'); };
-  const fieldFacets = useEventFields({ q: submitted, sources, sev: sevs, from: range.from, to: range.to, limit: 40 });
-  const parsedFieldNames = useMemo(
-    () => (fieldFacets.data?.fields ?? []).map((f) => f.name).filter((f) => !BUILTIN_COLS.some((c) => c.key === f)),
-    [fieldFacets.data]);
+  const facetParams = useMemo(() => ({ q: submitted, sources, sev: sevs, from: range.from, to: range.to }), [submitted, sources, sevs, range]);
+  // the same request the rail makes, so the two list the same fields and only one is sent
+  const fieldFacets = useEventFields({ ...facetParams, limit: FIELDS_LIMIT, values: 8 }, railOpen || colsOpen);
+  // Chosen columns first and always: one the current results do not carry must still be removable.
+  const parsedFieldNames = useMemo(() => {
+    const builtin = (f: string) => BUILTIN_COLS.some((c) => c.key === f);
+    const chosen = cols.filter((k) => !builtin(k));
+    return [...chosen, ...(fieldFacets.data?.fields ?? []).map((f) => f.name).filter((f) => !builtin(f) && !chosen.includes(f))];
+  }, [fieldFacets.data, cols]);
+  const listedFieldNames = useMemo(() => {
+    const f = colFilter.trim().toLowerCase();
+    return f ? parsedFieldNames.filter((n) => n.toLowerCase().includes(f)) : parsedFieldNames;
+  }, [parsedFieldNames, colFilter]);
+  const unlistedFields = Math.max(0, (fieldFacets.data?.total ?? 0) - (fieldFacets.data?.fields.length ?? 0));
   const colDefs = useMemo(() => cols.map(colDef), [cols]);
   // the grid is built from the chosen columns; the trailing 84px is the per-row case/note actions
   // The leading 22px column is the template's severity dot, and the trailing 84px is the row's
@@ -766,8 +844,8 @@ export function SearchScreen() {
     () => ({ gridTemplateColumns: `22px ${colDefs.map((c) => c.width).join(' ')} 84px` }) as React.CSSProperties,
     [colDefs]);
   // The narrowest the grid can be drawn: every column's own minimum (each width starts with one), plus
-  // a little for the gaps. On a phone the list scrolls sideways at this width inside its own frame
-  // rather than crushing the message to nothing (search.css, max-width 899px); desktop never reads it.
+  // a little for the gaps. Narrower than this, on a phone or with many columns chosen, the list scrolls
+  // sideways inside its own frame rather than crushing the message to nothing.
   const rowsMin = useMemo(
     // + 40: the row's own side padding (measured: 30px short without it, and the rows then scrolled
     // sideways on their own, apart from the head)
@@ -800,7 +878,7 @@ export function SearchScreen() {
           )}
           <span className="kbd" title="Press / to focus">/</span>
         </div>
-        <button className="btn btn--lg btn--primary" onClick={() => setSubmitted(q)} title="Run this query now (Enter)">Run</button>
+        <button className="btn btn--lg btn--primary" onClick={run} title="Run this query now (Enter)">Run</button>
         <div className="search__cols">
           <button className={cx('btn btn--lg', colsOpen && 'btn--accent')} onClick={() => setColsOpen((v) => !v)}
             aria-expanded={colsOpen} title="Choose which columns this table shows">
@@ -814,6 +892,13 @@ export function SearchScreen() {
                   <span className="lbl">Columns</span>
                   <button className="btn btn--sm btn--ghost" onClick={() => setColumns(DEFAULT_COLS)}>reset</button>
                 </div>
+                {parsedFieldNames.length > 20 && (
+                  <div className="srcpick__filter">
+                    <Icon.Search width={12} height={12} />
+                    <input value={colFilter} onChange={(e) => setColFilter(e.target.value)} placeholder={`Filter ${fmtInt(parsedFieldNames.length)} fields`}
+                      aria-label="Filter parsed fields" spellCheck={false} autoComplete="off" />
+                  </div>
+                )}
                 <div className="search__collist">
                   {BUILTIN_COLS.map((c) => {
                     const on = cols.includes(c.key);
@@ -828,16 +913,19 @@ export function SearchScreen() {
                   {/* every PARSED field is a possible column — that is where status codes, source ips and
                       event ids live, and they had nowhere to go before */}
                   {parsedFieldNames.length > 0 && <div className="search__colsep">parsed fields</div>}
-                  {parsedFieldNames.map((f) => {
+                  {parsedFieldNames.length > 0 && listedFieldNames.length === 0 && <div className="srcpick__empty">No field matches the filter.</div>}
+                  {listedFieldNames.map((f) => {
                     const on = cols.includes(f);
                     return (
                       <label key={f} className={cx('search__colrow', on && 'on')}>
                         <input type="checkbox" checked={on}
                           onChange={() => setColumns(on ? cols.filter((k) => k !== f) : [...cols, f])} />
-                        <span className="ellipsis mono">{f}</span>
+                        <span className="ellipsis mono" title={f}>{f}</span>
                       </label>
                     );
                   })}
+                  {unlistedFields > 0 && <div className="srcpick__empty">{fmtInt(unlistedFields)} rarer fields are not listed.</div>}
+                  {fieldFacets.isError && <div className="srcpick__empty">Could not read the field names: {errMsg(fieldFacets.error)}</div>}
                 </div>
               </div>
             </>
@@ -929,24 +1017,35 @@ export function SearchScreen() {
             </div>
           )}
 
-          <SearchHistogram h={histogram.data} loading={histogram.isFetching} />
+          <SearchHistogram h={histogram.isPlaceholderData && histogram.isError ? undefined : histogram.data} loading={histogram.isFetching} error={histogram.error} />
 
-          {query.isError ? (
+          {/* rows already read stay on screen when a refresh or a later page fails */}
+          {query.isError && rows.length > 0 && (
+            <div className="notloaded notloaded--inline search__notloaded" role="alert">
+              <Icon.Warn />
+              <span>
+                {query.isFetchNextPageError ? 'The next page could not be loaded' : 'These results could not be refreshed and may be out of date'}: {errMsg(query.error)}{' '}
+                <button className="btn btn--sm btn--ghost" onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>Try again</button>
+              </span>
+            </div>
+          )}
+
+          {query.isError && rows.length === 0 ? (
             <div className="search__error"><ErrorState title="Search failed" error={query.error} onRetry={() => void query.refetch()} /></div>
           ) : (
             <div className="search__results" style={{ opacity: query.isFetching && !query.isFetchingNextPage && rows.length ? 0.6 : 1, transition: 'opacity var(--t-fast)', ['--rows-min' as string]: `${rowsMin}px` }}>
-              <div className="table__head results-grid" style={gridStyle}>
-                <div />
-                {colDefs.map((col) => (col.kind === 'ts' ? (
-                  <button key={col.key} className="table__sort" onClick={() => setSort((v) => (v === 'ts_desc' ? 'ts_asc' : 'ts_desc'))} title="Sort by timestamp">
-                    {col.label} <span className="table__sort-arrow">{sort === 'ts_desc' ? '↓' : '↑'}</span>
-                  </button>
-                ) : (
-                  <div key={col.key} title={col.kind === 'field' ? `parsed field: ${col.key}` : undefined}>{col.label}</div>
-                )))}
-                <div title="Add to case · note">Case</div>
-              </div>
               <div className="search__rows">
+                <div className="table__head results-grid" style={gridStyle}>
+                  <div />
+                  {colDefs.map((col) => (col.kind === 'ts' ? (
+                    <button key={col.key} className="table__sort" onClick={() => setSort((v) => (v === 'ts_desc' ? 'ts_asc' : 'ts_desc'))} title="Sort by timestamp">
+                      {col.label} <span className="table__sort-arrow">{sort === 'ts_desc' ? '↓' : '↑'}</span>
+                    </button>
+                  ) : (
+                    <div key={col.key} className="ellipsis" title={col.kind === 'field' ? `parsed field: ${col.key}` : undefined}>{col.label}</div>
+                  )))}
+                  <div title="Add to case · note">Case</div>
+                </div>
                 {query.isLoading && <SkeletonRows n={10} />}
                 {!query.isLoading && rows.length === 0 && (
                   <div className="table__empty">
@@ -963,8 +1062,8 @@ export function SearchScreen() {
                               <span className="mono">{colonTypoTerm}</span> is being read as <span className="mono">field:value</span>,
                               so it looks for a field named <span className="mono">{colonTypoTerm.slice(0, colonTypoTerm.indexOf(':'))}</span>.
                               To search for the literal text, escape the colon:{' '}
-                              <button className="search__tip-fix" onClick={() => { const fixed = submitted.replace(colonTypoTerm, colonTypoTerm.replace(/:/g, '\\:')); setQ(fixed); setSubmitted(fixed); }}>
-                                <span className="mono">{colonTypoTerm.replace(/:/g, '\\:')}</span>
+                              <button className="search__tip-fix" onClick={() => applyQuery(submitted.replace(colonTypoTerm, () => colonFix))}>
+                                <span className="mono">{colonFix}</span>
                               </button>{' '}
                               or wrap it in quotes.
                             </div>
@@ -973,40 +1072,8 @@ export function SearchScreen() {
                   </div>
                 )}
                 {rows.map((e) => (
-                  <div key={e.id} className="table__row results-grid clickable" style={{ ['--row-sev' as string]: `var(--sev-${e.sev})`, ...gridStyle }} role="link" tabIndex={0} onClick={() => nav(`/events/${encodeURIComponent(e.id)}`)} onKeyDown={(k) => { if (k.key === 'Enter') nav(`/events/${encodeURIComponent(e.id)}`); }}>
-                    {/* The row opens on its severity, the way the template's does. It replaces the
-                        left rail rather than joining it: a rail AND a dot AND the level tag would
-                        state one fact three times on one line. */}
-                    <div className="res__dot" aria-hidden><i style={{ background: `var(--sev-${e.sev})` }} /></div>
-                    {colDefs.map((col) => {
-                      const v = cellValue(e, col);
-                      if (col.kind === 'sev') return <div key={col.key}><SevTag sev={e.sev} /></div>;
-                      if (col.kind === 'file') {
-                        return (
-                          <div key={col.key} className="cell-mono cell-dim ellipsis res__cell" title={`${e.file}  ·  parsed as ${e.source}`}>
-                            <span className="res__file">{highlight(e.file, terms)}</span>
-                            <span className="res__family">{e.source}</span>
-                            <FilterPins term={termFor(col, e.file)} onAppend={appendToQuery} />
-                          </div>
-                        );
-                      }
-                      if (col.kind === 'ts') return <div key={col.key} className="cell-mono cell-ts">{fmtTs(e.ts)}</div>;
-                      const isMessage = col.kind === 'raw' || col.kind === 'msg';
-                      return (
-                        <div key={col.key}
-                          className={cx('cell-mono ellipsis res__cell', isMessage ? 'cell-msg' : 'cell-small')}
-                          title={v || undefined}>
-                          {v ? highlight(v, terms) : <span className="muted">—</span>}
-                          {isMessage && !!e.labels?.length && <span className="row-labels">{e.labels.map((l) => <span key={l} className="tag tag--label">{l}</span>)}</span>}
-                          {!isMessage && v && <FilterPins term={termFor(col, v)} onAppend={appendToQuery} />}
-                        </div>
-                      );
-                    })}
-                    <div className="row-actions">
-                      <AddToCaseButton event={e} compact />
-                      {c.data && <NoteAboutButton caseId={c.data.id} compact refToAttach={{ kind: 'event', value: e.id, label: e.msg.slice(0, 60) }} />}
-                    </div>
-                  </div>
+                  <ResultRow key={e.id} e={e} colDefs={colDefs} gridStyle={gridStyle} terms={terms}
+                    caseId={c.data && !c.data.pending ? c.data.id : undefined} onOpen={openEvent} onAppend={appendToQuery} />
                 ))}
                 {query.hasNextPage && (
                   <div className="search__more">
@@ -1059,11 +1126,11 @@ export function SearchScreen() {
         {/* The facet rail is on the RIGHT, after the answer in DOM order as well as on screen. */}
         {railOpen && (
           <FieldsRail
-            params={{ q: submitted, sources, sev: sevs, from: range.from, to: range.to }}
+            params={facetParams}
             query={submitted}
             onAppend={appendToQuery}
             onRemove={removeFromQuery}
-            onClose={() => setRailOpen(false)}
+            onClose={closeRail}
           />
         )}
       </div>

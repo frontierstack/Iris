@@ -472,6 +472,7 @@ export function NoteAboutButton({ caseId, refToAttach, compact }: { caseId: stri
         title="Add a case note"
         confirmLabel="Post note"
         busy={post.isPending}
+        confirmDisabled={!text.trim()}
         text={
           <div className="note-dialog">
             <div className="note-ref note-ref--draft">
@@ -483,7 +484,8 @@ export function NoteAboutButton({ caseId, refToAttach, compact }: { caseId: stri
           </div>
         }
         onConfirm={() => post.mutate()}
-        onCancel={() => { setOpen(false); setText(''); }}
+        // the draft stays: a click beside the dialog must not throw away what was typed
+        onCancel={() => setOpen(false)}
       />
     </>
   );

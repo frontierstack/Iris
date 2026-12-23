@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Event, Scope } from '../api/types';
 import { useAddToCase, useCaseSet, useRemoveFromCase, useUpdateCaseEntry } from '../hooks/queries';
 import { useToast } from '../hooks/useToast';
-import { cx } from '../utils/format';
+import { cx, errMsg } from '../utils/format';
 import { Icon } from './icons';
 
 /**
@@ -89,7 +89,22 @@ export function AddToCaseButton({ event, compact }: { event: Pick<Event, 'id' | 
           {event.labels?.length ? `${event.labels.length} label${event.labels.length === 1 ? '' : 's'}` : 'Add labels'}
         </button>
       )}
-      {inCase && editing && <LabelEditor eventId={event.id} labels={event.labels ?? []} onDone={() => setEditing(false)} />}
+      {inCase && editing && <EntryEditor event={event} onDone={() => setEditing(false)} />}
+    </div>
+  );
+}
+
+/** An event carries its labels but not the case entry's note. The editor saves both, so it opens only
+ *  once the entry has been read: with an empty note box, saving a label erased the note. */
+function EntryEditor({ event, onDone }: { event: Pick<Event, 'id' | 'labels'>; onDone: () => void }) {
+  const caseSet = useCaseSet();
+  const entry = caseSet.data?.entries.find((e) => e.eventId === event.id);
+  if (entry) return <LabelEditor eventId={event.id} labels={entry.labels} note={entry.note} onDone={onDone} />;
+  return (
+    <div className="label-editor">
+      <span className="muted">
+        {caseSet.isError ? `Could not read this case entry: ${errMsg(caseSet.error)}` : 'Reading this case entry…'}
+      </span>
     </div>
   );
 }
@@ -113,7 +128,8 @@ export function LabelEditor({ eventId, labels, note, onDone }: { eventId: string
     setText('');
   };
   const save = () => {
-    update.mutate({ id: eventId, labels: draft, note: noteText }, {
+    // only a note that was edited here is sent; the assistant may have written one since this opened
+    update.mutate({ id: eventId, labels: draft, note: noteText === (note ?? '') ? undefined : noteText }, {
       onSuccess: () => { toast.success('Case entry updated'); onDone?.(); },
       onError: (e) => toast.error('Could not update entry', e),
     });

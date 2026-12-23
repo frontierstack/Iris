@@ -416,11 +416,20 @@
   display: flex;
   flex-direction: column;
 }
-/* The list scrolls; the head above it and the status bar below it do not. */
+/* The list scrolls; its head and the status bar below it do not. The head sits inside the list so that
+   it follows sideways when the chosen columns are wider than the screen. */
 .search__rows {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  overflow: auto;
+}
+.search__rows > .results-grid {
+  min-width: var(--rows-min, 0);
+}
+.search__rows > .table__head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
 }
 .search__more {
   display: flex;
@@ -841,7 +850,6 @@
   .search .search__colmenu { max-width: calc(100vw - 2 * var(--page-pad)); }
   .range-pop { max-width: calc(100vw - 2 * var(--page-pad)); }
   .search__results { flex: none; overflow-x: auto; }
-  .search__results > .table__head,
   .search__results > .search__rows { min-width: var(--rows-min, 760px); }
   .search__rows { flex: none; max-height: 70dvh; }
   .search__statusbar { position: sticky; left: 0; flex-wrap: wrap; }

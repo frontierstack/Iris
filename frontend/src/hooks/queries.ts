@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { DeepPartial, GraphQuery, Scope, Settings, Severity } from '../api/types';
@@ -43,7 +44,7 @@ export function useCase() {
       // can only change when the analyst asks for it, and that mutation invalidates this query, so
       // there is nothing to watch for: `outstanding` must never drive a permanent 2 s poll.
       const enriching = (c.enrichment?.pending ?? 0) > 0;
-      return parsing || enriching ? 2000 : 15000;
+      return parsing || enriching || c.enrichment?.detectionsRefreshing ? 2000 : 15000;
     },
   });
 }
@@ -164,11 +165,17 @@ export function useCaseDetail(id: string | undefined) {
 /** Invalidate everything derived from case data (after ingest / reset / demo / mapping). */
 export function useInvalidateCaseData() {
   const qc = useQueryClient();
-  return () => {
+  return useCallback(() => {
     void qc.invalidateQueries({ queryKey: qk.case });
     void qc.invalidateQueries({ queryKey: qk.timeline });
     void qc.invalidateQueries({ queryKey: qk.graph });
+    void qc.invalidateQueries({ queryKey: qk.timelineIocs });
+    void qc.invalidateQueries({ queryKey: ['graph-anomalies'] });
+    void qc.invalidateQueries({ queryKey: ['graph-node'] });
     void qc.invalidateQueries({ queryKey: ['events'] });
+    void qc.invalidateQueries({ queryKey: ['events-histogram'] });
+    void qc.invalidateQueries({ queryKey: ['case-timeline-picker'] });
+    void qc.invalidateQueries({ queryKey: ['source-records'] });
     void qc.invalidateQueries({ queryKey: ['event'] });
     void qc.invalidateQueries({ queryKey: ['entity'] });
     void qc.invalidateQueries({ queryKey: qk.caseSet });
@@ -180,7 +187,7 @@ export function useInvalidateCaseData() {
     void qc.invalidateQueries({ queryKey: ['iocs'] });
     void qc.invalidateQueries({ queryKey: qk.pendingMappings });
     void qc.invalidateQueries({ queryKey: qk.library });
-  };
+  }, [qc]);
 }
 
 export function useSaveSettings() {
@@ -254,7 +261,7 @@ export function useRemoveFromCase() {
 export function useEventFields(params: FieldFacetsQuery, enabled = true) {
   return useQuery({
     queryKey: ['events', 'fields', params] as const,
-    queryFn: () => api.eventFields(params),
+    queryFn: ({ signal }) => api.eventFields(params, signal),
     enabled,
     placeholderData: (prev) => prev,
     staleTime: 15_000,

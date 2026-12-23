@@ -380,17 +380,28 @@ export function AppShell({ children }: { children?: ReactNode }) {
     if (pathname.startsWith('/search')) return;
     e.preventDefault();
     nav('/search');
-    window.setTimeout(() => (document.querySelector<HTMLInputElement>('.search__input input') ?? undefined)?.focus(), 50);
+    // the Search chunk may still be loading, so try until its box exists
+    let tries = 0;
+    const focus = () => {
+      const box = document.querySelector<HTMLInputElement>('.qbox input');
+      if (box) box.focus(); else if (++tries < 40) window.setTimeout(focus, 50);
+    };
+    focus();
   });
-  // The background pool load finishes without any request from the UI, so every derived query (search,
-  // timeline, graph, anomalies, IOCs) is stale the moment it does. Refresh them once, on the transition.
-  const poolLoading = !!c.data?.poolLoading;
-  const wasLoading = useRef(poolLoading);
+  // The pool also changes without any request from this tab: the library loading, a source being
+  // interpreted, detections catching up, a file added from another tab. An open Search kept saying "no
+  // events match" about a log that had landed. Refresh once each time the workspace comes to rest, not
+  // per source: while it is busy every refresh would be thrown away by the next.
   const invalidateCaseData = useInvalidateCaseData();
+  const atRest = useRef<string | null>(null);
+  const e = c.data?.enrichment;
+  const busy = !c.data || c.data.poolLoading || !!e?.pending || !!e?.detectionsRefreshing;
+  const pool = c.data ? [c.data.poolEventCount, c.data.sources.length, c.data.librarySources.length, e?.counts.enriched, e?.counts.error].join('|') : '';
   useEffect(() => {
-    if (wasLoading.current && !poolLoading) invalidateCaseData();
-    wasLoading.current = poolLoading;
-  }, [poolLoading, invalidateCaseData]);
+    if (busy) { if (atRest.current !== null) atRest.current = 'busy'; return; }
+    if (atRest.current !== null && atRest.current !== pool) invalidateCaseData();
+    atRest.current = pool;
+  }, [busy, pool, invalidateCaseData]);
   useHotkey('A', (e) => {
     if (!e.shiftKey) return;
     e.preventDefault();

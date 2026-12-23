@@ -48,6 +48,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import type { AiAction, AiInvestigateRequest, AiRun, AiRunEvent, AiTranscriptEntry } from '../api/types';
 import { qk, useSettings } from '../hooks/queries';
+import { useEscape } from '../hooks/useEscape';
 import { useToast } from '../hooks/useToast';
 import { cx, errMsg } from '../utils/format';
 import { renderMarkdown } from '../utils/markdown';
@@ -2176,12 +2177,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
   // not: it sits beside the work, Escape is being pressed at whatever the analyst is doing on the page
   // underneath, and closing on it would throw away a half-written objective. `FloatingWindow` is told
   // the same thing (closeOnEscape), so neither handler can close it.
-  useEffect(() => {
-    if (detached) return;
-    const on = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', on);
-    return () => window.removeEventListener('keydown', on);
-  }, [onClose, detached]);
+  useEscape(!detached, onClose);
 
   /* ── is there room for the template's side canvas? ───────────────────────────
    * Measured, not guessed at with a media query: the panel is a slide-over in one shell and a window

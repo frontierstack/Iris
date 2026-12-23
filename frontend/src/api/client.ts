@@ -405,7 +405,7 @@ export const api = {
   suggestMapping: (id: string) => request<MappingSuggestion>(`/api/sources/${encodeURIComponent(id)}/mapping/suggest`, json('POST')),
 
   // Events
-  events: (q: EventsQuery) => {
+  events: (q: EventsQuery, signal?: AbortSignal) => {
     const p = new URLSearchParams();
     if (q.q) p.set('q', q.q);
     if (q.sources?.length) p.set('sources', q.sources.join(','));
@@ -416,10 +416,10 @@ export const api = {
     p.set('offset', String(q.offset ?? 0));
     if (q.scope && q.scope !== 'all') p.set('scope', q.scope);
     if (q.sort) p.set('sort', q.sort);
-    return request<EventsPage>(`/api/events?${p.toString()}`);
+    return request<EventsPage>(`/api/events?${p.toString()}`, { signal });
   },
   /** The chart above the result list. Same filters as `events`, so the two describe one result set. */
-  eventsHistogram: (q: EventsQuery & { buckets?: number }) => {
+  eventsHistogram: (q: EventsQuery & { buckets?: number }, signal?: AbortSignal) => {
     const p = new URLSearchParams();
     if (q.q) p.set('q', q.q);
     if (q.sources?.length) p.set('sources', q.sources.join(','));
@@ -428,7 +428,7 @@ export const api = {
     if (q.to) p.set('to', q.to);
     if (q.scope && q.scope !== 'all') p.set('scope', q.scope);
     p.set('buckets', String(q.buckets ?? 56));
-    return request<EventsHistogram>(`/api/events/histogram?${p.toString()}`);
+    return request<EventsHistogram>(`/api/events/histogram?${p.toString()}`, { signal });
   },
   event: (id: string) => request<EventDetail>(`/api/events/${encodeURIComponent(id)}`),
   /** Which line of the original log file this event came from (resolved on demand). */
@@ -563,7 +563,7 @@ export const api = {
     request<{ id: string; name: string; text: string }>(`/api/ai/system-prompts/${encodeURIComponent(id)}/effective`),
 
   // Search field facets — same filters as `events`, so the sidebar reflects the current result set
-  eventFields: (q: FieldFacetsQuery) => {
+  eventFields: (q: FieldFacetsQuery, signal?: AbortSignal) => {
     const p = new URLSearchParams();
     if (q.q) p.set('q', q.q);
     if (q.sources?.length) p.set('sources', q.sources.join(','));
@@ -573,7 +573,7 @@ export const api = {
     if (q.scope && q.scope !== 'all') p.set('scope', q.scope);
     if (q.limit) p.set('limit', String(q.limit));
     if (q.values) p.set('values', String(q.values));
-    return request<FieldFacetsResponse>(`/api/events/fields?${p.toString()}`);
+    return request<FieldFacetsResponse>(`/api/events/fields?${p.toString()}`, { signal });
   },
 
   // Raw log viewer — a numbered page of the original upload; `q` filters lines server-side

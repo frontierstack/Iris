@@ -1,7 +1,9 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { DerivedState, Severity } from '../api/types';
 import { cx, sevVar } from '../utils/format';
 import { Icon } from './icons';
+import { useEscape } from '../hooks/useEscape';
 import { useToast } from '../hooks/useToast';
 
 /* ───── Severity ───── */
@@ -134,15 +136,19 @@ export function ConfirmDialog({ open, title, text, confirmLabel = 'Confirm', dan
   confirmDisabled?: boolean;
   onConfirm: () => void; onCancel: () => void; children?: ReactNode;
 }) {
+  useEscape(open, onCancel);
+  // Confirm has the focus so that Enter answers the question, unless the dialog holds a field that
+  // already took it: typing a note used to land on the "Post note" button.
+  const box = useRef<HTMLDivElement>(null);
+  const confirm = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (!open) return;
-    const on = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); };
-    window.addEventListener('keydown', on);
-    return () => window.removeEventListener('keydown', on);
-  }, [open, onCancel]);
+    if (open && !box.current?.contains(document.activeElement)) confirm.current?.focus();
+  }, [open]);
   if (!open) return null;
-  return (
-    <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
+  // On <body>, so no row or panel it was opened from can clip it. React still bubbles its clicks to
+  // that parent, and a result row would take one as "open this event" and drop the note being typed.
+  return createPortal(
+    <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={box} onClick={(e) => e.stopPropagation()}>
       <div className="overlay" onClick={onCancel} />
       <div className="modal__box">
         <div className="modal__body">
@@ -152,12 +158,13 @@ export function ConfirmDialog({ open, title, text, confirmLabel = 'Confirm', dan
         </div>
         <div className="modal__foot">
           <button className="btn" onClick={onCancel} disabled={busy}>Cancel</button>
-          <button className={cx('btn', danger ? 'btn--danger' : 'btn--primary')} onClick={onConfirm} disabled={busy || confirmDisabled} autoFocus>
+          <button ref={confirm} className={cx('btn', danger ? 'btn--danger' : 'btn--primary')} onClick={onConfirm} disabled={busy || confirmDisabled}>
             {busy && <span className="btn__spinner" />}{confirmLabel}
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -168,12 +175,7 @@ export function Drawer({ open, title, sub, wide, onClose, children, footer, acti
   /** Controls in the head, left of the close button (e.g. "Detach" on the raw log viewer). */
   actions?: ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const on = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', on);
-    return () => window.removeEventListener('keydown', on);
-  }, [open, onClose]);
+  useEscape(open, onClose);
   if (!open) return null;
   return (
     <>
