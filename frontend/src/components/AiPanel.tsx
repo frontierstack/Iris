@@ -467,6 +467,25 @@ function reportLike(text: string): boolean {
   return s.length > NARRATION_MAX || s.includes('\n') || /^(?:#|\||>|[-*+] |\d+[.)] )/.test(s);
 }
 
+/**
+ * Did the model turn that wrote block `i` end there, with no tool call? Then the block is a report,
+ * even if the run goes on: the closing checks ("record what you found", "follow these leads") are
+ * sent after it is written.
+ */
+function endedTurn(blocks: Block[], i: number): boolean {
+  let noted = false;
+  for (const b of blocks.slice(i + 1)) {
+    if (b.kind === 'warning') continue;
+    if (b.kind === 'prose') return true;
+    for (const e of b.entries) {
+      if (e.kind === 'tool' || e.agent || LANE_NOTE.test(e.text)) return false;
+      if (e.kind === 'step') return true;
+      noted = true;
+    }
+  }
+  return noted;
+}
+
 const LiveTail = memo(function LiveTail({ prefix, className, onPaint, where = 'below' }: {
   prefix: string; className: string; onPaint?: () => void;
   /** 'log' draws only narration-shaped text, as the newest line of the narration log; 'below'
@@ -1112,8 +1131,10 @@ function callNames(calls: AiTranscriptEntry[]): string {
   return [...counts].map(([k, v]) => (v > 1 ? `${k} ×${v}` : k)).join(' · ');
 }
 
-const WorkLog = memo(function WorkLog({ nodes, live, startOpen, tailPrefix, onPaint }: {
+const WorkLog = memo(function WorkLog({ nodes, live, startOpen, before = 0, tailPrefix, onPaint }: {
   nodes: TrailNode[]; live: boolean; startOpen: boolean;
+  /** steps already shown in the log above this one, so the numbers go on */
+  before?: number;
   /** Live only: the committed trailing prose, so the narration line being typed is the log's newest line. */
   tailPrefix?: string; onPaint?: () => void;
 }) {
@@ -1155,7 +1176,7 @@ const WorkLog = memo(function WorkLog({ nodes, live, startOpen, tailPrefix, onPa
         <span className="nlog__headtext">
           <span className="nlog__title">{live ? 'What it is doing' : 'What it did'}</span>
           <span className="nlog__meta">
-            {[`${steps.length} step${steps.length === 1 ? '' : 's'}`, ...bits].join(' · ')}
+            {[...(steps.length || !bits.length ? [`${steps.length} step${steps.length === 1 ? '' : 's'}`] : []), ...bits].join(' · ')}
           </span>
           {live && inflight > 1 && (
             <span className="aic-par" title="independent reads of one turn are dispatched together; writes are not">
@@ -1193,7 +1214,7 @@ const WorkLog = memo(function WorkLog({ nodes, live, startOpen, tailPrefix, onPa
             return (
               <li key={it.key} className={cx('nlog__step', now && 'nlog__step--now', writes && 'nlog__step--write',
                                               refused > 0 && 'nlog__step--bad')}>
-                <span className="nlog__n" aria-hidden>{it.n}</span>
+                <span className="nlog__n" aria-hidden>{before + it.n}</span>
                 <div className="nlog__body">
                   {it.lead.trim()
                     ? <Narration text={it.lead} />
@@ -1580,7 +1601,27 @@ function Turn({ run, entries, live, latest = true, undoing, onUndo, onRetry, onC
   // call arrives after it, it may be the report being written.
   const trailing = blocks.length && blocks[blocks.length - 1]!.kind === 'prose'
     ? blocks[blocks.length - 1] as Extract<Block, { kind: 'prose' }> : null;
-  const liveNodes = useMemo(() => trailNodes(trailing ? blocks.slice(0, -1) : blocks), [blocks, trailing]);
+  // A report stays where it was typed while a closing check runs, with the work that follows it below.
+  // Moved into the log it took a whole page out from under the reader the moment it was finished.
+  const liveParts = useMemo(() => {
+    const parts: { nodes: TrailNode[]; report: string; before: number }[] = [];
+    let before = 0;
+    const add = (part: Block[], report: string) => {
+      const nodes = trailNodes(part);
+      parts.push({ nodes, report, before });
+      if (report) before += logItems(groupTrail(nodes)).filter((x) => x.t === 'step').length;
+    };
+    const upto = trailing ? blocks.length - 1 : blocks.length;
+    let from = 0;
+    for (let i = 0; i < upto; i++) {
+      const b = blocks[i]!;
+      if (b.kind !== 'prose' || !reportLike(b.text) || !endedTurn(blocks, i)) continue;
+      add(blocks.slice(from, i), b.text);
+      from = i + 1;
+    }
+    add(blocks.slice(from, upto), '');
+    return parts;
+  }, [blocks, trailing]);
 
   return (
     /* A TURN IS ONE THING, and it has to look like one. The question and its answer used to be two
@@ -1633,8 +1674,16 @@ function Turn({ run, entries, live, latest = true, undoing, onUndo, onRetry, onC
           <>
             {warnings.map((w) => <Warning key={w.key} text={w.text} />)}
             {/* THE WORK: every step, what it found and did, with its tool calls one click away. */}
-            <WorkLog nodes={liveNodes} live startOpen tailPrefix={trailing ? trailing.text : ''}
-                     onPaint={onStreamPaint} />
+            {liveParts.map((p, i) => {
+              const last = i === liveParts.length - 1;
+              return (
+                <Fragment key={i}>
+                  <WorkLog nodes={p.nodes} before={p.before} live={last} startOpen onPaint={last ? onStreamPaint : undefined}
+                           tailPrefix={last && trailing ? trailing.text : ''} />
+                  {!!p.report && <Markdown className="md aic-prose" text={p.report} />}
+                </Fragment>
+              );
+            })}
             {/* The report, once the text being written is shaped like one (see `reportLike`); a
                 narration line is typed into the log instead. The last settled block is the prefix so
                 a sentence that straddles a commit stays ONE paragraph. See the note on `liveTail`. */}
@@ -1737,6 +1786,17 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
   }, []);
 
   const abortRef = useRef<AbortController | null>(null);
+  /**
+   * WHICH CONVERSATION IS ON SCREEN. Several things write into it as they arrive - the stream of a run
+   * this tab started, the polls of one it rejoined, the answer to "open this one", the rejoin on mount -
+   * and each may land after the analyst has moved on to another.
+   * `askedRef` counts what the analyst asked to see: an answer that is no longer the latest ask is
+   * dropped. `shown` moves when the conversation on screen is replaced, and restarts the polling.
+   */
+  const askedRef = useRef(0);
+  const [shown, setShown] = useState(0);
+  const shownRef = useRef(0);
+  const replaced = useCallback(() => { shownRef.current += 1; setShown(shownRef.current); }, []);
   // The live `tool_call` event does not say whether a tool writes, and a write drawn as a read is the
   // one distinction this screen must not get wrong. Ask the registry once; fall back to the literal.
   const writeToolsRef = useRef<Set<string>>(WRITE_TOOLS);
@@ -1778,30 +1838,38 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     }
   }, []);
 
+  /** Stop reading the stream this tab holds. The run goes on at the server; opened again, it is polled. */
+  const leaveStream = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreamingId(null);
+    setStopping(false);
+  }, []);
+
   /**
    * Open a stored (or in-flight) CONVERSATION — every turn of it, not just the run that was clicked.
    * Opening one turn of a chat and calling it the conversation is how a follow-up loses the context
    * the analyst can see it should have.
    */
   const openRun = useCallback(async (id: string) => {
+    const ask = ++askedRef.current;
     setView('chat');
     setError(null);
-    setEntries([]);
-    setThread([]);
-    sseSeqRef.current = 0;
     try {
       const t = await api.aiThread(id);
       const rows = t.runs;
       const last = rows[rows.length - 1];
-      if (!last) return;
+      if (ask !== askedRef.current || !last) return;
+      leaveStream();
+      replaced();
       setThread(rows.slice(0, -1));
       setRun({ ...last, transcript: [] });
       setEntries(last.transcript);
       follow(true);          // opening a conversation lands at its end
     } catch (e) {
-      setError(errMsg(e));
+      if (ask === askedRef.current) setError(errMsg(e));
     }
-  }, []);
+  }, [follow, leaveStream, replaced]);
 
   /* ── the write surface, straight from the registry ──────────────────────────── */
   useEffect(() => {
@@ -1821,7 +1889,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     let cancelled = false;
     void (async () => {
       const rows = await loadHistory();
-      if (cancelled) return;
+      if (cancelled || askedRef.current) return;      // already opened, asked or started something
       const inflight = rows.find((r) => r.state === 'running');
       if (inflight) void openRun(inflight.id);
     })();
@@ -1842,7 +1910,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     //
     // `recv` is what the SERVER has sent (the cursor and the diffs read it); `committed` is how much of
     // each text entry has been typed into the transcript. They differ only while the player is behind.
-    const mine = () => runRef.current?.id === id;
+    const mine = () => runRef.current?.id === id && shownRef.current === shown;
     const recv = new Map<number, AiTranscriptEntry>(entriesRef.current.map((e) => [e.seq, e]));
     const committed = new Map<number, number>();
     const applied = new Set<number>(entriesRef.current.map((e) => e.seq));
@@ -1934,7 +2002,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
       // Still this run on screen (it ended, or Stop): apply what is queued. Another run: drop it.
       if (mine()) player.flush(); else player.abort();
     };
-  }, [run?.id, run?.state, streamingId, refreshWorkspace, loadHistory]);
+  }, [run?.id, run?.state, streamingId, shown, refreshWorkspace, loadHistory]);
 
   /* ── starting a run: SSE for per-token prose in the tab that asked ──────────── */
   const startRun = useCallback((objective: string, continueFrom?: string) => {
@@ -1943,6 +2011,8 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     // The turn that is ending moves onto the thread with the transcript this tab has, so the chat does
     // not blink back to a single turn while the follow-up starts.
     const previous = continueFrom ? runRef.current : null;
+    askedRef.current += 1;
+    replaced();
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
@@ -2030,17 +2100,27 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
         // locally-minted seq numbers (prose is coalesced differently server-side), so merging a server
         // tail onto them would collide on seq and interleave two numbering schemes. Not for a stream
         // that was ABORTED: that means another run replaced this one, and its transcript is on screen.
-        if (ac.signal.aborted) {
-          setStreamingId((cur) => (cur === rid || cur === liveId ? null : cur));
-          return;
-        }
-        void api.aiRun(liveId)
+        if (ac.signal.aborted) return;
+        // A dropped stream usually means the server cannot be reached for a moment either. Wait for it:
+        // polling must start from the server's own transcript, not from the numbers this stream minted.
+        const settled = async (): Promise<AiRun | null> => {
+          for (let wait = 500; ; wait = Math.min(8000, wait * 2)) {
+            try { return await api.aiRun(liveId); } catch (e) {
+              const gone = e instanceof ApiError && e.status >= 400 && e.status < 500;
+              if (!started || ac.signal.aborted || gone) throw e;
+              await new Promise((res) => window.setTimeout(res, wait));
+            }
+          }
+        };
+        void settled()
           .then((r) => {
+            if (ac.signal.aborted || !r) return;
             setEntries(r.transcript);
             setRun((prev) => (prev && (prev.id === rid || prev.id === r.id) ? { ...r, transcript: [] } : prev));
+            setError(null);          // the record carries its own error; a lost stream is not one
           })
           .catch(() => {
-            if (started) return;       // offline: keep what the stream already showed
+            if (ac.signal.aborted || started) return;     // keep what the stream already showed
             // The question never reached the server. Give it back and step off a turn that does not
             // exist: left "running" it waited for ever, and a follow-up to it had no conversation.
             setRun((prev) => (prev?.id === rid ? was?.run ?? null : prev));
@@ -2048,7 +2128,10 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
             setEntries(was?.entries ?? []);
             setPrompt((p) => p || text);
           })
-          .finally(() => { setStreamingId((cur) => (cur === rid || cur === liveId ? null : cur)); void loadHistory(); });
+          .finally(() => {
+            if (!ac.signal.aborted) setStreamingId(null);
+            void loadHistory();
+          });
       });
 
     function apply(ev: AiRunEvent) {
@@ -2129,9 +2212,10 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
           break;
       }
     }
-  }, [target, settings.data?.ai.model, refreshWorkspace, loadHistory, spChoice, systemPrompts.data]);
+  }, [target, settings.data?.ai.model, follow, replaced, refreshWorkspace, loadHistory, spChoice, systemPrompts.data]);
 
-  /** Stop the run SERVER-side. Aborting the fetch alone would leave the agent writing to the case. */
+  /** Stop the run SERVER-side. Aborting the fetch alone would leave the agent writing to the case.
+   *  The stream (or the poll) brings the end of the run; nothing here writes to the transcript. */
   const stop = useCallback(() => {
     const id = run?.id;
     if (!id) return;
@@ -2139,14 +2223,9 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     api.aiStopRun(id)
       .catch(() => { /* it may already have finished */ })
       .finally(() => {
-        window.setTimeout(async () => {
-          try {
-            const r = await api.aiRun(id, cursorOf(entriesRef.current, true));
-            setEntries((prev) => mergeEntries(prev, r.transcript));
-            setRun({ ...r, transcript: [] });
-          } catch { /* the poll/SSE path will settle it */ }
+        window.setTimeout(() => {
           setStopping(false);
-          promptRef.current?.focus();
+          if (runRef.current?.id === id) promptRef.current?.focus();
           void loadHistory();
         }, 1200);
       });
@@ -2172,13 +2251,17 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     api.aiDeleteRun(id)
       .then(() => {
         setRuns((prev) => prev.filter((r) => r.id !== id));
+        if (runRef.current?.id === id) leaveStream();
         setRun((prev) => (prev?.id === id ? null : prev));
         setThread((prev) => prev.filter((t) => t.id !== id));
       })
       .catch((e: unknown) => toast.error('Could not delete the conversation', e));
-  }, [toast]);
+  }, [leaveStream, toast]);
 
   const newConversation = useCallback(() => {
+    askedRef.current += 1;
+    leaveStream();
+    replaced();
     setView('chat');
     setRun(null);
     setThread([]);
@@ -2186,7 +2269,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     setError(null);
     void loadHistory();
     window.setTimeout(() => promptRef.current?.focus(), 30);
-  }, [loadHistory]);
+  }, [leaveStream, loadHistory, replaced]);
 
   /* ── focus, escape, and follow-the-stream scrolling ─────────────────────────── */
   // Also on a dock/detach switch: the two shells are different elements, so the composer is a NEW
