@@ -345,6 +345,8 @@ against the **network**, not against a web page: a browser on this machine reach
    level, pid, program, ...). Nothing is applied — the client accepts via `POST /api/sources/{id}/mapping`. If AI is disabled/unconfigured
    or the call fails, returns the heuristic guess with `source:'heuristic'` and a note in `rationale` (always HTTP 200).
 - `GET  /api/events?q=&sources=a,b&sev=critical,high&from=&to=&limit=200&offset=0` → `{total:number; rows:Event[]}`
+   - `from` / `to`: ISO-8601, UTC when no zone is given. An event without a timestamp is in no window, also when only
+     one end is set. A time that cannot be read is a **400**. The same on `/events/histogram` and `/events/fields`.
    - `q` supports free text and `field:value` terms (e.g. `user:svc_deploy AND src_ip:45.83.140.22`); AND/OR/NOT, quotes.
    - Escaping: `\` makes the next character literal. `10.0.0.9\:3001` searches for that string instead of reading
      `10.0.0.9` as a field name (which silently matches nothing); `\ ` keeps a space in one term; `\` is a backslash.
