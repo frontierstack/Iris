@@ -20,19 +20,10 @@ class Detection(BaseModel):
 
 
 # --------------------------------------------------------------- the pooled event
-# `Event` is NOT a pydantic model, and that is the single largest memory decision in the app: the pool
-# holds ONE of these per log line, so the per-instance cost IS the ceiling on how much evidence Iris can
-# hold. Measured on this machine, 200 k events of a 124-byte DNS line, each owning a distinct string
-# (sharing one string object hides the text cost, which is the trap the first measurement fell into):
-#
-#     pydantic BaseModel (before) ..... 1,827 B/event   = 13.7x the source bytes  -> 14.7 GB for a 1.07 GB log
-#     __slots__, same 16 attributes ...   664 B/event   =  5.0x                   ->  5.3 GB
-#     THIS CLASS ......................   419 B/event   =  3.1x                   ->  3.4 GB
-#
-# ~173 B of that last figure is the log text itself — evidence, not overhead, and the floor of this
-# work. A `BaseModel` instance carries a `__dict__`, a `__pydantic_fields_set__` set and (with
-# `Field(default_factory=...)`) three freshly allocated empty containers per event; none of that is
-# the analyst's data. On the analyst's real DNS_Logs.csv the raw phase measures 4.0x source bytes.
+# `Event` is NOT a pydantic model: the pool holds one of these per log line, so what an instance costs is the
+# ceiling on how much evidence Iris can hold. A `BaseModel` was 1,827 bytes for a 124-byte DNS line, this
+# class is 377, and in a source of a few thousand lines or more the same event with its text compressed
+# (cold.py) is 130. Everything that reads the pool works on either: use `EventBase` for `isinstance`.
 #
 # Three rules hold this together. Break any one of them and the saving is gone or, worse, silent:
 #

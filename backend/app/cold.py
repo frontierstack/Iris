@@ -74,7 +74,7 @@ _held = 0
 
 
 class Packed:
-    """What `n` neighbouring events say, compressed together."""
+    """`n` strings (about that many, when some are in lists), compressed together."""
 
     __slots__ = ("n", "z", "size", "crc", "open")
 
@@ -99,7 +99,7 @@ class Packed:
                 raise ValueError("it is not what was stored")
             what = marshal.loads(blockcodec.decompress(self.z, self.size))
         except Exception as exc:
-            raise RuntimeError(f"the text of {self.n} events could not be read back from memory "
+            raise RuntimeError(f"the text of these events could not be read back from memory "
                                f"({type(exc).__name__}: {exc}). Load their source again.") from exc
         if not keep:
             return what
@@ -133,7 +133,7 @@ class Block:
         n = len(raws)
         rest = (msgs if msgs.count(None) < n else None, list(map(list, ents)) if any(ents) else None)
         return cls(prefix, _numbers(nums) if prefix else nums, Packed.of(n, raws),
-                   Packed.of(n, rest) if any(rest) else None)
+                   Packed.of(2 * n + sum(map(len, ents)), rest) if any(rest) else None)
 
     def ids(self) -> list[str]:
         return [f"{self.prefix}{x:x}" for x in self.nums] if self.prefix else self.nums
