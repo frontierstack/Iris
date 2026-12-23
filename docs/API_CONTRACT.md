@@ -659,7 +659,7 @@ interface GraphStats { hiddenEdges?:number; maxEdges?:number;  // edges dropped 
    `edge.id` is unique. Edges to a node the cap or a filter removed — including persisted `graph_links` — are
    dropped, never emitted dangling. A node PAIR is not an edge identity (two relations may join the same pair),
    so renderers must key elements off `edge.id`.
-- `GET /api/graph/node/{id}` → GraphNode & { neighbours:GraphEdge[]; timeline:{ts,eventId,msg,sev}[] /*≤ 50*/ }
+- `GET /api/graph/node/{id}` → GraphNode & { neighbours:GraphEdge[] /*the strongest 60*/; neighbourTotal; timeline:{ts,eventId,msg,sev}[] /*≤ 50*/ }
 - `GET /api/graph/path?from=<id>&to=<id>&maxHops=4` → `{ found:boolean; path:GraphNode[]; edges:GraphEdge[] }`
    shortest chain between two entities — "how does this IP get to that file?"
 - The old `/api/graph/{name}` (Entity by bare name) still answers for backwards compatibility.

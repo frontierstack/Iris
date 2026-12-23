@@ -2360,7 +2360,7 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                                             "events": e.count, "outcome": e.outcome, "first": e.first,
                                             "last": e.last, "why": _s(e.why, 140)}
                                            for e in (d.get("neighbours") or [])[:15]],
-                             "totalRelations": len(d.get("neighbours") or [])}
+                             "totalRelations": d.get("neighbourTotal", 0)}
     except Exception as exc:  # noqa: BLE001 — the counts are the answer; the graph is the bonus
         graph = {"available": False, "omitted": "relations",
                  "unavailable": f"{type(exc).__name__}: {exc}",

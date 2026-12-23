@@ -11,8 +11,9 @@ it never mutates this graph, and its output is flagged so the analyst can tell t
 """
 from __future__ import annotations
 
-import os
+import heapq
 import ipaddress
+import os
 import re
 from array import array
 from collections import Counter, defaultdict, deque
@@ -1274,12 +1275,13 @@ class GraphBuilder:
         n = self.nodes.get(node_id)
         if n is None:
             return None
-        neigh = [self._edge_out(self.edges[key]) for key in dict.fromkeys(self.edges_of(node_id))]
-        neigh.sort(key=lambda e: (-SEV_ORDER.get(e.sev, 0), -e.count))
+        # the strongest 60, chosen before any response model is built: a proxy has 100,000 of them
+        rels = [self.edges[key] for key in dict.fromkeys(self.edges_of(node_id))]
+        neigh = heapq.nsmallest(60, rels, key=lambda e: (-SEV_ORDER.get(e.sev, 0), -e.count))
         idx = sorted(n.recent(), key=lambda i: self.events[i].ts)[-50:]
         tl = [{"ts": self.events[i].ts, "eventId": self.events[i].id, "msg": self.events[i].msg[:200], "sev": self.events[i].sev} for i in idx]
-        return {**self._node_out(n, in_case or set()).model_dump(), "neighbours": neigh[:60], "timeline": tl,
-                "query": self._events_query(n)}
+        return {**self._node_out(n, in_case or set()).model_dump(), "neighbours": [self._edge_out(e) for e in neigh],
+                "neighbourTotal": len(rels), "timeline": tl, "query": self._events_query(n)}
 
     def shortest_path(self, a: str, b: str, max_hops: int = 4) -> tuple[list[GraphNode], list[GraphEdge]]:
         if a not in self.nodes or b not in self.nodes:
