@@ -459,8 +459,8 @@ export const api = {
     return request<GraphV2>(`/api/graph${qs ? `?${qs}` : ''}`);
   },
   graphNode: (id: string, scope: Scope = 'all') => request<GraphNodeDetail>(`/api/graph/node/${encodeURIComponent(id)}${scope === 'case' ? '?scope=case' : ''}`),
-  graphPath: (from: string, to: string, maxHops = 4) =>
-    request<GraphPath>(`/api/graph/path?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&maxHops=${maxHops}`),
+  graphPath: (from: string, to: string, scope: Scope = 'all', maxHops = 4) =>
+    request<GraphPath>(`/api/graph/path?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&maxHops=${maxHops}${scope === 'case' ? '&scope=case' : ''}`),
   addGraphLink: (body: { source: string; target: string; relation: string; why?: string; confidence?: number | null; ai?: boolean }) =>
     request<GraphEdge>('/api/graph/links', json('POST', body)),
   deleteGraphLink: (id: string) => request<{ ok: true }>(`/api/graph/links/${encodeURIComponent(id)}`, { method: 'DELETE' }),
