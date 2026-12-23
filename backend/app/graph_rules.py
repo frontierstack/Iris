@@ -665,9 +665,26 @@ def evaluate(builder: Any) -> list[GraphFinding]:
     index = _neighbours_by_type(builder)
     found: list[GraphFinding] = []
 
-    def emit(rows: list[tuple], make: Callable[[tuple], GraphFinding]) -> None:
-        rows.sort(key=lambda r: -r[0])          # r[0] IS the metric, and the sort is stable
-        found.extend(make(r) for r in rows[:MAX_FINDINGS_PER_RULE])
+    # Only the exclusions that can be evaluated against a node take part: a node has a type and a value
+    # and no fields, so one reading `dst_port` cannot be checked (exclusions.appliesToGraph says so).
+    try:
+        from .exclusions import EXCLUSIONS
+        ex = EXCLUSIONS.matcher()
+    except Exception:  # noqa: BLE001 - a graph roll-up must not fail over a suppression list
+        ex = None
+    if ex is not None and ex.empty:
+        ex = None
+
+    def emit(rule: Optional[Rule], rows: list[tuple], make: Callable[[tuple], GraphFinding]) -> None:
+        """The strongest rows become findings. An excluded entity does not use up one of the places."""
+        rows.sort(key=lambda r: -r[0])          # r[0] IS the metric, r[1] the node id; the sort is stable
+        kept = 0
+        for r in rows:
+            if kept == MAX_FINDINGS_PER_RULE:
+                break
+            if ex is None or not ex.excluded_node(*_split(r[1]), rule.id):
+                found.append(make(r))
+                kept += 1
 
     # ---- fan-out rules over nodes. One pass, every node, each rule checking its own shape.
     r10 = rules.get("SIGMA-GRAPH-0010")
@@ -840,9 +857,9 @@ def evaluate(builder: Any) -> list[GraphFinding]:
     if f34:
         rows34 = [r for r in rows34 if r[0] >= f34]
 
-    for rows, make in ((rows10, make10), (rows14, make14), (rows18, make18), (rows22, make22),
-                       (rows26, make26), (rows34, make34), (rows38, make38), (rows46, make46)):
-        emit(rows, make)
+    for rule, rows, make in ((r10, rows10, make10), (r14, rows14, make14), (r18, rows18, make18), (r22, rows22, make22),
+                             (r26, rows26, make26), (r34, rows34, make34), (r38, rows38, make38), (r46, rows46, make46)):
+        emit(rule, rows, make)
 
     # ---- edge-shaped rules. One pass over the relations.
     r30 = rules.get("SIGMA-GRAPH-0030")
@@ -894,8 +911,8 @@ def evaluate(builder: Any) -> list[GraphFinding]:
                         hcount, "host events", [host_id], builder, overrides=ovs,
                         peer=host_id, edge=ed)
 
-    emit(rows30, make30)
-    emit(rows42, make42)
+    emit(rules.get("SIGMA-GRAPH-0030"), rows30, make30)
+    emit(rules.get("SIGMA-GRAPH-0042"), rows42, make42)
 
     # ---- structural rules: about a PAIR or a PATH rather than about a node's fan-out, so each one
     # names its peer and cites the relation's own events.
@@ -959,7 +976,7 @@ def evaluate(builder: Any) -> list[GraphFinding]:
                             + (f" ({rel.replace('_', ' ')})" if rel else ""),
                             side, "entities cut off", [b], builder, overrides=ovs, peer=b, edge=ed)
 
-        emit(rows50, make50)
+        emit(r50, rows50, make50)
 
     if r54:
         rows54: list[tuple] = []
@@ -978,21 +995,7 @@ def evaluate(builder: Any) -> list[GraphFinding]:
                             n, "hosts reached", sorted(hosts), builder, overrides=ovs,
                             peer=user_id, edge=ed)
 
-        emit(rows54, make54)
-
-    # Exclusions apply here too, but ONLY the ones that can be evaluated against a node — a node has a
-    # type and a value and no fields, so an exclusion reading `dst_port` cannot be checked against one.
-    # `Matcher.excluded_node` skips those rather than half-applying them (exclusions.appliesToGraph says
-    # so on the row), because suppressing a finding on a condition nobody checked is the worst outcome
-    # available here. The suggested "public DNS resolvers" exclusion is exactly why this exists: 8.8.8.8
-    # is the biggest fan-out in most workspaces and it is not a finding.
-    try:
-        from .exclusions import EXCLUSIONS
-        ex = EXCLUSIONS.matcher()
-    except Exception:  # noqa: BLE001 - a graph roll-up must not fail over a suppression list
-        ex = None
-    if ex is not None and not ex.empty:
-        found = [f for f in found if not ex.excluded_node(f.nodeType, f.nodeValue, f.ruleId)]
+        emit(r54, rows54, make54)
 
     order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
     found.sort(key=lambda f: (-order.get(f.sev, 0), -f.metric, f.ruleId, f.nodeId))

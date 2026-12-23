@@ -39,7 +39,7 @@ SANDBOX_NOTE = ("evaluation deadlines are enforced inside the match" if _regex i
 
 from . import config
 from .detect import (MAX_CONDITIONS, PARAMS as BUILTIN_PARAMS, all_builtin_rules, condition_pred,
-                     condition_values, conditions_trigger, find_bursts, param_spec, parse_condition, parse_param,
+                     condition_reader, conditions_trigger, find_bursts, param_spec, parse_condition, parse_param,
                      regex_trigger)
 
 # Registers the ENTITY-GRAPH rules into the shipped catalogue (detect.EXTRA_RULES). Imported for the
@@ -47,6 +47,7 @@ from .detect import (MAX_CONDITIONS, PARAMS as BUILTIN_PARAMS, all_builtin_rules
 # catalogue that depends on some other module having been imported first is a catalogue that is
 # sometimes short a dozen rules.
 from . import graph_rules  # noqa: F401
+from .linescan import LineScan, blocks, words_of
 from .models import (EMPTY_LIST, Detection, Event, Rule, RuleCondition, RuleFlags, RuleInput,
                      RuleParam, RulePattern, RuleTestInput, RuleThreshold, max_sev)
 
@@ -104,12 +105,12 @@ def _now() -> str:
 
 
 def _epoch(ts: str) -> float:
-    """Event timestamp → epoch seconds for the windowed (threshold) rules. Unparsable → 0.0, which simply
-    keeps that event out of every window instead of raising inside the rule engine."""
+    """Event timestamp → epoch seconds for the windowed (threshold) rules. Unparsable → infinity, which
+    `find_bursts` keeps out of every window."""
     try:
         return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
     except (TypeError, ValueError):
-        return 0.0
+        return float("inf")
 
 
 # ------------------------------------------------------------------ layer 1: static ReDoS screening
@@ -363,13 +364,53 @@ def compile_condition_regex(value: str) -> "SafePattern":
     return compile_pattern(value, RuleFlags(ignoreCase=True))
 
 
+def _from_source(source_filter: Optional[str]) -> Callable[[Event], bool]:
+    """Is the event from a source the rule covers? Remembered per file: a pool has few of them."""
+    sf = (source_filter or "").strip().lower()
+    known: dict[tuple[str, str], bool] = {}
+
+    def ok(e: Event) -> bool:
+        key = (e.source, e.file)
+        yes = known.get(key)
+        if yes is None:
+            yes = known[key] = sf in key[0].lower() or sf in key[1].lower()
+        return yes
+    return ok if sf else lambda e: True
+
+
+def _candidates(events: list[Event], rx: "SafePattern", field: str, source_filter: str) -> Iterable[int]:
+    """The events the pattern could match: those where a word it cannot match without occurs.
+
+    A pattern on "any" is otherwise asked once per column of every row, which on a 25-column export cost
+    more than all the built-in rules together.
+    """
+    words = words_of(rx.pattern)
+    if words is None:
+        yield from range(len(events))
+        return
+    field = (field or "any").strip()
+    source_ok = _from_source(source_filter)
+    telling = True
+    for part in blocks(len(events)):
+        mine = [i for i in part if source_ok(events[i])]
+        if not telling:             # the words are in most lines, so looking for them decides nothing
+            yield from mine
+            continue
+        if field == "any":
+            texts = ["\x1f".join((e.msg, e.raw, *e.fields.values())) for e in map(events.__getitem__, mine)]
+        elif field in FIXED_FIELDS:
+            texts = [getattr(events[i], field) or "" for i in mine]
+        else:
+            texts = [events[i].fields.get(field) or "" for i in mine]
+        found = LineScan(texts).with_any(words)
+        telling = 2 * len(found) <= len(mine)
+        yield from (mine[k] for k in found)
+
+
 def _matcher(rx: "SafePattern", field: str, source_filter: str) -> Callable[[Event], bool]:
     field = (field or "any").strip()
-    sf = (source_filter or "").strip().lower()
     search = rx.search
-
-    def source_ok(e: Event) -> bool:
-        return not sf or sf in e.source.lower() or sf in e.file.lower()
+    source_ok = _from_source(source_filter)
 
     if field == "any":
         def pred(e: Event) -> bool:
@@ -452,9 +493,10 @@ def _condition_pred(field: str, op: str, value: str) -> Callable[[Event], bool]:
     if op != "regex":
         return condition_pred(field, op, value)
     rx = compile_condition_regex((value or "").strip())
+    read = condition_reader(field)
 
     def pred(e: Event) -> bool:
-        return any(rx.search(x) for x in condition_values(e, field) if x != "")
+        return any(rx.search(x) for x in read(e) if x != "")
 
     return pred
 
@@ -470,10 +512,10 @@ def conditions_matcher(r: Rule) -> Callable[[Event], bool]:
         raise RuleError("a condition rule needs at least one condition")
     preds = [_condition_pred(c.field, c.op, c.value) for c in rows]
     any_of = (r.combinator or "and").lower() == "or"
-    sf = (r.sourceFilter or "").strip().lower()
+    source_ok = _from_source(r.sourceFilter)
 
     def pred(e: Event) -> bool:
-        if sf and sf not in e.source.lower() and sf not in e.file.lower():
+        if not source_ok(e):
             return False
         return any(p(e) for p in preds) if any_of else all(p(e) for p in preds)
 
@@ -546,9 +588,9 @@ def _run_with_timeout(fn: Callable[[], Any], timeout: float = RULE_TIMEOUT_S) ->
 def find_matches(events: list[Event], pattern: str, field: str, flags: Optional[RuleFlags], source_filter: str,
                  timeout: Optional[float] = None) -> list[int]:
     """Indices of events matched by the pattern (raises RuleError / RuleTimeout)."""
-    rx = compile_pattern(pattern, flags)
-    pred = _matcher(rx, field, source_filter or "")
-    return _run_with_timeout(lambda: [i for i, e in enumerate(events) if pred(e)],
+    about = (compile_pattern(pattern, flags), field, source_filter or "")
+    pred = _matcher(*about)
+    return _run_with_timeout(lambda: [i for i in _candidates(events, *about) if pred(events[i])],
                              pass_timeout(len(events)) if timeout is None else timeout)
 
 
@@ -582,6 +624,7 @@ def preview_rule(events: list[Event], r: Rule) -> dict[str, Any]:
     expensive to run" is the answer the author needs.
     """
     t0 = time.perf_counter()
+    among: Iterable[int] = range(len(events))
     try:
         if r.conditions:
             pred = conditions_matcher(r)
@@ -591,11 +634,12 @@ def preview_rule(events: list[Event], r: Rule) -> dict[str, Any]:
             bad = screen_pattern(r.pattern or "")
             if bad:
                 raise RuleError(bad)
-            pred = _matcher(compile_pattern(r.pattern or "", r.flags), r.field or "any", r.sourceFilter or "")
+            about = (compile_pattern(r.pattern or "", r.flags), r.field or "any", r.sourceFilter or "")
+            pred, among = _matcher(*about), _candidates(events, *about)
     except RuleError as exc:
         return {"hits": 0, "sample": [], "tookMs": 0, "error": str(exc)}
     select = (lambda: RulesStore._threshold_hits(r, events, pred)) if (r.conditions and r.threshold) \
-        else (lambda: [i for i, e in enumerate(events) if pred(e)])
+        else (lambda: [i for i in among if pred(events[i])])
     try:
         idx = _run_with_timeout(select, pass_timeout(len(events)))
     except RuleTimeout as exc:
@@ -603,7 +647,7 @@ def preview_rule(events: list[Event], r: Rule) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a preview must never take a request down
         return {"hits": 0, "sample": [], "tookMs": int((time.perf_counter() - t0) * 1000),
                 "error": f"{type(exc).__name__}: {exc}"}
-    return {"hits": len(idx), "sample": [events[i] for i in idx[:20]],
+    return {"hits": len(idx), "sample": [events[i] for i in sorted(idx)[:20]],
             "tookMs": int((time.perf_counter() - t0) * 1000)}
 
 
@@ -1025,14 +1069,19 @@ class RulesStore:
         the optional windowed burst) is evaluated inside _run_with_timeout, so a pathological rule is
         abandoned after `pass_timeout(len(events))` rather than hanging the ingest.
         """
+        among: Iterable[int] = range(len(events))
         try:
-            pred = conditions_matcher(r) if r.conditions else _matcher(self.compiled(r), r.field or "any", r.sourceFilter or "")
+            if r.conditions:
+                pred = conditions_matcher(r)
+            else:
+                about = (self.compiled(r), r.field or "any", r.sourceFilter or "")
+                pred, among = _matcher(*about), _candidates(events, *about)
         except RuleError as exc:
             self.errors[r.id] = str(exc)
             r.error = str(exc)
             return 0
         select = (lambda: self._threshold_hits(r, events, pred)) if (r.conditions and r.threshold) \
-            else (lambda: [i for i, e in enumerate(events) if pred(e)])
+            else (lambda: [i for i in among if pred(events[i])])
         try:
             idx = _run_with_timeout(select, pass_timeout(len(events)))
         except RuleTimeout as exc:
@@ -1053,19 +1102,22 @@ class RulesStore:
             exclude = EXCLUSIONS.matcher()
         ex = exclude
         hits = 0
-        for i in idx:
+        for i in sorted(idx):
             e = events[i]
             if not ex.empty and ex.excluded(e, r.id):
                 continue
             hits += 1
+            if isinstance(idx, dict):
+                e.set_field("burst.count", str(idx[i]))
+                e.set_field("burst.window", f"{r.threshold.window}s")
             if not any(d.id == r.id for d in e.detections):
                 e.add_detection(Detection(name=r.name, id=r.id, level=r.sev))
                 e.raise_sev(r.sev)   # reversible: see Event.recompute_sev
         return hits
 
     @staticmethod
-    def _threshold_hits(r: Rule, events: list[Event], pred: Callable[[Event], bool]) -> list[int]:
-        """Indices to tag for a windowed condition rule: the anchor (last) event of each qualifying burst.
+    def _threshold_hits(r: Rule, events: list[Event], pred: Callable[[Event], bool]) -> dict[int, int]:
+        """{anchor (last) event of each qualifying burst: how many events it holds}, for a windowed condition rule.
 
         Reuses detect.find_bursts, so a custom threshold rule has exactly the same semantics as a built-in
         one: group by a field, slide a window of `window` seconds, fire at `count` or more.
@@ -1074,22 +1126,20 @@ class RulesStore:
         assert th is not None
         matched = [i for i, e in enumerate(events) if pred(e)]
         if not matched:
-            return []
-        ts = np.asarray([_epoch(events[i].ts) for i in range(len(events))], dtype=np.float64)
+            return {}
+        ts = np.full(len(events), np.inf)
+        ts[matched] = [_epoch(events[i].ts) for i in matched]
         group = (th.groupBy or "").strip()
+        read_group = condition_reader(group)
 
         def key_of(i: int) -> str:
             if not group:
                 return "all"
-            vals = [v for v in condition_values(events[i], group) if v]
+            vals = [v for v in read_group(events[i]) if v]
             return vals[0] if vals else ""
 
-        hits = []
-        for _key, anchor, count, _first in find_bursts(matched, ts, key_of, float(th.window), int(th.count)):
-            hits.append(anchor)
-            events[anchor].set_field("burst.count", str(count))
-            events[anchor].set_field("burst.window", f"{th.window}s")
-        return sorted(set(hits))
+        return {anchor: count for _key, anchor, count, _first
+                in find_bursts(matched, ts, key_of, float(th.window), int(th.count))}
 
     def apply_all(self, events: list[Event], exclude: Optional[Any] = None, correction: bool = False) -> int:
         """Every enabled custom rule. `exclude` is the pass's ONE compiled exclusion set — shared with

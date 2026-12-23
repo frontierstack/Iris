@@ -53,10 +53,10 @@ MAX_CONDITIONS = 20
 # these are the only fields an exclusion can be checked against there. `entity` and `value` both mean
 # the node's value; `type` means its node type (ip, user, host, …).
 GRAPH_FIELDS = frozenset({"entity", "entities", "value", "node", "nodevalue", "type", "nodetype",
-                          "ip", "user", "host", "domain", "hash", "file", "process"})
+                          "ip", "_ip", "user", "host", "domain", "hash", "file", "process"})
 # Of those, the ones that also NAME a node type, so `ip is 8.8.8.8` matches the ip node and not a user
 # who happens to be called that.
-GRAPH_TYPE_FIELDS = {"ip": "ip", "user": "user", "host": "host", "domain": "domain", "hash": "hash",
+GRAPH_TYPE_FIELDS = {"ip": "ip", "_ip": "ip", "user": "user", "host": "host", "domain": "domain", "hash": "hash",
                      "file": "file", "process": "process"}
 
 
@@ -293,7 +293,7 @@ def suggestions() -> list[ExclusionSuggestion]:
             name="Windows machine accounts",
             why="An account ending in $ is a computer, not a person. Machine accounts authenticate "
                 "constantly and dominate any per-account fan-out count.",
-            conditions=[C(field="user", op="regex", value=r"\\$$")]),
+            conditions=[C(field="user", op="regex", value=r"\$$")]),
         ExclusionSuggestion(
             name="Kubernetes system identities",
             why="system:serviceaccount and system:node identities are the cluster running itself. They "

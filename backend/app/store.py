@@ -3989,10 +3989,9 @@ class Store:
         """([(sourceId, pool positions)] in source order, {sourceId: content signature}).
 
         The positions come from the pool index's per-event source code. The signature is what makes a
-        cached partial safe to reuse: file, event count, time range and phase-2 state — a re-parse, an
-        enrichment or a remap changes at least one of them.
+        cached partial safe to reuse: see `graph_store.source_state` and `detection_stamps`.
         """
-        from .graph_store import GRAPH_FORMAT
+        from .graph_store import detection_stamps, part_signature, source_state
         with self.lock:
             # A source in phase 2 right now is about to have every event replaced; extracting it
             # today is work thrown away in a minute. It joins the graph when it lands, and the
@@ -4000,8 +3999,7 @@ class Store:
             # included: the analyst declined interpretation, and the text is what they get.
             order = [sid for sid in self.source_order
                      if sid in self.sources and self.sources[sid].enrich not in ("queued", "enriching")]
-            meta = {sid: (self.sources[sid].file, self.sources[sid].events,
-                          self.sources[sid].range, self.sources[sid].enrich) for sid in order}
+            meta = {sid: source_state(self.sources[sid]) for sid in order}
         code = {sid: k for k, sid in enumerate(order)}
         live, _, index = self._pool_now()
         if live is events:
@@ -4011,7 +4009,8 @@ class Store:
         # ONE stable counting split, not one `flatnonzero` pass per source — see `_split_by_code`,
         # which is byte-identical to the scan it replaced and is required to stay that way.
         groups = _split_by_code(arr, order, code)
-        sigs = {sid: f"{GRAPH_FORMAT}|{m[0]}|{m[1]}|{m[2]}|{m[3]}" for sid, m in meta.items()}
+        stamps = detection_stamps(events)
+        sigs = {sid: part_signature(m, stamps.get(sid, 0)) for sid, m in meta.items()}
         return groups, sigs
 
     def analysis(self, scope: str = "all") -> dict[str, Any]:
