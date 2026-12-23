@@ -68,7 +68,7 @@ SPARSE_CHARS = 60            # under this, the "one uniform block" assumption cl
 IMPROVE_MARGIN = 0.08
 MAX_RUNS = 6                 # hard cap on tesseract passes for one frame
 SEARCH_BUDGET_S = 45.0       # wall clock for the recipe search of one frame
-MAX_FRAMES = 50
+MAX_FRAMES = 50              # of an animation; every page of a TIFF is read
 DESKEW_MIN_ANGLE = 0.4       # degrees; below this a rotation costs more than it fixes
 TESS_TIMEOUT_S = 120
 
@@ -323,11 +323,48 @@ def _prepare(pil_image) -> tuple[object, dict[str, str]]:
     return a, notes
 
 
+def _load(img, data: bytes, frame: int):
+    """(one frame as it is meant to be looked at, what is wrong with it): upright, on a plain ground, 8 bits."""
+    from PIL import Image, ImageFile, ImageOps
+
+    damage = ""
+    try:
+        if frame or img.tell():
+            img.seek(frame)
+        img.load()
+    except Exception as exc:  # noqa: BLE001 - cut short: what there is of it still says something
+        damage = str(exc) or type(exc).__name__
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        try:
+            img = Image.open(io.BytesIO(data))
+            if frame:
+                img.seek(frame)
+            img.load()
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = False
+    img = ImageOps.exif_transpose(img)
+    if img.mode[:1] in ("I", "F"):              # more than 8 bits: converting cuts off what is above 255
+        np = _np()
+        a = np.asarray(img, dtype=np.float32)
+        lo, hi = float(a.min()), float(a.max())
+        img = _img((a - lo) * (255.0 / ((hi - lo) or 1.0)))
+    elif "A" in img.mode or "transparency" in img.info:
+        # Without its transparency the ground is whatever colour the file has there, mostly black: black
+        # text would vanish in it. So: the ground its ink stands out from.
+        np = _np()
+        rgba = img.convert("RGBA")
+        ink = np.asarray(rgba.convert("L"))[np.asarray(rgba)[..., 3] > 127]
+        ground = Image.new("RGBA", rgba.size, "white" if not ink.size or ink.mean() < 128 else "black")
+        img = Image.alpha_composite(ground, rgba)
+    return img, damage
+
+
 # --------------------------------------------------------------------------- one OCR pass
 class _Pass:
     """The result of one tesseract run: its lines plus the numbers used to compare recipes."""
 
-    def __init__(self, recipe: str, psm: int, lines: list[tuple[str, float]]) -> None:
+    def __init__(self, recipe: str, psm: int, lines: list[tuple[str, float]], error: str = "") -> None:
+        self.error = error
         self.recipe = recipe
         self.psm = psm
         self.lines = lines
@@ -360,15 +397,17 @@ def _ocr_pass(pyt, pil_image, recipe: str, psm: int) -> _Pass:
         d = pyt.image_to_data(pil_image, output_type=pyt.Output.DICT, config=config, timeout=TESS_TIMEOUT_S)
     except pyt.TesseractNotFoundError:
         raise RuntimeError(OCR_UNAVAILABLE)
-    except Exception:
+    except Exception as exc:
+        if "timeout" in str(exc).lower():       # asking again would take as long
+            return _Pass(recipe, psm, [], str(exc))
         d = None
     if d is None:  # image_to_data unavailable (old tesseract) - fall back to plain text, unscored
         try:
             text = pyt.image_to_string(pil_image, config=config, timeout=TESS_TIMEOUT_S)
         except pyt.TesseractNotFoundError:
             raise RuntimeError(OCR_UNAVAILABLE)
-        except Exception:
-            text = ""
+        except Exception as exc:
+            return _Pass(recipe, psm, [], str(exc) or type(exc).__name__)
         return _Pass(recipe, psm, [(l.strip(), 60.0) for l in text.splitlines() if l.strip()])
 
     groups: dict[tuple[int, int, int], tuple[list[str], list[float]]] = {}
@@ -474,27 +513,47 @@ class ImageParser(BaseParser):
         from PIL import Image
 
         img = Image.open(io.BytesIO(data))
-        frames = getattr(img, "n_frames", 1) or 1
-        image_name = f"{img.format or 'image'} {img.width}x{img.height}"
+        kind = img.format or "image"
+        try:
+            frames = getattr(img, "n_frames", 1) or 1
+        except Exception:  # noqa: BLE001 - the list of pages is damaged
+            frames = 1
+        image_name = f"{kind} {img.width}x{img.height}"
         line_no = 0
         plan: Optional[tuple[str, int]] = None
-        for frame in range(min(frames, MAX_FRAMES)):
-            if frames > 1:
-                img.seek(frame)
+
+        def note(text: str, fields: dict[str, str], failed: bool = True) -> ParsedEvent:
+            extra = {"parse_error": "incomplete"} if failed else {}
+            return ParsedEvent(raw=text, msg=text[:300], undated=True, fields={**fields, **extra})
+
+        for frame in range(frames):
             base = {"image": image_name}
+            what = "This picture"
             if frames > 1:
                 base["frame"] = str(frame + 1)
+                what = f"Page {frame + 1} of this picture"
+            if frame == MAX_FRAMES and kind != "TIFF":
+                yield note(f"Only {MAX_FRAMES} of {frames} frames of this animation were read", {"image": image_name})
+                return
             try:
-                prepared, notes = _prepare(img)
+                picture, damage = _load(img, data, frame)
+            except Exception as exc:  # noqa: BLE001
+                if frames == 1:
+                    raise RuntimeError(f"this picture is damaged: {exc}") from exc
+                yield note(f"{what} is damaged and could not be read: {exc}", base)
+                continue
+            try:
+                prepared, notes = _prepare(picture)
             except Exception:
                 # never let preprocessing be the reason an image yields nothing
                 from PIL import ImageOps
                 import numpy as np
-                prepared = np.asarray(ImageOps.grayscale(img.convert("RGB")), dtype=np.uint8)
+                prepared = np.asarray(ImageOps.grayscale(picture.convert("RGB")), dtype=np.uint8)
                 notes = {"ocr_preprocess": "unavailable"}
             base.update(notes)
             result = _best_pass(pytesseract, prepared, plan)
-            plan = (result.recipe, result.psm)  # later frames of this file replay the winner
+            if result.lines:
+                plan = (result.recipe, result.psm)  # later frames of this file replay the winner
             base["ocr_variant"] = f"{result.recipe}/psm{result.psm}"
             if result.chars:
                 base["ocr_confidence"] = f"{result.mean_conf:.0f}"
@@ -505,3 +564,8 @@ class ImageParser(BaseParser):
                 if conf >= 0:
                     extra["confidence"] = f"{conf:.0f}"
                 yield line_event(text, extra)
+            if damage:
+                yield note(f"{what} is cut short, only what is left of it was read: {damage}", base)
+            elif not result.lines:
+                yield note(f"The text in {what.lower()} could not be read: {result.error}" if result.error
+                           else f"No text was found in {what.lower()}", base, bool(result.error))

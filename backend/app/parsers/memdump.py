@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import re
+from itertools import islice
 from typing import Iterable, Iterator, Optional
 
+from ..linescan import BLOCK, LineScan
 from ..normalize import IPV4_RE, IPV6_RE, parse_ts
-from .base import BaseParser, ParsedEvent
+from .base import BaseParser, ParsedEvent, memory_is_short
 from .tabular import TS_IN_TEXT
 
 EXTENSIONS = (".dmp", ".raw", ".mem", ".bin", ".img", ".vmem", ".core", ".hiberfil", ".pagefile", ".dump", ".vmss", ".vmsn",
               ".lime", ".elf", ".exe", ".dll", ".sys", ".so", ".o", ".dat")
 MIN_LEN = 6
-MAX_STRINGS = 200_000
-MAX_STRING_LEN = 4096
+MAX_STRINGS = 200_000      # past this many only strings that hold something (an address, a path, a command) are listed
+MAX_STRING_LEN = 4096      # a longer one becomes several events
 
 _ASCII_RUN = re.compile(rb"[\x20-\x7e\t]{%d,}" % MIN_LEN)
 _UTF16_RUN = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}" % MIN_LEN)
@@ -49,6 +51,7 @@ SUSPICIOUS = [
     (re.compile(r"\b(?:eval\(base64_decode|gzinflate\(base64_decode|str_rot13\(|assert\(\$_|system\(\$_(?:GET|POST|REQUEST)|shell_exec\(\$_)", re.I), "webshell"),
 ]
 
+_CLOCK = re.compile(r"\d:\d\d")       # in every timestamp looked for here
 _REPEAT_RE = re.compile(r"^(.)\1+$")
 _TWO_REPEAT_RE = re.compile(r"^(..)\1{2,}$")
 
@@ -133,80 +136,105 @@ class MemdumpParser(BaseParser):
         return self.parse_bytes(data)
 
     def parse_bytes(self, data: bytes) -> Iterator[ParsedEvent]:
-        n = 0
-        skipped_junk = 0
-        for offset, enc, text in extract_strings(data):
-            if _is_junk(text):
-                skipped_junk += 1
+        n = plain = 0
+        for ev in self._events(data):
+            if n >= MAX_STRINGS and len(ev.fields) == 3 + ("part" in ev.fields):
+                plain += 1
                 continue
-            if len(text) > MAX_STRING_LEN:
-                text = text[:MAX_STRING_LEN]
             n += 1
-            if n > MAX_STRINGS:
-                yield ParsedEvent(raw="", msg=f"string extraction capped at {MAX_STRINGS:,} strings for this file "
-                                              f"(offset 0x{offset:x} of {len(data):,} bytes)",
-                                  fields={"offset": f"0x{offset:x}", "note": "capped", "encoding": enc})
-                return
-            yield self._event(offset, enc, text)
+            yield ev
+            if n % 50_000 == 0 and (why := memory_is_short()):
+                note = f"Reading stopped at offset {ev.fields['offset']} of {len(data):,} bytes: {why}"
+                yield ParsedEvent(raw=note, msg=note, undated=True, fields={"parse_error": "incomplete"})
+                break
+        if plain:
+            note = (f"{plain:,} more strings are not listed: past the first {MAX_STRINGS:,} of a file only those with an "
+                    f"address, a path, a time or a suspicious command are")
+            yield ParsedEvent(raw=note, msg=note, undated=True, fields={"note": "capped"})
 
-    def _event(self, offset: int, enc: str, text: str) -> ParsedEvent:
+    def _events(self, data: bytes) -> Iterator[ParsedEvent]:
+        found = ((offset, enc, part, piece) for offset, enc, text in extract_strings(data) if not _is_junk(text)
+                 for offset, part, piece in _pieces(offset, enc, text))
+        while block := list(islice(found, BLOCK)):
+            scan = LineScan([piece.strip() for _, _, _, piece in block])
+            tags: dict[int, list[str]] = {}
+            for rx, tag in SUSPICIOUS:
+                for i in scan.search(rx):
+                    tags.setdefault(i, []).append(tag)
+            for i, (offset, enc, part, piece) in enumerate(block):
+                yield self._event(offset, enc, part, piece, tags.get(i, []))
+
+    def _event(self, offset: int, enc: str, part: int, text: str, tags: list[str]) -> ParsedEvent:
         s = text.strip()
         fields: dict[str, str] = {"offset": f"0x{offset:x}", "encoding": enc, "length": str(len(text))}
+        if part:
+            fields["part"] = str(part)
         ts = None
         ts_text = ""
-        for p in TS_IN_TEXT[:-1]:  # skip bare-epoch pattern: too many false positives in binaries
-            m = p.search(s)
-            if m:
-                cand = m.group(1)
-                ts = parse_ts(cand)
-                if ts is not None:
-                    ts_text = cand
-                    fields["timestamp"] = cand
-                    break
-        ips = [ip for ip in IPV4_RE.findall(s) if ip not in ("0.0.0.0",) and not _looks_like_version(s, ip)]
+        dot, colon, slash, backslash = "." in s, ":" in s, "/" in s, "\\" in s     # what the patterns below need
+        if colon and _CLOCK.search(s):
+            for p in TS_IN_TEXT[:-1]:  # skip bare-epoch pattern: too many false positives in binaries
+                m = p.search(s)
+                if m:
+                    cand = m.group(1)
+                    ts = parse_ts(cand)
+                    if ts is not None:
+                        ts_text = cand
+                        fields["timestamp"] = cand
+                        break
+        ips = [ip for ip in IPV4_RE.findall(s) if ip not in ("0.0.0.0",) and not _looks_like_version(s, ip)] if dot else []
         if ips:
             fields["ip"] = ",".join(dict.fromkeys(ips))
-        ip6 = [ip for ip in IPV6_RE.findall(s) if ip.count(":") >= 2 and not ip.startswith("::")]
+        ip6 = [ip for ip in IPV6_RE.findall(s) if ip.count(":") >= 2 and not ip.startswith("::")] if colon else []
         if ip6:
             fields["ipv6"] = ",".join(dict.fromkeys(ip6[:5]))
-        urls = URL_RE.findall(s)
+        urls = URL_RE.findall(s) if "://" in s else []
         if urls:
             fields["url"] = ",".join(dict.fromkeys(u.rstrip(".,;)") for u in urls[:5]))
-        emails = EMAIL_RE.findall(s)
+        emails = EMAIL_RE.findall(s) if dot and "@" in s else []
         if emails:
             fields["email"] = ",".join(dict.fromkeys(emails[:5]))
-        wp = [p.rstrip(".,;)") for p in WINPATH_RE.findall(s) if len(p) > 4]
-        if wp:
-            fields["path"] = ",".join(dict.fromkeys(wp[:5]))
-        up = [p.rstrip(".,;)") for p in UNIXPATH_RE.findall(s) if len(p) > 4]
-        if up:
-            fields["path"] = ",".join(dict.fromkeys((fields.get("path", "").split(",") if "path" in fields else []) + up[:5]))
-        rk = REGKEY_RE.findall(s) + REGKEY_NT_RE.findall(s)
+        paths = [p.rstrip(".,;)") for p in WINPATH_RE.findall(s) if len(p) > 4][:5] if backslash else []
+        if slash:
+            paths += [p.rstrip(".,;)") for p in UNIXPATH_RE.findall(s) if len(p) > 4][:5]
+        if paths:
+            fields["path"] = ",".join(dict.fromkeys(paths))
+        rk = REGKEY_RE.findall(s) + REGKEY_NT_RE.findall(s) if backslash else []
         if rk:
             fields["registry_key"] = ",".join(dict.fromkeys(k.rstrip(" .,;") for k in rk[:5]))
         pe = PE_SECTION_RE.match(s)
         if pe:
             fields["pe_section"] = pe.group(1)
-        onion = ONION_RE.findall(s)
+        onion = ONION_RE.findall(s) if dot else []
         if onion:
             fields["onion"] = ",".join(dict.fromkeys(f"{o}.onion" for o in onion[:5]))
-        elif not urls and not emails:
-            doms = [d for d in DOMAIN_RE.findall(s) if not IPV4_RE.fullmatch(d)]
+        elif dot and not urls and not emails:
+            doms = DOMAIN_RE.findall(s)
             if doms:
                 fields["domain"] = ",".join(dict.fromkeys(d.lower() for d in doms[:5]))
-        sev: Optional[str] = None
-        tags: list[str] = []
-        for rx, tag in SUSPICIOUS:
-            if rx.search(s):
-                tags.append(tag)
         if onion:
             tags.append(".onion")
-        if B64_BLOB_RE.search(s):
+        if len(s) >= 200 and B64_BLOB_RE.search(s):
             tags.append("base64 blob")
         if tags:
             fields["suspicious"] = ", ".join(dict.fromkeys(tags))
-            sev = "medium"
-        return ParsedEvent(raw=text, msg=s[:300], ts=ts, ts_text=ts_text, sev=sev, fields=fields)
+        return ParsedEvent(raw=text, msg=s[:300], ts=ts, ts_text=ts_text, sev="medium" if tags else None, fields=fields,
+                           undated=ts is None)
+
+
+def _pieces(offset: int, enc: str, text: str) -> Iterator[tuple[int, int, str]]:
+    """(offset, number of the piece or 0, piece): a long string in pieces, parted at a space where there is one."""
+    if len(text) <= MAX_STRING_LEN:
+        yield offset, 0, text
+        return
+    width = 2 if enc == "utf-16le" else 1
+    at, part = 0, 1
+    while at < len(text):
+        end = at + MAX_STRING_LEN
+        if end < len(text):
+            end = max(text.rfind(" ", at + MAX_STRING_LEN // 2, end) + 1, 0) or end
+        yield offset + at * width, part, text[at:end]
+        at, part = end, part + 1
 
 
 def _looks_like_version(s: str, ip: str) -> bool:
