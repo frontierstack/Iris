@@ -21,23 +21,23 @@ unsupported-format message; the app never depends on them.
 from __future__ import annotations
 
 import bz2
-import gzip
 import io
 import lzma
+import os
 import re
 import tarfile
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Optional
+from typing import Iterable, Iterator, Optional
 
+from .. import resources
 from . import textcodec
 
 
 def _cap(name: str, default: int) -> int:
     """An expansion cap from the environment. 0 means NO LIMIT."""
-    import os
     try:
         return max(0, int(os.environ.get(name, "") or default))
     except ValueError:
@@ -65,6 +65,7 @@ XZ_MAGIC = b"\xfd7zXZ\x00"
 SEVENZ_MAGIC = b"7z\xbc\xaf\x27\x1c"
 RAR_MAGIC = b"Rar!\x1a\x07"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+LZMA_ALONE_MAGIC = b"\x5d\x00\x00"        # .lzma, the format before .xz
 
 TAR_EXTENSIONS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.zst")
 ARCHIVE_EXTENSIONS = (".zip", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst") + TAR_EXTENSIONS
@@ -180,6 +181,9 @@ class Expanded:
     # ...and FROM WHAT: 'utf-16', 'utf-16-le', 'utf-16-be' or 'cp1252' (see parsers/textcodec.py).
     # Recorded as the `#<codec>` member so a re-read applies the same transcode.
     codec: str = ""
+    # The same for a member INSIDE a container: its name -> the codec it was transcoded from. The
+    # reference that reads it back ends in `!#<codec>`.
+    codecs: dict[str, str] = field(default_factory=dict)
     # `expand_path` only: (payload name, codec) — this file is ONE compressed text payload and the
     # caller should READ IT AS A STREAM (`open_single`) instead of holding it. `members` is empty.
     # Set only when the bytes path would have produced exactly one plain member: see `stream_single`.
@@ -199,6 +203,17 @@ TRANSCODE_MEMBER = "#utf-16"
 
 def transcode_member(codec: str) -> str:
     return "#" + (codec or "utf-16")
+
+
+# Only these mark a transcode. Any other name starting with `#` is a file somebody called that.
+_MARKERS = frozenset(transcode_member(c) for c in ("utf-16", "utf-16-le", "utf-16-be", "cp1252"))
+
+
+def split_transcode(member: str) -> tuple[str, str]:
+    """(the member without its transcode mark, the codec or ''). 'b.zip!a.log!#cp1252' -> ('b.zip!a.log',
+    'cp1252'); 'a.log!#utf-16' -> ('a.log', 'utf-16'), which names the staged file itself."""
+    head, bang, last = member.rpartition("!")
+    return (head, last[1:]) if bang and last in _MARKERS else (member, "")
 
 
 class _Budget:
@@ -250,6 +265,43 @@ def _join(outer: str, inner: str) -> str:
     return f"{outer}!{inner}"
 
 
+def _named(entries: Iterable[tuple[object, str]]) -> Iterator[tuple[object, Optional[str]]]:
+    """(entry, the name Iris gives it) in archive order; None = refused, see `safe_member_name`.
+
+    An archive may hold one name twice (`tar -r`, a zip appended to). Both are evidence, so the second
+    is `auth (2).log`. Expanding and reading back both number them here, so a name means one entry.
+    """
+    used = set(_MARKERS)
+    again: dict[str, int] = {}
+    for entry, raw in entries:
+        name = base = safe_member_name(raw)
+        if base is not None:
+            leaf = PurePosixPath(base)
+            while name in used:
+                again[base] = again.get(base, 1) + 1
+                name = str(leaf.with_name(f"{leaf.stem} ({again[base]}){leaf.suffix}"))
+            used.add(name)
+        yield entry, name
+
+
+def _is_noise(name: str, blob: bytes) -> bool:
+    """macOS bookkeeping. Every other dotfile (.bash_history, .ssh/known_hosts) is evidence."""
+    leaf = name.rsplit("/", 1)[-1]
+    return (leaf.startswith("._") and blob.startswith(b"\x00\x05\x16\x07")) or \
+           (leaf == ".DS_Store" and blob[4:8] == b"Bud1")
+
+
+def _no_room(size: int) -> str:
+    """Why `size` bytes cannot be held in memory right now, or ''. A process that runs out here is
+    killed, not told, and takes every loaded source with it."""
+    if size < 64 << 20:
+        return ""
+    free = resources.available_bytes()
+    if not free or size < free - (512 << 20):
+        return ""
+    return f"it needs {size / 1e9:.1f} GB of memory and only {free / 1e9:.1f} GB is free"
+
+
 def _looks_like_archive(name: str, data: bytes) -> bool:
     lower = name.lower()
     if lower.endswith(PACKAGE_EXTENSIONS) or is_document(name, data):
@@ -261,7 +313,8 @@ def _looks_like_archive(name: str, data: bytes) -> bool:
 
 
 def _is_container(data: bytes) -> bool:
-    return data[:8].startswith((ZIP_MAGIC, GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, SEVENZ_MAGIC)) or _is_tar(data)
+    return data[:8].startswith((ZIP_MAGIC, GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, ZSTD_MAGIC, SEVENZ_MAGIC,
+                                RAR_MAGIC)) or _is_tar(data)
 
 
 def _is_tar(data: bytes) -> bool:
@@ -270,7 +323,7 @@ def _is_tar(data: bytes) -> bool:
 
 def _strip_compression_suffix(name: str) -> str:
     lower = name.lower()
-    for suffix in (".gz", ".bz2", ".xz", ".zst", ".z"):
+    for suffix in (".gz", ".bz2", ".xz", ".lzma", ".zst", ".z"):
         if lower.endswith(suffix):
             return name[: -len(suffix)]
     return name
@@ -281,8 +334,14 @@ def expand(filename: str, data: bytes) -> Expanded:
     out = Expanded()
     budget = _Budget()
     _expand_into(out, budget, filename, data, depth=0)
+    return _finish(out, budget, filename)
+
+
+def _finish(out: Expanded, budget: _Budget, filename: str) -> Expanded:
     if budget.tripped:
         out.errors.append(f"{filename}: {budget.tripped}")
+    elif not out.members and not out.errors:
+        out.errors.append(f"{filename}: this archive opened, but there is no file with anything in it.")
     return out
 
 
@@ -330,11 +389,10 @@ def expand_path(filename: str, path) -> Expanded:
                 _expand_zip(out, budget, filename, None, 0, fileobj=fh)
         except OSError as exc:
             out.errors.append(f"{filename}: could not be read ({type(exc).__name__}: {exc}).")
-        if budget.tripped:
-            out.errors.append(f"{filename}: {budget.tripped}")
-        return out
+        return _finish(out, budget, filename)
 
-    if _is_tar(head) or lower.endswith(TAR_EXTENSIONS) or _compressed_tar(head):
+    if _is_tar(head) or _compressed_tar(head) or (lower.endswith(TAR_EXTENSIONS)
+                                                  and not head.startswith(ZSTD_MAGIC)):
         out, budget = Expanded(), _Budget()
         opened = False
         try:
@@ -344,9 +402,7 @@ def expand_path(filename: str, path) -> Expanded:
             out.errors.append(f"{filename}: could not be read ({type(exc).__name__}: {exc}).")
             return out
         if opened:
-            if budget.tripped:
-                out.errors.append(f"{filename}: {budget.tripped}")
-            return out
+            return _finish(out, budget, filename)
         # not actually a tar after all — fall through and let the byte path decide
 
     # A single compressed TEXT payload is read as a stream. "gz/bz2/xz decompress into memory whatever
@@ -364,8 +420,8 @@ def expand_path(filename: str, path) -> Expanded:
     # (7z/rar), or rewrites the bytes before anything else sees them (a UTF-16 text export). All are
     # bounded by MAX_MEMBER_BYTES once expanded; none of them is the multi-gigabyte case.
     if (head.startswith((GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, ZSTD_MAGIC, SEVENZ_MAGIC, RAR_MAGIC))
-            or lower.endswith((".gz", ".bz2", ".xz", ".lzma", ".zst", ".7z", ".rar"))
-            or textcodec.sniff(head)):
+            or lower.endswith((".lzma", ".7z", ".rar"))
+            or _codec_of_file(filename, path, head)):
         try:
             return expand(filename, _read_all(path))
         except OSError as exc:
@@ -376,6 +432,15 @@ def expand_path(filename: str, path) -> Expanded:
     # Not a container. Say so instead of reading it: the caller has the path and is about to parse
     # from it anyway, and this is the branch every large log takes.
     return Expanded(passthrough=True)
+
+
+def _codec_of_file(name: str, path, head: bytes) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(len(head))
+            return _codec_of(name, head, fh)
+    except OSError:
+        return ""                     # the caller is about to read it, and reports that
 
 
 def _read_all(path) -> bytes:
@@ -396,12 +461,9 @@ def _bytes_of(data: Optional[bytes], fileobj) -> bytes:
         return b""
 
 
-_SINGLE_OPENERS = {"gzip": gzip.open, "bzip2": bz2.open, "xz": lzma.open}
-
-
 def single_codec(head: bytes) -> str:
     """'gzip' | 'bzip2' | 'xz' from the MAGIC, '' otherwise. Never from the extension: a file named .gz
-    that is not gzip is the bytes path's to report."""
+    that is not gzip is a plain file somebody already unpacked."""
     if head.startswith(GZIP_MAGIC):
         return "gzip"
     if head.startswith(BZIP2_MAGIC):
@@ -411,10 +473,154 @@ def single_codec(head: bytes) -> str:
     return ""
 
 
-def open_single(path, codec: str):
-    """A binary file object that DECOMPRESSES as it is read. Concatenated gzip / multistream bz2 /
-    xz behave exactly as `gzip.decompress` & co. treat them: every member, in order."""
-    return _SINGLE_OPENERS[codec](path, "rb")
+def _decompressor(codec: str):
+    if codec == "gzip":
+        return zlib.decompressobj(31)
+    if codec == "bzip2":
+        return bz2.BZ2Decompressor()
+    if codec == "zstd":
+        import zstandard                    # guarded at expansion time
+        return zstandard.ZstdDecompressor().decompressobj()
+    return lzma.LZMADecompressor()
+
+
+def inflate_to_the_damage(d, data: bytes) -> bytes:
+    """What `d` (a zlib decompressor that has not seen `data`) can still read of `data`, which holds the
+    damage. A failing call returns nothing, so the bytes go in one at a time."""
+    out = []
+    try:
+        for i in range(len(data)):
+            out.append(d.decompress(data[i:i + 1]))
+    except zlib.error:
+        pass
+    return b"".join(out)
+
+
+class SingleReader:
+    """The file inside a .gz/.bz2/.xz/.zst, decompressed as it is read: every stream in it, in order.
+
+    Damage ends the read instead of raising: half of a cut-off log is evidence. `damage` then says what
+    was wrong, for the caller to report.
+    """
+
+    _IN, _OUT = 1 << 16, 1 << 20
+
+    def __init__(self, fh, codec: str, path=None) -> None:
+        self._fh, self._codec, self._path = fh, codec, path
+        self._d = _decompressor(codec)
+        self._in = self._piece = b""
+        self._at = self._total = 0
+        self._more = True
+        self.damage = ""
+
+    def __enter__(self) -> "SingleReader":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def read(self, n: int = -1) -> bytes:
+        parts: list[bytes] = []
+        left = n if n is not None and n >= 0 else float("inf")
+        while left > 0:
+            if self._at >= len(self._piece):
+                self._piece, self._at = self._next(), 0
+                if not self._piece:
+                    break
+            got = self._piece if not self._at and len(self._piece) <= left else \
+                self._piece[self._at:self._at + int(min(left, len(self._piece)))]
+            self._at += len(got)
+            left -= len(got)
+            parts.append(got)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    def _next(self) -> bytes:
+        while self._more:
+            if self._d.eof and not self._next_stream():
+                break
+            fed = self._in
+            if not fed and getattr(self._d, "needs_input", True):
+                fed = self._fh.read(self._IN)
+                if not fed and self._codec != "gzip":       # zlib may still hold output of its own
+                    return self._stop("its compressed data ends early")
+            spare = self._d.copy() if self._codec == "gzip" else None
+            try:
+                data = self._d.decompress(fed) if self._codec == "zstd" else self._d.decompress(fed, self._OUT)
+            except Exception as exc:  # noqa: BLE001 - each codec raises its own
+                data = inflate_to_the_damage(spare, fed) if spare is not None else b""
+                self._total += len(data)
+                self._stop(str(exc) or type(exc).__name__)
+                return data
+            self._in = self._d.unconsumed_tail if self._codec == "gzip" else b""
+            if data:
+                self._total += len(data)
+                return data
+            if not fed and not self._d.eof and self._codec == "gzip":
+                return self._stop("its compressed data ends early")
+        return b""
+
+    def _next_stream(self) -> bool:
+        """At the end of one stream: start the next, if there is one. Zeros between them are padding."""
+        rest = self._d.unused_data.lstrip(b"\0")
+        while len(rest) < 6:
+            got = self._fh.read(self._IN)
+            if not got:
+                break
+            rest = (rest + got).lstrip(b"\0")
+        if rest and (single_codec(rest) or ("zstd" if rest.startswith(ZSTD_MAGIC) else "")) != self._codec:
+            size = len(rest)
+            while got := self._fh.read(self._OUT):
+                size += len(got)
+            self._more = False
+            self._note(f"{size:,} bytes after the end of its compressed data are something else and were not read.")
+            return False
+        if not rest:
+            self._more = False
+            return False
+        self._d, self._in = _decompressor(self._codec), rest
+        return True
+
+    def _stop(self, why: str) -> bytes:
+        self._more = False
+        self._note(f"the file is damaged after {self._total:,} bytes of its contents ({why}). What came "
+                   "before that was read; the rest could not be.")
+        return b""
+
+    def _note(self, text: str) -> None:
+        self.damage = text
+        if self._path is not None:
+            _DAMAGED[str(self._path)] = text
+
+
+_DAMAGED: dict[str, str] = {}
+
+
+def damage_in(path) -> str:
+    """What was wrong with the compressed file at `path`, once a reader from `open_single` reached it."""
+    return _DAMAGED.get(str(path), "")
+
+
+def open_single(path, codec: str) -> SingleReader:
+    """The payload of a compressed file, as a stream. See `SingleReader`."""
+    _DAMAGED.pop(str(path), None)
+    return SingleReader(open(path, "rb"), codec, path)
+
+
+def _unpack(data: bytes, codec: str) -> tuple[bytes, str]:
+    """(the payload, what was wrong with it or '')."""
+    reader, out = SingleReader(io.BytesIO(data), codec), io.BytesIO()
+    check = 256 << 20
+    while piece := reader.read(1 << 20):
+        out.write(piece)
+        if out.tell() > check:
+            check += 256 << 20
+            why = _no_room(256 << 20)
+            if why:
+                return out.getvalue(), f"reading stopped after {out.tell():,} bytes: {why}."
+    return out.getvalue(), reader.damage
 
 
 def single_payload_name(filename: str) -> str:
@@ -440,14 +646,17 @@ def stream_single(filename: str, path) -> Optional[tuple[str, str]]:
             codec = single_codec(fh.read(8))
         if not codec:
             return None
+        inner = single_payload_name(filename)
         with open_single(path, codec) as fh:
             phead = fh.read(SNIFF_BYTES)
-    except Exception:  # noqa: BLE001 — a damaged stream is the bytes path's to report, by name
-        return None
-    if not phead:
-        return None
-    inner = single_payload_name(filename)
-    if _looks_like_archive(inner, phead) or phead.startswith(ZSTD_MAGIC):
+            if not phead or fh.damage:
+                return None
+            if _looks_like_archive(inner, phead) or phead.startswith(ZSTD_MAGIC):
+                return None
+            # reading on to look for a late accent decompresses the file twice: small ones only
+            if _codec_of(inner, phead, fh if os.path.getsize(path) <= 8 << 20 else None):
+                return None
+    except Exception:  # noqa: BLE001 — the bytes path reports it, by name
         return None
     return inner, codec
 
@@ -456,8 +665,7 @@ def open_member_stream(path, member: str):
     """A decompressing stream over `member` when it is the single payload of a gz/bz2/xz file, else
     None (the caller falls back to `read_member`). Lets a reader that wants a PREFIX, or wants the
     payload a chunk at a time, avoid decompressing a multi-gigabyte member whole."""
-    parts = member.split("!")
-    if len(parts) != 2 or parts[1].startswith("#"):
+    if member.count("!") != 1 or split_transcode(member)[1]:
         return None
     try:
         with open(path, "rb") as fh:
@@ -485,24 +693,29 @@ def read_member(path, member: str) -> bytes:
     perfectly parsed syslog member with lines of decoded zip binary and reported the source `enriched`.
     Reading the member back is also the bounded thing to do — MAX_MEMBER_BYTES, not the archive's size.
     """
+    member, codec = split_transcode(member)
     parts = member.split("!")
-    if len(parts) < 2:
+    if len(parts) < 2 and not codec:
         raise ValueError(f"{member!r} does not name a member inside a container")
-    if parts[-1].startswith("#"):
-        # a text file transcoded at ingest (UTF-16, Windows-1252): hand back the SAME bytes the
-        # parsers first saw
-        with open(path, "rb") as fh:
-            return textcodec.transcode(fh.read(), parts[-1][1:])
-    blob: Optional[bytes] = None
-    for i, want in enumerate(parts[1:]):
-        if i == 0:
-            with open(path, "rb") as fh:
-                blob = _read_one(fh, want)
-        else:
-            blob = _read_one(io.BytesIO(blob or b""), want)
-        if blob is None:
-            raise KeyError(f"{member!r}: {want!r} is not in the container")
-    return blob or b""
+    with open(path, "rb") as fh:
+        blob = fh.read() if len(parts) < 2 else _walk(fh, parts[1:])
+    if blob is None:
+        raise KeyError(f"{member!r} is not in the container")
+    # text that was not UTF-8: the SAME bytes the parsers first saw
+    return textcodec.transcode(blob, codec) if codec else blob
+
+
+def _walk(fh, parts: list[str]) -> Optional[bytes]:
+    """The member `parts` lead to. A name may hold a `!` of its own, so when one part finds nothing the
+    next is taken as the rest of the same name."""
+    for n in range(1, len(parts) + 1):
+        fh.seek(0)
+        blob = _read_one(fh, "!".join(parts[:n]))
+        if blob is not None and n < len(parts):
+            blob = _walk(io.BytesIO(blob), parts[n:])
+        if blob is not None:
+            return blob
+    return None
 
 
 def _read_one(fh, want: str) -> Optional[bytes]:
@@ -518,20 +731,25 @@ def _read_one(fh, want: str) -> Optional[bytes]:
     fh.seek(0)
     if head.startswith(ZIP_MAGIC):
         with zipfile.ZipFile(fh) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                if safe_member_name(info.filename) == want:
-                    return zf.read(info)
+            for info, name in _zip_files(zf):
+                if name == want:
+                    return _zip_read(zf, info)[0]
         return None
     if head.startswith(SEVENZ_MAGIC):
         import py7zr        # it was expanded once, so the package is here
         with py7zr.SevenZipFile(fh) as archive:
-            for inner, _size in _sevenz_entries(archive):
-                if safe_member_name(inner) == want:
+            for (inner, _size), name in _named((e, e[0]) for e in _sevenz_entries(archive)):
+                if name == want:
                     return _sevenz_read(archive, [inner]).get(inner)
         return None
-    if head.startswith((GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, ZSTD_MAGIC)):
+    if head.startswith(RAR_MAGIC):
+        import rarfile
+        with rarfile.RarFile(fh) as rf:
+            for info, name in _rar_files(rf):
+                if name == want:
+                    return rf.read(info)
+        return None
+    if head.startswith((GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, ZSTD_MAGIC, LZMA_ALONE_MAGIC)):
         try:
             if head.startswith(ZSTD_MAGIC):
                 raise tarfile.ReadError("zstd")       # tarfile cannot open zstd; the payload path handles it
@@ -547,30 +765,22 @@ def _read_one(fh, want: str) -> Optional[bytes]:
             if found is None and (want.lower().endswith(PACKAGE_EXTENSIONS) or is_document(want, blob)):
                 return blob                         # report.xlsx.gz: the document itself is the member
             return found
-    with tarfile.open(fileobj=fh, mode="r:*") as tf:
-        return _read_tar_member(tf, want)
+    try:
+        with tarfile.open(fileobj=fh, mode="r:*") as tf:
+            return _read_tar_member(tf, want)
+    except tarfile.ReadError:
+        return None                                 # not a container: nothing by that name in it
 
 
 def _read_tar_member(tf, want: str) -> Optional[bytes]:
-    while True:
-        m = tf.next()
-        if m is None:
-            return None
-        if not m.isfile() or safe_member_name(m.name) != want:
-            continue
-        got = tf.extractfile(m)
-        return got.read() if got is not None else b""
+    for m, name in _tar_files(tf, []):
+        if name == want:
+            return _tar_read(tf, m)[0]
+    return None
 
 
 def _decompress_single(data: bytes) -> bytes:
-    if data.startswith(GZIP_MAGIC):
-        return gzip.decompress(data)
-    if data.startswith(BZIP2_MAGIC):
-        return bz2.decompress(data)
-    if data.startswith(XZ_MAGIC):
-        return lzma.decompress(data)
-    import zstandard  # guarded at expansion time; a stream that expanded once has the module
-    return zstandard.ZstdDecompressor().decompress(data, max_output_size=MAX_MEMBER_BYTES or (1 << 62))
+    return _unpack(data, single_codec(data) or ("zstd" if data.startswith(ZSTD_MAGIC) else "xz"))[0]
 
 
 # ------------------------------------------------------------------------ internals
@@ -591,7 +801,28 @@ def _emit(out: Expanded, budget: _Budget, name: str, blob: bytes, depth: int) ->
     elif depth >= MAX_DEPTH and _looks_like_archive(name, blob):
         out.errors.append(f"{name}: nested archives deeper than {MAX_DEPTH} levels are not expanded; "
                           "the container was kept as-is.")
+    _add_text(out, name, blob)
+
+
+def _add_text(out: Expanded, name: str, blob: bytes) -> None:
+    """Add a member that is not a container. Text that is not UTF-8 (PowerShell's Out-File, Windows-1252)
+    is transcoded once, here, so every parser reads UTF-8. See textcodec."""
+    codec = _codec_of(name, blob)
+    if codec:
+        out.codecs[name] = codec
+        blob = textcodec.transcode(blob, codec)
     out.members.append((name, blob))
+
+
+def _codec_of(name: str, data: bytes, fh=None) -> str:
+    """The codec to transcode from, or ''. `fh`: read on through this when `data` is only the head."""
+    codec = textcodec.sniff_file(fh, data) if fh is not None else textcodec.sniff(data)
+    if codec == "cp1252":
+        # a mail names the charset of every part itself, and converting it first makes that a lie
+        from .eml import looks_like_mail
+        if data.startswith(b"%PDF-") or looks_like_mail(name, data[:SNIFF_BYTES]):
+            return ""
+    return codec
 
 
 def _expand_into(out: Expanded, budget: _Budget, filename: str, data: bytes, depth: int) -> None:
@@ -615,34 +846,30 @@ def _expand_into(out: Expanded, budget: _Budget, filename: str, data: bytes, dep
         return
 
     # tarballs, including the compressed flavours tarfile opens transparently
-    if _is_tar(data) or lower.endswith(TAR_EXTENSIONS) or _compressed_tar(data):
+    if _is_tar(data) or _compressed_tar(data) or (lower.endswith(TAR_EXTENSIONS)
+                                                  and not data.startswith(ZSTD_MAGIC)):
         if _expand_tar(out, budget, filename, data, depth):
             return
 
-    if data.startswith(GZIP_MAGIC) or lower.endswith(".gz"):
-        _expand_single(out, budget, filename, data, depth, gzip.decompress, "gzip")
+    # By magic, not by name: `access.log.gz` that a browser already unpacked is a log.
+    codec = single_codec(data)
+    if codec or (lower.endswith(".lzma") and data.startswith(LZMA_ALONE_MAGIC)):
+        _expand_single(out, budget, filename, data, depth, codec or "xz")
         return
-    if data.startswith(BZIP2_MAGIC) or lower.endswith(".bz2"):
-        _expand_single(out, budget, filename, data, depth, bz2.decompress, "bzip2")
-        return
-    if data.startswith(XZ_MAGIC) or lower.endswith((".xz", ".lzma")):
-        _expand_single(out, budget, filename, data, depth, lzma.decompress, "xz")
-        return
-    if data.startswith(ZSTD_MAGIC) or lower.endswith(".zst"):
-        _expand_zstd(out, budget, filename, data, depth)
-        return
-
-    if depth == 0:
-        # A text log that is not UTF-8 (UTF-16 with or without a BOM — PowerShell's Out-File default —
-        # or Windows-1252): transcode it once, here, so every parser reads UTF-8. See textcodec.
-        codec = textcodec.sniff(data)
-        if codec:
-            out.members.append((filename, textcodec.transcode(data, codec)))
-            out.transcoded = True
-            out.codec = codec
+    if data.startswith(ZSTD_MAGIC):
+        try:
+            import zstandard  # noqa: F401
+        except Exception:
+            out.errors.append(f"{filename}: {ZSTD_MISSING}")
+            out.members.append((filename, data))
             return
+        _expand_single(out, budget, filename, data, depth, "zstd")
+        return
 
-    out.members.append((filename, data))
+    _add_text(out, filename, data)
+    if depth == 0 and filename in out.codecs:
+        out.codec = out.codecs.pop(filename)
+        out.transcoded = True
 
 
 def _compressed_tar(data: bytes) -> bool:
@@ -656,20 +883,42 @@ def _compressed_tar(data: bytes) -> bool:
         return False
 
 
-def _expand_single(out: Expanded, budget: _Budget, filename: str, data: bytes, depth: int,
-                   decompress, label: str) -> None:
-    """One-file compressors (gz/bz2/xz): the payload keeps the outer name minus the suffix."""
-    try:
-        blob = decompress(data)
-    except Exception as exc:
-        out.errors.append(f"{filename}: {label} stream could not be decompressed ({type(exc).__name__}: {exc}).")
+def _expand_single(out: Expanded, budget: _Budget, filename: str, data: bytes, depth: int, codec: str) -> None:
+    """One-file compressors (gz/bz2/xz/zst): the payload keeps the outer name minus the suffix."""
+    blob, damage = _unpack(data, codec)
+    if damage and not blob:
+        out.errors.append(f"{filename}: {codec} stream could not be decompressed: {damage}")
         out.members.append((filename, data))
         return
-    inner = _strip_compression_suffix(filename)
-    if inner == filename:
-        inner = f"{filename}.out"
-    name = inner if depth == 0 else _join(filename, PurePosixPath(inner).name)
+    if damage:
+        out.errors.append(f"{filename}: {damage}")
+    inner = single_payload_name(filename)
+    # inside a container `filename` is the whole path to it; the payload takes the last name of that
+    name = inner if depth == 0 else _join(filename, re.split(r"[!/]", inner)[-1])
     _emit(out, budget, name, blob, depth)
+
+
+def _zip_files(zf: zipfile.ZipFile):
+    return _named((i, i.filename) for i in zf.infolist() if not i.is_dir())
+
+
+def _zip_read(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[bytes, str]:
+    """(bytes, what was wrong or ''). A member that fails its checksum or breaks off keeps what it has."""
+    why = _no_room(info.file_size)
+    if why:
+        return b"", why
+    try:
+        return zf.read(info), ""
+    except (zipfile.BadZipFile, zlib.error, EOFError, lzma.LZMAError, OSError) as exc:
+        got = io.BytesIO()
+        try:
+            with zf.open(info) as fh:
+                fh._expected_crc = None             # the mismatch is what `exc` already says
+                while piece := fh.read(512):
+                    got.write(piece)
+        except Exception:  # noqa: BLE001 - this is where the damage is
+            pass
+        return got.getvalue(), f"{type(exc).__name__}: {exc}"
 
 
 def _expand_zip(out: Expanded, budget: _Budget, filename: str, data: Optional[bytes], depth: int,
@@ -686,12 +935,9 @@ def _expand_zip(out: Expanded, budget: _Budget, filename: str, data: Optional[by
     encrypted: list[str] = []
     traversal: list[str] = []
     with zf:
-        for info in zf.infolist():
+        for info, safe in _zip_files(zf):
             if budget.tripped:
                 break
-            if info.is_dir():
-                continue
-            safe = safe_member_name(info.filename)
             if safe is None:
                 traversal.append(info.filename)
                 continue
@@ -702,10 +948,8 @@ def _expand_zip(out: Expanded, budget: _Budget, filename: str, data: Optional[by
                 out.errors.append(f"{_join(filename, safe)}: member is larger than the "
                                   f"{MAX_MEMBER_BYTES // (1024 * 1024)} MB per-file limit and was skipped.")
                 continue
-            if PurePosixPath(safe).name.startswith("."):
-                continue  # __MACOSX / dotfile noise
             try:
-                blob = zf.read(info)
+                blob, why = _zip_read(zf, info)
             except RuntimeError as exc:
                 if "encrypted" in str(exc).lower():
                     encrypted.append(safe)
@@ -716,7 +960,11 @@ def _expand_zip(out: Expanded, budget: _Budget, filename: str, data: Optional[by
                 out.errors.append(f"{_join(filename, safe)}: could not be extracted "
                                   f"({type(exc).__name__}: {exc}).")
                 continue
-            if not blob:
+            if why:
+                out.errors.append(f"{_join(filename, safe)}: " + (
+                    f"damaged ({why}). The {len(blob):,} bytes that could be read were kept." if blob
+                    else f"could not be extracted ({why})."))
+            if not blob or _is_noise(safe, blob):
                 continue
             _emit(out, budget, _join(filename, safe), blob, depth)
     if encrypted:
@@ -732,6 +980,47 @@ def _expand_zip(out: Expanded, budget: _Budget, filename: str, data: Optional[by
         )
 
 
+def _tar_files(tf: tarfile.TarFile, notes: list[str]):
+    """(member, name) for every regular file. tarfile stops at the first block that is not a header, and
+    what follows - a second tar appended with `cat`, the files after one damaged header - went unsaid."""
+    def files():
+        resumed = False
+        while True:
+            m = tf.next()
+            if m is None and not resumed:
+                resumed = tf.ignore_zeros = True        # skip to the next header, if any
+                at = tf.offset
+                tf.fileobj.seek(at)
+                block = tf.fileobj.read(tarfile.BLOCKSIZE)
+                if block.strip(b"\0"):
+                    notes.append(f"the entry at byte {at:,} is damaged and could not be read")
+            elif m is None:
+                return
+            elif m.isfile():                            # links and devices are never materialised
+                yield m, m.name
+    return _named(files())
+
+
+def _tar_read(tf: tarfile.TarFile, m: tarfile.TarInfo) -> tuple[bytes, str]:
+    """(bytes, what was wrong or ''). A member the archive breaks off in keeps the part that is there."""
+    why = _no_room(m.size)
+    if why:
+        return b"", why
+    try:
+        fh = tf.extractfile(m)
+        return (fh.read() if fh is not None else b""), ""
+    except Exception as exc:  # noqa: BLE001 - tar, gzip, bz2 and xz each raise their own
+        got = io.BytesIO()
+        if not m.issparse():
+            try:
+                tf.fileobj.seek(m.offset_data)
+                while got.tell() < m.size and (piece := tf.fileobj.read(min(512, m.size - got.tell()))):
+                    got.write(piece)
+            except Exception:  # noqa: BLE001 - the cut
+                pass
+        return got.getvalue(), str(exc) or type(exc).__name__
+
+
 def _expand_tar(out: Expanded, budget: _Budget, filename: str, data: Optional[bytes], depth: int,
                 fileobj=None) -> bool:
     try:
@@ -740,20 +1029,19 @@ def _expand_tar(out: Expanded, budget: _Budget, filename: str, data: Optional[by
         out.errors.append(f"{filename}: not a readable tar archive ({type(exc).__name__}: {exc}).")
         return False
     traversal: list[str] = []
+    notes: list[str] = []
+    cut = False
     with tf:
-        while True:
-            if budget.tripped:
-                break
+        files = _tar_files(tf, notes)
+        while not budget.tripped:
             try:
-                member = tf.next()
+                member, safe = next(files, (None, None))
             except Exception as exc:
-                out.errors.append(f"{filename}: tar stream ended early ({type(exc).__name__}: {exc}).")
+                if not cut:
+                    out.errors.append(f"{filename}: tar stream ended early ({type(exc).__name__}: {exc}).")
                 break
             if member is None:
                 break
-            if not member.isfile():
-                continue  # directories, symlinks and devices are never materialised
-            safe = safe_member_name(member.name)
             if safe is None:
                 traversal.append(member.name)
                 continue
@@ -761,18 +1049,16 @@ def _expand_tar(out: Expanded, budget: _Budget, filename: str, data: Optional[by
                 out.errors.append(f"{_join(filename, safe)}: member is larger than the "
                                   f"{MAX_MEMBER_BYTES // (1024 * 1024)} MB per-file limit and was skipped.")
                 continue
-            if PurePosixPath(safe).name.startswith("."):
-                continue
-            try:
-                fh = tf.extractfile(member)
-                blob = fh.read() if fh is not None else b""
-            except Exception as exc:
-                out.errors.append(f"{_join(filename, safe)}: could not be extracted "
-                                  f"({type(exc).__name__}: {exc}).")
-                continue
-            if not blob:
+            blob, why = _tar_read(tf, member)
+            if why:
+                cut = True
+                out.errors.append(f"{_join(filename, safe)}: " + (
+                    f"the archive is cut off inside this file ({why}). The first {len(blob):,} of its "
+                    f"{member.size:,} bytes were kept." if blob else f"could not be extracted ({why})."))
+            if not blob or _is_noise(safe, blob):
                 continue
             _emit(out, budget, _join(filename, safe), blob, depth)
+    out.errors.extend(f"{filename}: {n}. Files after it were looked for and added." for n in notes)
     if traversal:
         out.errors.append(
             f"{filename}: {len(traversal)} member(s) use a path that escapes the archive root and were "
@@ -819,16 +1105,14 @@ def _expand_7z(out: Expanded, budget: _Budget, filename: str, data: bytes, depth
         planned: list[tuple[str, str]] = []  # (archive name, safe name)
         running = budget.total
         overflow = 0
-        for inner, size in entries:
-            safe = safe_member_name(inner)
+        sizes = dict(entries)
+        for (inner, size), safe in _named((e, e[0]) for e in entries):
             if safe is None:
                 traversal.append(str(inner))
                 continue
             if MAX_MEMBER_BYTES and size > MAX_MEMBER_BYTES:
                 out.errors.append(f"{_join(filename, safe)}: member is larger than the "
                                   f"{MAX_MEMBER_BYTES // (1024 * 1024)} MB per-file limit and was skipped.")
-                continue
-            if PurePosixPath(safe).name.startswith("."):
                 continue
             if MAX_TOTAL_BYTES and running + size > MAX_TOTAL_BYTES:
                 overflow = max(overflow, size)
@@ -849,7 +1133,9 @@ def _expand_7z(out: Expanded, budget: _Budget, filename: str, data: bytes, depth
             if budget.tripped:
                 break
             blob = contents.get(inner) or b""
-            if not blob:
+            if not blob and sizes.get(inner):
+                out.errors.append(f"{_join(filename, safe)}: could not be extracted (nothing came out of it).")
+            if not blob or _is_noise(safe, blob):
                 continue
             _emit(out, budget, _join(filename, safe), blob, depth)
         if overflow and not budget.tripped:
@@ -916,6 +1202,10 @@ def _sevenz_read(archive, names: list[str]) -> dict[str, bytes]:
     return out
 
 
+def _rar_files(rf):
+    return _named((i, i.filename) for i in rf.infolist() if not getattr(i, "isdir", lambda: False)())
+
+
 def _expand_rar(out: Expanded, budget: _Budget, filename: str, data: bytes, depth: int) -> None:
     try:
         import rarfile
@@ -936,18 +1226,15 @@ def _expand_rar(out: Expanded, budget: _Budget, filename: str, data: bytes, dept
                                   "ingested. Extract it with the password and upload the contents.")
                 out.members.append((filename, data))
                 return
-            infos = rf.infolist()
+            infos = list(_rar_files(rf))
         except Exception as exc:
             out.errors.append(f"{filename}: RAR archive could not be read ({type(exc).__name__}: {exc}).")
             out.members.append((filename, data))
             return
         traversal: list[str] = []
-        for info in infos:
+        for info, safe in infos:
             if budget.tripped:
                 break
-            if getattr(info, "isdir", lambda: False)():
-                continue
-            safe = safe_member_name(info.filename)
             if safe is None:
                 traversal.append(info.filename)
                 continue
@@ -964,28 +1251,9 @@ def _expand_rar(out: Expanded, budget: _Budget, filename: str, data: bytes, dept
                 else:
                     out.errors.append(f"{_join(filename, safe)}: could not be extracted ({text}).")
                 continue
-            if not blob or PurePosixPath(safe).name.startswith("."):
+            if not blob or _is_noise(safe, blob):
                 continue
             _emit(out, budget, _join(filename, safe), blob, depth)
     if traversal:
         out.errors.append(f"{filename}: {len(traversal)} member(s) escape the archive root and were refused "
                           f"- {', '.join(traversal[:3])}.")
-
-
-def _expand_zstd(out: Expanded, budget: _Budget, filename: str, data: bytes, depth: int) -> None:
-    try:
-        import zstandard
-    except Exception:
-        out.errors.append(f"{filename}: {ZSTD_MISSING}")
-        out.members.append((filename, data))
-        return
-    try:
-        blob = zstandard.ZstdDecompressor().decompress(data, max_output_size=MAX_MEMBER_BYTES or (1 << 62))
-    except Exception as exc:
-        out.errors.append(f"{filename}: zstd stream could not be decompressed "
-                          f"({type(exc).__name__}: {exc}).")
-        out.members.append((filename, data))
-        return
-    inner = _strip_compression_suffix(filename)
-    name = inner if depth == 0 else _join(filename, PurePosixPath(inner).name)
-    _emit(out, budget, name, blob, depth)

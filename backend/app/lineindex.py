@@ -130,9 +130,20 @@ class Inflate(_Stepped):
                     buf = more()
                 if record:
                     self._mark(out, fh.tell() - self.start - len(buf), d.copy)
-                data = d.decompress(buf, CHUNK)
-                if not buf and not data and not d.eof:
-                    raise OSError("the compressed data ends early")
+                keep = d.copy()
+                try:
+                    data = d.decompress(buf, CHUNK)
+                    if not buf and not data and not d.eof:
+                        raise OSError("the compressed data ends early")
+                except (zlib.error, OSError):
+                    if self.wbits < 0:
+                        raise
+                    # a .gz that is damaged from here on: ingest kept what comes before, and said so
+                    data = archives.inflate_to_the_damage(keep, buf)
+                    if not out and not data:
+                        raise
+                    yield data
+                    return
                 buf = d.unconsumed_tail
                 if data:
                     out += len(data)
@@ -190,8 +201,9 @@ def source_for(path, member: str = ""):
     if not member:
         return File(path)
     parts = member.split("!")
-    if parts[-1].startswith("#"):
-        return Transcoded(path, parts[-1][1:])
+    name, codec = archives.split_transcode(member)
+    if codec and "!" not in name:
+        return Transcoded(path, codec)
     if len(parts) == 2:
         found = _member(path, parts[1], member)
         if found is not None:

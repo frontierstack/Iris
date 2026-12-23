@@ -350,6 +350,18 @@ def _display_name(file_name: str, known: dict[str, str]) -> str:
     return tail if sep and len(head) == 8 else file_name
 
 
+def _upload_names(meta: dict) -> dict[str, str]:
+    """{file name on disk: the name it was uploaded under} for the sources in a case.json. The members of
+    an archive share its file, so the archive's name is the answer and no member's own name is."""
+    known: dict[str, str] = {}
+    for s in (meta.get("sources") or []):
+        base = str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        name, member = str(s.get("file") or ""), str(s.get("member") or "")
+        if base:
+            known[base] = (member or name).partition("!")[0] if member or base in known else name or base
+    return known
+
+
 # The listing is a directory walk plus a stat per file. On the host that is ~1 ms; through the Docker
 # bind mount on Windows it measured 0.8-1.6 s EVERY time, and the Sources page asks for it on every
 # mount and every invalidation — which is what "the Sources page is slow" actually was. The answer is a
@@ -465,7 +477,10 @@ def _store_view() -> dict[str, Any]:
     # Add-sources drawer then said "every uploaded file is already in this case" and offered nothing,
     # which is both wrong and exactly the impression that a new case had swallowed the workspace.
     with STORE.lock:
-        active_files = {STORE.sources[s].file for s in STORE.case_source_ids() if s in STORE.sources}
+        # A member of an archive counts under its archive's name too: that is the file being listed.
+        active_files = {part for s in STORE.case_source_ids() if s in STORE.sources
+                        for name in (STORE.sources[s].file, STORE.source_member.get(s, "")) if name
+                        for part in (name, name.partition("!")[0])}
         # What the ACTIVE case's files actually parsed into, keyed by the name on disk. A case upload is
         # a pool source like any other, but these rows reported parser='' state='' events=0 — so a
         # perfectly parsed 62,798-event browser history read as "not parsed" everywhere this list is
@@ -538,13 +553,8 @@ def _build_library_listing() -> list[LibraryFile]:
     for cid in cases.case_ids():
         meta = cases._read_meta(cid)
         # on-disk name -> original upload name, for entries the case still knows about
-        known: dict[str, str] = {}
+        known = _upload_names(meta)
         for s in meta.get("sources", []) or []:
-            raw = str(s.get("path") or "")
-            base = raw.replace("\\", "/").rsplit("/", 1)[-1]
-            if base:
-                known[base] = str(s.get("file") or base)
-            # one pass over case.json, not two: this loop used to run a second time further down
             if isinstance(s, dict) and s.get("library"):
                 linked.add(str(s["library"]))
         for name, size in _dir_files(config.upload_dir(cid)):
@@ -1015,11 +1025,7 @@ def attach(body: AttachBody) -> list[Source]:
                 if mine:
                     added.extend(mine)
                     continue
-            known = cases._read_meta(item.caseId)
-            display = _display_name(item.fileName, {
-                str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]: str(s.get("file") or "")
-                for s in (known.get("sources") or [])
-            })
+            display = _display_name(item.fileName, _upload_names(cases._read_meta(item.caseId)))
         # COPY the bytes into the case; never materialise them. This branch is reached for a staged
         # file that is NOT in the pool, and the commonest reason for that is that the pool refused it
         # FOR MEMORY — so `read_bytes()` here held the whole of the analyst's 1.15 GB DNS export in

@@ -1390,7 +1390,9 @@ class Store:
         if len(members) == 1 and members[0][0] == own:
             ref = _member_ref(own, archives.transcode_member(expanded.codec)) if expanded.transcoded else ""
             return [(own, ref, members[0][1], "")]
-        return [(n, _member_ref(own, n), b, "") for n, b in members]
+        codecs = expanded.codecs
+        return [(n, _member_ref(own, n) + (f"!{archives.transcode_member(codecs[n])}" if n in codecs else ""), b, "")
+                for n, b in members]
 
     def _add_library_members(self, name: str, display: str, data: Optional[bytes],
                              background_ok: bool) -> list[Source]:
@@ -1420,6 +1422,8 @@ class Store:
             out.append(self._add_member(member_name, blob, background_ok=background_ok, sid=sid, path=path,
                                         origin="library", library_name=name, id_prefix=f"l{sid}",
                                         member=member, stream_codec=codec))
+        if expanded.stream is not None and archives.damage_in(path):
+            expanded.errors.append(f"{own}: {archives.damage_in(path)}")     # known once it has been read
         if expanded.errors:
             # the refusal is a SOURCE, in state ERROR, naming the file the analyst uploaded — never a
             # silent skip (CLAUDE.md: a password-protected archive is reported, not skipped)
@@ -2192,7 +2196,11 @@ class Store:
         expanded = archives.expand_path(filename, staged)
         if expanded.passthrough or expanded.stream is not None:
             (name, member, _none, codec), = self._member_rows(filename, expanded)
-            return [self.add_file(name, None, path=staged, member=member, stream_codec=codec)]
+            out = [self.add_file(name, None, path=staged, member=member, stream_codec=codec)]
+            if codec and archives.damage_in(staged):
+                out.append(self.add_error_source(filename, None, f"{filename}: {archives.damage_in(staged)}",
+                                                 path=staged))
+            return out
         members = expanded.members
         if expanded.errors:
             # A container we could not open comes back as itself; ingesting that as binary strings on

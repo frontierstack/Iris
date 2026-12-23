@@ -83,19 +83,60 @@ def sniff(data: bytes) -> str:
         return ""                                  # NULs and not UTF-16: binary, not ours
     if b"\x00" in data:
         return ""
-    try:
-        data.decode("utf-8")
+    bad_at = _first_bad(data)
+    if bad_at < 0:
         return ""
-    except UnicodeDecodeError as exc:
-        if exc.start >= len(data) - 3:
-            try:                                   # only a multi-byte character cut off at the end
-                data[:exc.start].decode("utf-8")
-                return ""
-            except UnicodeDecodeError:
-                pass
+    # the first megabyte, or the megabyte the first odd byte is in
+    start = 0 if bad_at < _SAMPLE else bad_at - 4096
+    return _western(data[start:start + _SAMPLE])
+
+
+_SAMPLE = _STEP = 1 << 20
+SCAN_LIMIT = 256 << 20          # how much of a file `sniff_file` reads looking for the first odd byte
+
+
+def _first_bad(data: bytes) -> int:
+    """Where `data` stops being UTF-8, or -1. A character cut off at the very end is not bad."""
+    at = 0
+    while at < len(data):
+        piece = data[at:at + _STEP]
+        if piece.isascii():
+            at += len(piece)
+            continue
+        try:
+            piece.decode("utf-8")
+            at += len(piece)
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data":
+                return at + exc.start
+            if at + len(piece) >= len(data):
+                return -1
+            at += exc.start                        # cut by the step: start the next one at it
+    return -1
+
+
+def sniff_file(fh, head: bytes) -> str:
+    """`sniff` for a file too big to hold, `head` being what was already read of it. A Windows-1252 log is
+    ASCII up to its first accent, and that can be a long way in."""
+    codec = sniff(head)
+    if codec or b"\x00" in head or not head.isascii():
+        return codec
+    done = len(head)
+    while done < SCAN_LIMIT:
+        piece = fh.read(_STEP)
+        if not piece or b"\x00" in piece:
+            return ""
+        if not piece.isascii():
+            piece += fh.read(_STEP)
+            bad_at = _first_bad(piece)
+            return _western(piece[max(0, bad_at - 4096):][:_SAMPLE]) if bad_at >= 0 else ""
+        done += len(piece)
+    return ""
+
+
+def _western(sample: bytes) -> str:
     # Not valid UTF-8. Mostly-valid UTF-8 with a few bad bytes stays UTF-8 (a replacement character
     # per bad byte is honest; `Ã©` for every good one would not be).
-    sample = data[:1 << 20]
     good = len(_UTF8_MULTI.findall(sample))
     bad = sample.decode("utf-8", errors="replace").count("�")
     if good >= bad:

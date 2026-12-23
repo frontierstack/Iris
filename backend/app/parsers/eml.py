@@ -54,6 +54,10 @@ def msg_available() -> bool:
         return False
 
 
+def looks_like_mail(filename: str, head: bytes) -> bool:
+    return EmailParser().sniff(head.decode("latin-1").splitlines()[:60], filename, head) >= 0.8
+
+
 def _hdr(m: Message, name: str) -> str:
     """A decoded header value that never raises on malformed RFC 2047 encoding."""
     try:

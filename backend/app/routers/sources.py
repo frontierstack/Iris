@@ -21,6 +21,7 @@ from .. import config, lineindex, uploads
 from ..ai.mapping import suggest_mapping
 from ..jobs import REGISTRY
 from ..models import Source
+from ..parsers import archives
 from ..store import STORE
 from .library import each_upload, invalidate_library_cache, stage_files
 
@@ -419,7 +420,8 @@ def source_download(sid: str):
     src, path = _source_path(sid)
     member = _member_of(sid)
     name = os.path.basename(src.file.split("!")[-1]) or "upload.bin"
-    if not member or member.split("!")[-1].startswith("#"):     # `#…`: a log read through a text codec
+    member = archives.split_transcode(member)[0]                # the original bytes, not the UTF-8 read from them
+    if "!" not in member:
         return FileResponse(str(path), media_type="application/octet-stream", filename=name)
     with _reading(src):
         chunks = lineindex.source_for(path, member).chunks(0)
