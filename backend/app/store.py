@@ -499,6 +499,7 @@ class Store:
         # sid -> the highest number ever given to a line of this library source; see `_hand_back_ids`
         self._id_top: dict[str, int] = {}
         self._library_loading = self._library_again = False      # see load_library
+        self._landing = threading.local()   # .rev: the catalogue this thread checked its new events with
         self._remapping: dict[str, tuple[list[str], list[Optional[str]]]] = {}   # ids and lines before a remap
         # >0 while a BULK load (restore / library restore) is running: per-source detection re-runs and
         # index warms are suppressed, because both are O(whole pool) and doing them once per file made
@@ -3492,15 +3493,18 @@ class Store:
         # the _prx hoisting fixed. `record` publishes what it actually suppressed, which is what keeps a
         # suppression list from being invisible on the screen that manages it.
         excl = EXCLUSIONS.matcher()
-        info = run_rules(self.events, self.ts, disabled=RULES_STORE.detection_disabled(),
+        events, ts, _ = self._pool_now()        # one pool for the whole pass, with the times that belong to it
+        info = run_rules(events, ts, disabled=RULES_STORE.detection_disabled(),
                          overrides=RULES_STORE.detection_overrides(),
                          params=RULES_STORE.detection_params(),
                          exclude=excl, progress=progress, correction=correction)
-        custom = RULES_STORE.apply_all(self.events, excl, correction=correction)
+        custom = RULES_STORE.apply_all(events, excl, correction=correction)
         if not correction:
             # a correction saw only part of the catalogue, so its suppression tallies are partial;
             # the last FULL pass's whole-pool figures stand until the next one.
             EXCLUSIONS.record(excl.counts())
+        EXCLUSIONS.load()
+        self._landing.rev = getattr(self._landing, "rev", None) or (RULES_STORE.rev, EXCLUSIONS.rev)
         self.rules_fired = int(info["fired"]) + custom  # type: ignore[arg-type]
         return self._detections_fingerprint() != before
 
@@ -3802,6 +3806,11 @@ class Store:
         try:
             from .graph_store import PARTS
             PARTS.prune(set(self.sources))
+        #
+        # So is one after events this thread checked before a rule or an exclusion was edited: the pass
+        # that followed the edit could not see them, they were not in the pool yet.
+        rev, self._landing.rev = getattr(self._landing, "rev", None), None
+        full = full or (rev is not None and rev != (RULES_STORE.rev, EXCLUSIONS.rev))
         except Exception:  # noqa: BLE001 — a cache tidy must never fail a delete
             pass
         if delete_file:
