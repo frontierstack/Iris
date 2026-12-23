@@ -1250,6 +1250,13 @@ class GraphBuilder:
         escaped = value.replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34)).replace(":", chr(92)+":")
         return f'entity:"{escaped}"'
 
+    def _events_query(self, n: "_NodeAgg") -> str:
+        """`node_query`, or a text search for a value no event lists as an entity - a process name, a pid -
+        where `entity:` would find nothing at all."""
+        q = self.node_query(n.value)
+        listed = any(n.value in self.events[i].entities for i in (*n.events, *n.recent()))
+        return q if listed or not n.events else q[len("entity:"):]
+
     def node_detail(self, node_id: str, in_case: Optional[set[str]] = None) -> Optional[dict[str, Any]]:
         n = self.nodes.get(node_id)
         if n is None:
@@ -1259,7 +1266,7 @@ class GraphBuilder:
         idx = sorted(n.recent(), key=lambda i: self.events[i].ts)[-50:]
         tl = [{"ts": self.events[i].ts, "eventId": self.events[i].id, "msg": self.events[i].msg[:200], "sev": self.events[i].sev} for i in idx]
         return {**self._node_out(n, in_case or set()).model_dump(), "neighbours": neigh[:60], "timeline": tl,
-                "query": self.node_query(n.value)}
+                "query": self._events_query(n)}
 
     def shortest_path(self, a: str, b: str, max_hops: int = 4) -> tuple[list[GraphNode], list[GraphEdge]]:
         if a not in self.nodes or b not in self.nodes:
