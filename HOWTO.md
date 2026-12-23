@@ -518,6 +518,7 @@ into `.wslconfig` from the machine's real hardware; `setup.ps1` prints both side
 | `IRIS_GRAPH_AUTOBUILD` | `1` | The entity graph starts building on its own once the workspace settles, instead of waiting for you to open the Graph screen. `0` disables it. |
 | `IRIS_GRAPH_AUTOBUILD_QUIET` | `20` | Seconds of no change before that automatic build starts. It never runs while sources are loading or enriching. |
 | `IRIS_INDEX_CACHE` | `1` | `0` disables saving the search index. With it on, each source's part of the index is kept compressed in `cache/index/` and read back at the next start, and only sources that changed are packed again. |
+| `IRIS_COLD_MIN_EVENTS` | `5000` | Logs with at least this many events (or as much text) keep their text compressed in memory, which takes a third to a half of the space. `0` turns it off. Needs the `zstandard` package unless you set a value. |
 | `IRIS_POOL_CACHE` | `1` | `0` disables the parsed-pool cache (`cache/pool/`). With it on, a restart restores parsed, already-interpreted events instead of re-reading and re-enriching every staged file. Costs disk (roughly the size of the parsed events); `Clear all data` deletes it. |
 | `IRIS_GRAPH_TIMING` | unset | Log a per-phase breakdown of each graph build. |
 | `IRIS_GRAPH_SYNC_MAX` / `IRIS_ANALYSIS_SYNC_MAX` / `IRIS_ANOMALY_SYNC_MAX` | 20 000 | Event count above which these are built in the background instead of on the request. |

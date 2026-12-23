@@ -94,4 +94,5 @@ services:
       IRIS_PARSE_CHUNK_MB:
       IRIS_PARSE_MIN_MB:
       IRIS_POOL_CACHE:
+      IRIS_COLD_MIN_EVENTS:
     restart: unless-stopped

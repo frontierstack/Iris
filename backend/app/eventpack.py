@@ -16,8 +16,6 @@ from .models import Event
 
 def pack(events: Sequence[Event]) -> tuple[bytes, int]:
     """(the compressed block, its size unpacked). Plain tuples: pickling the objects costs twice as much."""
-    events = list(events)
-    cold.freeze(events, piece=True)
     rows = cold.dump(events) or pickle.dumps([e.__getstate__() for e in events], protocol=pickle.HIGHEST_PROTOCOL)
     return blockcodec.compress(rows), len(rows)
 

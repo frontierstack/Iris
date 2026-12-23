@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from multiprocessing import get_context
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
-from .. import blockcodec, eventpack
+from .. import blockcodec, cold, eventpack
 from ..models import Event
 from ..normalize import decodes_field, extract_entities, infer_severity, pct_decode, to_iso
 from .base import BaseParser, ParsedEvent
@@ -160,8 +160,10 @@ class Batch:
     block: bytes = b""                      # `events` as bytes (eventpack): how they leave a worker
     size: int = 0                           # of `block`, unpacked
 
-    def pack(self) -> "Batch":
+    def pack(self, piece: bool = False) -> "Batch":
+        """`piece`: these events are part of a bigger file."""
         self.count = len(self.events)
+        cold.freeze(self.events, piece=piece)          # here, so that no process ever holds the file unpacked
         self.block, self.size = eventpack.pack(self.events)
         self.events = []
         return self
@@ -454,7 +456,7 @@ def _run_piece(parser: bytes, piece: bytes, sid: str, filename: str, family: str
         lines = piece.decode("utf-8", errors="replace").splitlines()
         batch = normalize_batch(list(pickle.loads(parser).resume(lines)), sid, filename, family)
         batch.nbytes = len(piece)
-        return batch.pack()
+        return batch.pack(piece=True)
 
 
 def parse_whole(path, member: str, parser: BaseParser, sid: str, filename: str, family: str) -> list:

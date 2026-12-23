@@ -114,7 +114,7 @@ _PIPELINE_UNUSABLE: Optional[str] = None
 #     re-parsing anything.
 #   * `enrich.py` — NOT included either: it orchestrates when phase 2 runs, not what a parse yields.
 _PIPELINE_FILES = ("normalize.py",)
-_PIPELINE_CLASSES = ("Event", "Detection")
+_PIPELINE_CLASSES = ("EventBase", "Event", "Detection")
 
 
 def pipeline_digest() -> str:
@@ -264,7 +264,7 @@ def _write_frames(path: Path, header: dict, events: Optional[list],
         out = _Writer(path)
         n = len(events) if events is not None else 0
         last: Optional[dict] = None
-        if lines and n:
+        if lines and n and events[0]._blk is None:         # compressed ones are written as they are
             events = sorted(events, key=lambda e: (len(e.id), e.id))        # hex numbers: the order of the file
             run = _id_run(events)
             more = {k: e.__getstate__() for k, e in enumerate(events) if not eventpack.is_line(e)}

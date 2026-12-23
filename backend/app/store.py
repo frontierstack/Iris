@@ -3494,8 +3494,8 @@ class Store:
         """The lines these ids of one source stand for, in the order of `ids`."""
         evs = self._events_of([sid])
         if len(evs) == len(ids) and all(e.id == i for e, i in zip(evs, ids)):
-            return [e.raw for e in evs]
-        by_id = {e.id: e.raw for e in evs}
+            return cold.lines(evs)
+        by_id = dict(zip((e.id for e in evs), cold.lines(evs)))
         return [by_id.get(i, "") for i in ids]
 
     def _hand_back_ids(self, sid: str, events: list[Event], ids: list[str], raws: list[str],
