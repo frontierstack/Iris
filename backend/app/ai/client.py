@@ -231,9 +231,12 @@ def _coerce(value: str) -> Any:
 
 def _calls_from_fragment(frag: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for name, body in _FN_BLOCK.findall(frag):
+    for m in _FN_BLOCK.finditer(frag):
+        name, body = m.group(1), m.group(2)
         args = {k: _coerce(v) for k, v in _PARAM.findall(body)}
-        out.append({"name": name, "arguments": args})
+        out.append({"name": name, "arguments": args,
+                    "cut": not m.group(0).lower().endswith("</function>")
+                    and body.lower().rfind("<parameter") > body.lower().rfind("</parameter>")})
     if out:
         return out
     try:
@@ -243,14 +246,18 @@ def _calls_from_fragment(frag: str) -> list[dict[str, Any]]:
     for item in (obj if isinstance(obj, list) else [obj]):
         if isinstance(item, dict) and item.get("name"):
             args = item.get("arguments") if item.get("arguments") is not None else item.get("parameters")
+            if isinstance(args, str):         # the wire format's own spelling: JSON inside a string
+                try:
+                    args = orjson.loads(args)
+                except orjson.JSONDecodeError:
+                    args = {}
             out.append({"name": str(item["name"]), "arguments": args if isinstance(args, dict) else {}})
     return out
 
 
 def parse_text_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
     """(prose with the call syntax removed, assembled tool_calls). Never raises."""
-    if not text or "<tool_call" not in text.lower() and "<function=" not in text.lower() \
-            and "```tool_call" not in text.lower():
+    if not has_tool_call_syntax(text):
         return text or "", []
     found: list[dict[str, Any]] = []
     cleaned = text
@@ -263,9 +270,18 @@ def parse_text_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
             found.extend(_calls_from_fragment(frag))
     cleaned = _BARE_FN.sub("", cleaned)
     calls = [{"id": f"text_call_{i}", "type": "function",
-              "function": {"name": c["name"], "arguments": orjson.dumps(c.get("arguments") or {}).decode()}}
+              "function": {"name": c["name"], "arguments": _call_blob(c)}}
              for i, c in enumerate(found) if c.get("name")]
     return cleaned.strip(), calls
+
+
+def _call_blob(call: dict[str, Any]) -> str:
+    """A text-mode call's arguments as JSON. One whose last parameter was never closed is left open too:
+    the reply was cut off there, and the loop has rules for a cut-off call that a tidy one would skip."""
+    blob = orjson.dumps(call.get("arguments") or {}).decode()
+    if not call.get("cut"):
+        return blob
+    return blob[:-2] if blob.endswith('"}') else blob[:-1]
 
 
 # Streaming deltas arrive a few characters at a time, so the markup above is half-written when it
@@ -295,7 +311,7 @@ def _hold_split(buf: str) -> tuple[str, str]:
 def has_tool_call_syntax(text: str) -> bool:
     """True when raw tool-call markup is still present — used to keep it out of a final report."""
     low = (text or "").lower()
-    return "<tool_call" in low or "<function=" in low or "```tool_call" in low
+    return any(m in low for m in _CALL_STARTS)
 
 
 def resolve_verify(verify_tls: bool = True, ca_bundle: str = "") -> Any:
@@ -527,7 +543,7 @@ class LLMClient:
             if isinstance(data, dict) and data.get("error"):
                 err = data["error"]
                 raise AIError(str(err.get("message", err) if isinstance(err, dict) else err))
-            for choice in data.get("choices", []):
+            for choice in data.get("choices") or []:
                 delta = choice.get("delta") or {}
                 text = delta.get("content")
                 if text:
@@ -552,15 +568,18 @@ class LLMClient:
         re-asks a provider forever is worse than a clear failure — past this the investigator loop
         takes over, tells the model its call never ran and asks for a smaller one (prompts.ARG_TOO_BIG).
         """
+        spoke = False
         try:
             # aclosing: closing THIS generator (a Stop, a cut) must close the inner one too, or its
             # HTTP response stays open and the provider keeps generating into it.
             async with contextlib.aclosing(self._stream_once(messages, tools, temperature, tool_choice)) as inner:
                 async for item in inner:
+                    spoke = spoke or item.get("type") == "text"
                     yield item
             return
         except BadToolArguments:
-            pass
+            if spoke:            # sent inside the stream, after prose the panel has already shown
+                raise
         async with contextlib.aclosing(self._stream_once(messages, tools, 0.0, tool_choice)) as inner:
             async for item in inner:
                 yield item
@@ -600,55 +619,65 @@ class LLMClient:
                         continue
                     if resp.status_code >= 400:
                         text = (await resp.aread()).decode(errors="replace")
-                        # Checked BEFORE _rejects_tools: this body contains "tool" and "invalid", so the
-                        # capability check matches it and blames the model's tool-calling SUPPORT for
-                        # what is really one malformed argument blob.
-                        if tools and _model_wrote_bad_json(resp.status_code, text):
-                            raise BadToolArguments(
-                                f"the model produced tool-call arguments this endpoint could not parse as "
-                                f"JSON ({url}, HTTP {resp.status_code}: {text.strip()[:200]}). This is NOT "
-                                f"a missing capability — '{self.model}' IS calling tools and the provider "
-                                f"is passing them through; the ARGUMENTS came back malformed, usually an "
-                                f"unescaped quote or newline inside a long string. If it keeps happening, "
-                                f"prefer a model with constrained/grammar-based tool output, or ask for "
-                                f"less in one call.")
-                        if _context_overflow(resp.status_code, text):
-                            limit, requested = _context_numbers(text)
-                            raise ContextTooLong(
-                                f"the conversation no longer fits the model's context window - the provider "
-                                f"refused the request (HTTP {resp.status_code} at {url}"
-                                + (f", limit {limit:,} tokens" if limit else "")
-                                + (f", requested {requested:,}" if requested else "") + ")",
-                                status=resp.status_code, limit=limit, requested=requested)
-                        if resp.status_code == 429 and _quota_exhausted(text):
-                            print(f"[iris] ai: HTTP 429 (quota) from {url}: {text.strip()[:300]}")
-                            raise ProviderQuota(
-                                f"the AI provider refused the request because this API key's usage "
-                                f"allowance is used up (HTTP 429 at {url}). Retrying cannot help until the "
-                                f"allowance resets. Raise the key's token limit on the gateway (on "
-                                f"Open-Source-Model-Manager a new key is capped at 100,000 tokens a day) or "
-                                f"use another key in Settings → AI assistant. Everything already written to "
-                                f"the case is kept.")
-                        if _transient_status(resp.status_code):
-                            raise ProviderUnavailable(self._http_error(resp.status_code, text, url, tried=bases),
-                                                      status=resp.status_code,
-                                                      retry_after=_retry_after(resp.headers))
-                        if tools and _rejects_tools(resp.status_code, text):
-                            # Fail LOUDLY and specifically. Retrying without `tools` would produce a model
-                            # that cannot act, narrating tool calls it never made — which is the failure
-                            # this whole path exists to prevent.
-                            raise AIError(
-                                f"this endpoint rejected the tool definitions ({url}, HTTP {resp.status_code}: "
-                                f"{text.strip()[:200]}). The Iris investigator needs a model that supports "
-                                f"OpenAI-style tool calling — '{self.model}' on this provider does not. "
-                                f"Choose a tool-calling model in Settings → AI assistant.")
-                        raise AIError(self._http_error(resp.status_code, text, url, tried=bases))
+                        self._refuse(resp.status_code, text, url, tools, bases, _retry_after(resp.headers))
                     self.resolved_base = cand
-                    async for item in self._read_tool_stream(resp):
+                    async for item in self._read_tool_stream(resp, tools):
                         yield item
                     return
 
-    async def _read_tool_stream(self, resp: "httpx.Response") -> AsyncIterator[dict[str, Any]]:
+    def _refuse(self, status: int, text: str, url: str, tools: Optional[list[dict[str, Any]]],
+                tried: list[str], retry_after: float = 0.0) -> None:
+        """Raise the exception that says what a provider's error MEANS for the run.
+
+        Used for an HTTP error and for an error sent inside a 200 stream: a prompt that does not fit, a
+        busy server and a spent allowance need the same handling whichever way they arrive.
+        """
+        # Checked BEFORE _rejects_tools: this body contains "tool" and "invalid", so the
+        # capability check matches it and blames the model's tool-calling SUPPORT for
+        # what is really one malformed argument blob.
+        if tools and _model_wrote_bad_json(status, text):
+            raise BadToolArguments(
+                f"the model produced tool-call arguments this endpoint could not parse as "
+                f"JSON ({url}, HTTP {status}: {text.strip()[:200]}). This is NOT "
+                f"a missing capability — '{self.model}' IS calling tools and the provider "
+                f"is passing them through; the ARGUMENTS came back malformed, usually an "
+                f"unescaped quote or newline inside a long string. If it keeps happening, "
+                f"prefer a model with constrained/grammar-based tool output, or ask for "
+                f"less in one call.")
+        if _context_overflow(status, text):
+            limit, requested = _context_numbers(text)
+            raise ContextTooLong(
+                f"the conversation no longer fits the model's context window - the provider "
+                f"refused the request (HTTP {status} at {url}"
+                + (f", limit {limit:,} tokens" if limit else "")
+                + (f", requested {requested:,}" if requested else "") + ")",
+                status=status, limit=limit, requested=requested)
+        if status == 429 and _quota_exhausted(text):
+            print(f"[iris] ai: HTTP 429 (quota) from {url}: {text.strip()[:300]}")
+            raise ProviderQuota(
+                f"the AI provider refused the request because this API key's usage "
+                f"allowance is used up (HTTP 429 at {url}). Retrying cannot help until the "
+                f"allowance resets. Raise the key's token limit on the gateway (on "
+                f"Open-Source-Model-Manager a new key is capped at 100,000 tokens a day) or "
+                f"use another key in Settings → AI assistant. Everything already written to "
+                f"the case is kept.")
+        if _transient_status(status):
+            raise ProviderUnavailable(self._http_error(status, text, url, tried=tried),
+                                      status=status,
+                                      retry_after=retry_after)
+        if tools and _rejects_tools(status, text):
+            # Fail LOUDLY and specifically. Retrying without `tools` would produce a model
+            # that cannot act, narrating tool calls it never made — which is the failure
+            # this whole path exists to prevent.
+            raise AIError(
+                f"this endpoint rejected the tool definitions ({url}, HTTP {status}: "
+                f"{text.strip()[:200]}). The Iris investigator needs a model that supports "
+                f"OpenAI-style tool calling — '{self.model}' on this provider does not. "
+                f"Choose a tool-calling model in Settings → AI assistant.")
+        raise AIError(self._http_error(status, text, url, tried=tried))
+
+    async def _read_tool_stream(self, resp: "httpx.Response",
+                                tools: Optional[list[dict[str, Any]]] = None) -> AsyncIterator[dict[str, Any]]:
         ctype = resp.headers.get("content-type", "")
         if "text/event-stream" not in ctype and "stream" not in ctype:
             # some compatible servers ignore stream=true — take the whole message in one go
@@ -664,7 +693,8 @@ class LLMClient:
                    "finish": choice.get("finish_reason") or ""}
             return
         content: list[str] = []
-        calls: dict[int, dict[str, Any]] = {}
+        calls: list[dict[str, Any]] = []
+        slots: dict[Any, dict[str, Any]] = {}
         held = ""
         finish = ""
         async for line in resp.aiter_lines():
@@ -677,10 +707,15 @@ class LLMClient:
                 data = orjson.loads(payload)
             except orjson.JSONDecodeError:
                 continue
-            if isinstance(data, dict) and data.get("error"):
+            if not isinstance(data, dict):
+                continue
+            if data.get("error"):
                 err = data["error"]
+                status = _stream_error_status(err)
+                if status:
+                    self._refuse(status, payload, str(resp.request.url), tools, [])
                 raise AIError(str(err.get("message", err) if isinstance(err, dict) else err))
-            for choice in data.get("choices", []):
+            for choice in data.get("choices") or []:
                 if choice.get("finish_reason"):
                     finish = str(choice["finish_reason"])
                 delta = choice.get("delta") or {}
@@ -698,15 +733,23 @@ class LLMClient:
                     if safe:
                         yield {"type": "text", "text": safe}
                 for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index") or 0)
-                    slot = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                    if tc.get("id"):
-                        slot["id"] = str(tc["id"])
+                    # The index says which call a piece belongs to. Some gateways leave it out, or send 0
+                    # for every call: a new id is then what starts a new one.
+                    idx, cid = tc.get("index"), str(tc.get("id") or "")
+                    slot = slots.get(idx) if idx is not None else (calls[-1] if calls else None)
+                    if slot is None or (cid and slot["id"] and cid != slot["id"]):
+                        slot = next((c for c in calls if cid and c["id"] == cid), None)
+                        if slot is None:
+                            slot = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                            calls.append(slot)
+                        slots[idx] = slot
+                    if cid:
+                        slot["id"] = cid
                     fn = tc.get("function") or {}
                     if fn.get("name"):
                         slot["function"]["name"] = str(fn["name"])
                     if fn.get("arguments"):
-                        slot["function"]["arguments"] += str(fn["arguments"])
+                        slot["function"]["arguments"] += _arguments_text(fn["arguments"])
         if held:
             # The turn ended with buffered text: emit only what survives markup stripping.
             tail, _ = parse_text_tool_calls(held)
@@ -714,11 +757,10 @@ class LLMClient:
                 yield {"type": "text", "text": tail}
         msg: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
         if calls:
-            ordered = [calls[k] for k in sorted(calls)]
-            for n, c in enumerate(ordered):
+            for n, c in enumerate(calls):
                 if not c["id"]:
                     c["id"] = f"call_{n}"
-            msg["tool_calls"] = ordered
+            msg["tool_calls"] = calls
         yield {"type": "message", "message": msg, "finish": finish}
 
     # ------------------------------------------------------------ non-stream
@@ -873,6 +915,29 @@ def _context_numbers(body: str) -> tuple[int, int]:
     return _n(_CTX_LIMIT_RES), _n(_CTX_REQ_RES)
 
 
+def _arguments_text(value: Any) -> str:
+    """Tool-call arguments as the JSON text the API defines, for a gateway that sends the object itself."""
+    if value is None or isinstance(value, str):
+        return value or ""
+    return orjson.dumps(value).decode()
+
+
+def _stream_error_status(err: Any) -> int:
+    """The HTTP status an error inside a 200 stream stands for, 0 when it says nothing about that."""
+    if not isinstance(err, dict):
+        return 0
+    try:
+        status = int(err.get("code") or err.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status < 400:
+        said = f"{err.get('type')} {err.get('code')} {err.get('message')}".lower()
+        status = 503 if "server_error" in said or "overloaded" in said else 400
+    known = (_context_overflow(status, str(err)) or _model_wrote_bad_json(status, str(err))
+             or _transient_status(status))
+    return status if known else 0
+
+
 def _transient_status(status: int) -> bool:
     return status in (408, 425, 429, 500, 502, 503, 504)
 
@@ -951,7 +1016,7 @@ def _clean_assistant(msg: dict[str, Any]) -> dict[str, Any]:
     if isinstance(calls, list) and calls:
         out["tool_calls"] = [{"id": str(c.get("id") or f"call_{i}"), "type": "function",
                               "function": {"name": str((c.get("function") or {}).get("name") or ""),
-                                           "arguments": str((c.get("function") or {}).get("arguments") or "")}}
+                                           "arguments": _arguments_text((c.get("function") or {}).get("arguments"))}}
                              for i, c in enumerate(calls)]
     return out
 

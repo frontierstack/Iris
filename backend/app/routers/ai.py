@@ -95,6 +95,9 @@ async def investigate_stream(body: InvestigateBody) -> StreamingResponse:
     Reconnect with `GET /api/ai/runs/{id}?since=…`, or stop it with `/investigate/{id}/stop`.
     """
     run_id = (body.runId or "").strip() or ai_runs.new_id()
+    if body.runId and ai_runs.get(run_id) is not None:
+        # starting over an existing id replaces its record: the conversation and what Revert needs
+        raise HTTPException(409, f"run {run_id} already exists; send a new runId")
     # The objective stays exactly what the analyst typed; `focus` is passed separately so the stored
     # transcript shows their words, not their words plus a machine-appended parenthetical.
     objective = body.prompt.strip()
@@ -310,6 +313,8 @@ def undo_run(run_id: str) -> dict:
         out = ai_runs.undo_run(run_id)
     except KeyError:
         raise HTTPException(404, "no such run")
+    except ai_runs.WrongCase as exc:
+        raise HTTPException(409, str(exc))
     # An undo changes the case exactly as a write does; every screen showing it must refetch.
     ai_live.publish({"type": "undo", "runId": run_id, "undone": int(out.get("undone") or 0)})
     return out

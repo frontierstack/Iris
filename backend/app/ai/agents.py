@@ -147,7 +147,8 @@ async def analyze_stream(store: Store, scope: str, id: Optional[str], event_ids:
     settings = get_settings()
     n_agents = max(1, min(4, settings.ai.agents))
     agents = AGENT_ORDER[:n_agents]
-    header, context = build_context(store, scope, id, event_ids)
+    # The analysis and the report walk the whole pool: off the event loop, or every screen waits.
+    header, context = await asyncio.to_thread(build_context, store, scope, id, event_ids)
     client = LLMClient.from_settings(settings.ai)
     offline = not client.configured
     queue: asyncio.Queue = asyncio.Queue()
@@ -160,7 +161,7 @@ async def analyze_stream(store: Store, scope: str, id: Optional[str], event_ids:
         buf: list[str] = []
         try:
             if offline:
-                text = _offline(name, store, context)
+                text = await asyncio.to_thread(_offline, name, store, context)
                 for chunk in re.split(r"(?<=\n)", text):
                     buf.append(chunk)
                     await queue.put({"type": "agent", "agent": name, "text": chunk})
@@ -191,7 +192,7 @@ async def analyze_stream(store: Store, scope: str, id: Optional[str], event_ids:
         return
 
     # synthesizer
-    rep = build_report(store)
+    rep = await asyncio.to_thread(build_report, store)
     fallback_findings = [f.model_dump() for f in rep.findings]
     if offline:
         summary = rep.summary

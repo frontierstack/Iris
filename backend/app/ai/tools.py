@@ -25,14 +25,22 @@ a search over a million events would otherwise stall every other request on the 
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
+import ipaddress
+import json
 import os
 import re
 import time
+from collections import Counter, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain, repeat
+from operator import attrgetter, methodcaller
 from typing import Any, Callable, Optional
+
+import orjson
 
 from . import eventids
 
@@ -59,6 +67,10 @@ TOOL_SECONDS_DEFAULT = 90     # wall clock one tool call may take before it must
 TOOL_SECONDS_CAP = 600
 DERIVED_WAIT_DEFAULT = 60     # of that, how long a tool may WAIT for a derived structure to build
 DERIVED_POLL = 0.25           # how often a wait re-checks the value AND the stop flag
+QUERY_MAX = 8000              # characters of query one call may carry; longer is refused, never cut
+# With no search index a full count walks the pool in Python (~15 us an event). Past this many events
+# it would eat the call's whole budget, so the count is given as a floor and says so.
+RECOUNT_SCAN_MAX = 1_000_000
 
 
 def _env_seconds(name: str, default: int, cap: int) -> int:
@@ -177,6 +189,13 @@ def refit_rows(result: Any) -> Any:
     return _fit_rows(orjson.loads(orjson.dumps(result)), budget)
 
 
+# Undo kinds that change a CASE. The case is recorded with them and checked before they are reversed.
+_CASE_UNDO = frozenset({"case_meta", "case_active", "case_set", "case_set_removed", "case_set_annotated",
+                        "case_set_annotated_many", "ioc", "ioc_updated", "ioc_deleted", "graph_link",
+                        "graph_batch", "graph_link_deleted", "event_link", "event_link_deleted", "chart",
+                        "chart_deleted"})
+
+
 @dataclass
 class RunContext:
     """State shared by every tool call of one investigation."""
@@ -206,6 +225,9 @@ class RunContext:
     # Only the `checkpoint` tool writes to it from here; a direct call (MCP, a test) has none.
     ledger: Any = None
     step: int = 0                                  # the lead's current model turn, for checkpoints
+    # The case this run records into. Writes go to whichever case is ACTIVE, and the analyst may open
+    # another one while the run works: `_require_case` compares the two before anything is written.
+    case_id: str = ""
 
     # ---------------------------------------------------------------- interruption
     def begin_call(self, name: str, budget: Optional[float] = None) -> None:
@@ -255,6 +277,9 @@ class RunContext:
     def record(self, tool: str, summary: str, undo: dict[str, Any]) -> dict[str, Any]:
         self.cache.clear()
         self.writes += 1
+        store = _store()
+        if undo.get("kind") in _CASE_UNDO and not store.pending:
+            undo = {"caseId": store.case_id, **undo}
         action = {"id": f"{self.run_id}-{self.writes}", "runId": self.run_id, "tool": tool,
                   "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": summary,
                   "undo": undo, "undone": False}
@@ -317,14 +342,60 @@ class Tool:
 
 REGISTRY: dict[str, Tool] = {}
 
+# String arguments whose value is a comma-separated list, so a JSON array means the same thing.
+_CSV_ARGS = frozenset({"sources", "sev", "include", "types", "relations"})
+# Lists whose entries are queries or sentences: a single string is ONE entry, commas and all.
+_TEXT_LISTS = frozenset({"queries", "searchRefs", "done", "next"})
+_TRUE, _FALSE = frozenset({"true", "yes", "1", "on"}), frozenset({"false", "no", "0", "off", ""})
+
+
+def coerce_args(properties: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments in the types the schema declares, or a ToolError when a value cannot mean one.
+
+    Models mix the shapes up constantly, and Python accepts every mix quietly: a list of source ids
+    became the text "['a']" and matched nothing, a string of entities was read letter by letter, and
+    "false" was true. A wrong type must give the intended answer or a refusal, never a different one.
+    """
+    out = dict(args)
+    for key, spec in properties.items():
+        v = out.get(key)
+        if v is None:
+            continue
+        want = spec.get("type")
+        if want in ("array", "object") and isinstance(v, str) and v.lstrip()[:1] in ("[", "{"):
+            try:
+                parsed = json.loads(v)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list if want == "array" else dict):
+                v = out[key] = parsed
+        if want == "array" and isinstance(v, str) and (spec.get("items") or {}).get("type") == "string":
+            parts = [v] if key in _TEXT_LISTS else v.split(",")
+            out[key] = [p.strip() for p in parts if p.strip()]
+        elif want == "string" and isinstance(v, (list, tuple, dict)):
+            flat = not isinstance(v, dict) and all(isinstance(x, (str, int, float)) for x in v)
+            if flat and (key in _CSV_ARGS or len(v) <= 1):
+                out[key] = ",".join(str(x) for x in v)
+            else:
+                raise ToolError(f"{key} must be one string, not a {type(v).__name__}.")
+        elif want == "boolean" and not isinstance(v, bool):
+            word = str(v).strip().lower()
+            if word not in _TRUE and word not in _FALSE:
+                raise ToolError(f"{key} must be true or false, not {v!r}.")
+            out[key] = word in _TRUE
+    return out
+
 
 def tool(name: str, description: str, properties: dict[str, Any], required: Optional[list[str]] = None,
          writes: bool = False, budget_factor: float = 1.0,
          solo: bool = False) -> Callable[[Callable], Callable]:
     def deco(fn: Callable[[dict[str, Any], RunContext], dict[str, Any]]) -> Callable:
-        REGISTRY[name] = Tool(name, description, properties, required or [], writes, fn,
+        @functools.wraps(fn)
+        def run(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
+            return fn(coerce_args(properties, args), ctx)
+        REGISTRY[name] = Tool(name, description, properties, required or [], writes, run,
                               budget_factor, solo)
-        return fn
+        return run
     return deco
 
 
@@ -448,7 +519,7 @@ def _prose(v: Any, limit: int = MAX_TEXT) -> str:
 def _int(args: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
     try:
         n = int(args.get(key, default))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, n))
 
@@ -457,18 +528,27 @@ def _scope(args: dict[str, Any]) -> str:
     return "case" if str(args.get("scope") or "all").lower() == "case" else "all"
 
 
-def _ids(args: dict[str, Any], key: str, cap: int = MAX_CITED) -> list[str]:
+def _all_ids(args: dict[str, Any], key: str) -> list[str]:
     raw = args.get(key)
     if isinstance(raw, str):
-        raw = [x.strip() for x in raw.split(",")]
+        raw = raw.split(",")
     if not isinstance(raw, list):
         return []
-    out: list[str] = []
-    for x in raw:
-        s = str(x).strip()
-        if s and s not in out:
-            out.append(s)
-    return out[:cap]
+    return [s for s in dict.fromkeys(str(x).strip() for x in raw) if s]
+
+
+def _ids(args: dict[str, Any], key: str, cap: int = MAX_CITED) -> list[str]:
+    return _all_ids(args, key)[:cap]
+
+
+def _ids_or_refuse(args: dict[str, Any], key: str) -> list[str]:
+    """The ids a write acts on. Too many is refused: the rest would be left out without a word."""
+    ids = _all_ids(args, key)
+    if not ids:
+        raise ToolError(f"{key} is empty")
+    if len(ids) > MAX_CITED:
+        raise ToolError(f"{len(ids)} events is more than one call takes (maximum {MAX_CITED}). Split them.")
+    return ids
 
 
 # ------------------------------------------------- reading events: ONE row shape, shared by three tools
@@ -559,6 +639,79 @@ def _shed(out: dict[str, Any], budget: int, steps: list[tuple[str, Callable[[], 
     if shed:
         out["trimmed"] = note_for(shed)
     return out
+
+
+CUT_NOTE = ("this answer was too long for one result: the lists named in `cut` are shortened, every count and "
+            "total still covers everything. Ask for less at once, or narrow the query, to see the rest.")
+
+
+def _chars(obj: Any) -> int:
+    return len(orjson.dumps(obj).decode())
+
+
+def _cuttable(value: Any, path: str, at: tuple[Any, Any], floors: tuple[int, int],
+              nested: bool = False) -> dict[str, list[tuple[int, Any, Any]]]:
+    """What may be shortened under `value`: path -> [(characters, container, key)].
+
+    A list whose items are mostly their own long lists or texts gives those up first, so twelve answers
+    with thirty groups each become twelve shorter answers and not four whole ones.
+    """
+    if isinstance(value, str):
+        return {path: [(len(value), *at)]} if len(value) > floors[1] else {}
+    found: dict[str, list[tuple[int, Any, Any]]] = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            for p, targets in _cuttable(v, f"{path}.{k}" if path else str(k), (value, k), floors, nested).items():
+                found.setdefault(p, []).extend(targets)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            for p, targets in _cuttable(v, path + "[]", (value, i), floors, True).items():
+                found.setdefault(p, []).extend(targets)
+        if len(value) > (floors[0] if nested else 1):
+            mine = _chars(value)
+            if sum(n for targets in found.values() for n, _c, _k in targets) <= mine / 2:
+                return {path: [(mine, *at)]}
+    return found
+
+
+def fit_result(out: Any, budget: int) -> Any:
+    """`out` as one tool result of at most `budget` characters, whole JSON, saying what was left out.
+
+    The caller used to cut the text at the budget, so a long first list cost the model every key after
+    it: past fifteen sources, workspace_overview arrived without its case or its detections. Works on a
+    copy, because the run's cache holds the original.
+    """
+    if not isinstance(out, dict) or _chars(out) <= budget:
+        return out
+    whole = orjson.loads(orjson.dumps(out))
+    full: dict[str, int] = {}
+    for floors in ((5, 400), (1, 80)):
+        while (over := _chars(whole) - budget) > 0:
+            found = _cuttable({k: v for k, v in whole.items() if k not in ("cut", "cutNote")}, "", (None, None), floors)
+            if not found:
+                break
+            path, targets = max(found.items(), key=lambda kv: sum(n for n, _c, _k in kv[1]))
+            biggest = max(n for n, _c, _k in targets)
+            left = 0
+            for n, box, key in targets:
+                box = whole if "." not in path and "[]" not in path else box
+                value = box[key]
+                full[path] = max(full.get(path, 0), len(value))
+                if n > biggest / 2:
+                    drop = len(value) // 2
+                    if len(targets) == 1:      # no more than is needed, plus room for the note
+                        drop = min(drop, int((over + (0 if "cut" in whole else 300)) * len(value) / n) + 1)
+                    floor = floors[1] if isinstance(value, str) else (floors[0] if "[]" in path else 1)
+                    value = value[:max(floor, len(value) - max(1, drop))]
+                    box[key] = value
+                left = max(left, len(value))
+            unit = "characters" if isinstance(value, str) else "shown"
+            whole.setdefault("cut", {})[path] = (f"first {left} of {full[path]} {unit}"
+                                                 + (" at most, per item" if "[]" in path else ""))
+            whole["cutNote"] = CUT_NOTE
+        else:
+            break
+    return whole
 
 
 def _hoist_common(out: dict[str, Any]) -> None:
@@ -784,8 +937,8 @@ def _store():
     return STORE
 
 
-def _require_case(what: str) -> None:
-    """Refuse a case-scoped write when no case exists.
+def _require_case(what: str, ctx: RunContext) -> None:
+    """Refuse a case-scoped write when there is no case, or when it would land in somebody else's.
 
     Creating one is an EXPLICIT tool call (create_case). A write that quietly conjured a case would
     make `Case.pending` a lie and leave a case on disk the analyst never asked for.
@@ -794,6 +947,11 @@ def _require_case(what: str) -> None:
     if store.pending:
         raise ToolError(f"there is no active case, so {what} cannot be stored. "
                         "Call create_case(name=…) first if the investigation warrants one.")
+    if ctx.case_id and ctx.case_id != store.case_id:
+        raise ToolError(f"{what} was NOT stored: this run has been recording in {ctx.case_id}, and the analyst "
+                        f"has since opened {store.case_id} ({store.name!r}). Call activate_case with "
+                        f"{ctx.case_id} to go back to it, or with {store.case_id} to record there from now on.")
+    ctx.case_id = store.case_id
 
 
 def verify_event_ids(ids: list[str]) -> list[str]:
@@ -966,6 +1124,57 @@ def validate_query(q: str) -> str:
     return s
 
 
+def _query(args: dict[str, Any]) -> str:
+    """The query, checked. One too long is refused: cut short it is a different question."""
+    q = str(args.get("query") or "")
+    if len(q) > QUERY_MAX:
+        raise ToolError(f"the query is too long ({len(q):,} characters, the limit is {QUERY_MAX:,}). Split it "
+                        "into several calls; batch_query takes up to twelve at once.")
+    return validate_query(q)
+
+
+def _sources(args: dict[str, Any]) -> str:
+    """The `sources` filter, with every entry known to exist.
+
+    The filter matches a source id, a file name or a parser label, and an entry that is none of those
+    matches nothing: "0 events" would then be a statement about a typing mistake, not about the logs.
+    """
+    from .. import search as search_engine
+    wanted = [x.strip() for x in str(args.get("sources") or "").split(",") if x.strip()]
+    if not wanted:
+        return ""
+    store = _store()
+    with store.lock:
+        srcs = list(store.sources.items())
+        events, ts, version = store.events, store.ts, store.version
+    known = {sid for sid, _s_ in srcs} | {s.file for _sid, s in srcs}
+    bad = [x for x in wanted if x not in known and not search_engine.search(
+        events, ts, version, "", 0, len(events), {x}, set(), 0, 1)["total"]]
+    if bad:
+        have = ", ".join(f"{sid} ({s.file})" for sid, s in srcs[:20])
+        raise ToolError(f"no source called {', '.join(map(repr, bad[:5]))}. `sources` takes source ids; the "
+                        f"sources here are: {have or 'none'}" + (" ..." if len(srcs) > 20 else "") + ".")
+    return ",".join(wanted)
+
+
+def _window(args: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """The `from`/`to` bounds. One that does not parse is refused: ignored, it answers for all time."""
+    from ..normalize import parse_ts
+    got: list[Optional[str]] = []
+    at = []
+    for key in ("from", "to"):
+        v = str(args.get(key) or "").strip()
+        dt = parse_ts(v) if v else None
+        if v and dt is None:
+            raise ToolError(f"{key}={v!r} is not a time Iris can read. Use ISO-8601 UTC, e.g. "
+                            "2026-08-21T10:14:00Z (workspace_overview gives the window of the logs).")
+        got.append(v or None)
+        at.append(dt)
+    if at[0] and at[1] and at[1] < at[0]:
+        raise ToolError(f"to={got[1]} is before from={got[0]}, so the window is empty. Swap them.")
+    return got[0], got[1]
+
+
 def _filters(args: dict[str, Any]) -> tuple:
     """(events, ts, version, lo, hi, src_set, sev_set) for the same filter set GET /api/events takes.
 
@@ -973,9 +1182,9 @@ def _filters(args: dict[str, Any]) -> tuple:
     never disagree about what "the result set" is.
     """
     from ..routers.events import _search_filters
-    return call_route(_search_filters, sources=_s(args.get("sources"), 500), sev=_s(args.get("sev"), 100),
-                      from_=_s(args.get("from"), 64) or None, to=_s(args.get("to"), 64) or None,
-                      scope=_scope(args))
+    frm, to = _window(args)
+    return call_route(_search_filters, sources=_sources(args), sev=_s(args.get("sev"), 100),
+                      from_=frm, to=to, scope=_scope(args))
 
 
 def _uninterpreted_sources() -> list[dict[str, Any]]:
@@ -999,22 +1208,46 @@ def _uninterpreted_sources() -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: -r["events"])
 
 
-def _matching(args: dict[str, Any], *, cap: int = 0, positions: bool = False) -> dict[str, Any]:
+def _matching(args: dict[str, Any], *, cap: int = 0, positions: bool = False,
+              count: bool = True) -> dict[str, Any]:
     """Every event matching the query — the backend does the work, the model never counts rows itself.
 
     `search_engine.search` is the same code path the search screen uses (vector/CUDA index when the pool
     is big enough, exact predicate confirmation), so an aggregate is exact, not sampled.
+
+    `cap` returns only the first `cap` rows. The engine then stops counting 10,000 matches past them and
+    reports a floor, so the total is counted out here: these tools promise the model exact numbers.
+    Where that is not worth it (`count=False`, or a scan too long for one call) `totalExact` stays False
+    and `_floor` says so next to the number.
     """
     from .. import search as search_engine
-    q = validate_query(_s(args.get("query"), 2000))
+    q = _query(args)
     events, ts, version, lo, hi, src_set, sev_set = _filters(args)
-    limit = cap if cap else max(1, len(events))
-    res = search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, limit, desc=False,
-                               whole_pool=_s(args.get("scope"), 8) != "case", positions=positions)
+
+    def run(limit: int) -> dict[str, Any]:
+        return search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, limit, desc=False,
+                                    whole_pool=_scope(args) != "case", positions=positions)
+
+    everything = max(1, len(events))
+    res = run(cap or everything)
+    if cap and count and not res.get("totalExact", True) and (
+            (res.get("index") or {}).get("used") or len(events) <= RECOUNT_SCAN_MAX):
+        full = run(everything)
+        res["total"], res["totalExact"] = full["total"], True
+        res["tookMs"] = round((res.get("tookMs") or 0) + (full.get("tookMs") or 0), 1)
     if positions:
         # The epoch array of the SAME snapshot the positions index - see `_epochs_of`.
         res["ts"] = ts
     return res
+
+
+def _floor(res: dict[str, Any]) -> dict[str, Any]:
+    """What to print beside a total that is only a lower bound; nothing when it is exact."""
+    if res.get("totalExact", True):
+        return {}
+    return {"atLeast": True,
+            "totalNote": f"at least {res['total']:,}: counting stopped there because the search index is not "
+                         "ready and the full count would take too long. Ask again later for the exact number."}
 
 
 # ------------------------------------------------------- what fields each source actually carries
@@ -1181,8 +1414,7 @@ def explain_zero(args: dict[str, Any]) -> Optional[dict[str, Any]]:
     lives only in RAW sources, which carry no parsed fields at all. Only ever computed for a 0, and every
     count it reports is an exact search, never the sample.
     """
-    q = _s(args.get("query"), 2000)
-    atoms = _field_atoms(q)[:3]
+    atoms = _field_atoms(str(args.get("query") or ""))[:3]
     if not atoms:
         return None
     cat = field_catalog()
@@ -1197,14 +1429,16 @@ def explain_zero(args: dict[str, Any]) -> Optional[dict[str, Any]]:
         vv = v.replace("*", "").strip()
         if vv:
             try:
-                ft = _matching({**args, "query": f'"{vv}"'}, cap=1)["total"]
-                item["freeTextMatches"] = ft
-                if ft:
-                    item["tryFreeText"] = f'"{vv}"'
-                kv = _matching({**args, "query": f'"{f}={vv}"'}, cap=1)["total"]
-                if kv:
-                    item["rawKeyValueMatches"] = kv
-                    item["tryRawKeyValue"] = f'"{f}={vv}"'
+                ft = _matching({**args, "query": _phrase(vv)}, cap=1)
+                item["freeTextMatches"] = ft["total"]
+                if ft["total"]:
+                    item["tryFreeText"] = _phrase(vv)
+                kv = _matching({**args, "query": _phrase(f"{f}={vv}")}, cap=1)
+                if kv["total"]:
+                    item["rawKeyValueMatches"] = kv["total"]
+                    item["tryRawKeyValue"] = _phrase(f"{f}={vv}")
+                if _floor(ft) or _floor(kv):
+                    item["atLeast"] = True
             except ToolError:
                 pass
         items.append(item)
@@ -1225,168 +1459,128 @@ def _raw_kv_regex(field: str) -> "re.Pattern[str]":
     return re.compile(r'(?<![\w.\-])' + re.escape(field) + r'=(?:"([^"]*)"|([^\s,;"]+))', re.I)
 
 
-def _aggregate_raw_kv(rows: list[Any], field: str) -> Optional[tuple[list[dict[str, Any]], int, int]]:
-    """`_aggregate`'s answer read from `field=value` text in each row's RAW line, or None if no row has it.
+def _raw_kv_column(field: str) -> Callable[[list[Any]], tuple[list[Any], None]]:
+    """The `field=value` text in each event's RAW line; the first occurrence in a line is the one read."""
+    find = _raw_kv_regex(field).search
+    literal = field.lower() + "="
 
-    Used ONLY when no matched row carries a parsed field of that name, so it never changes an answer the
-    parsed fields could give — it replaces "every event is withoutField" (which reads as a dead end) with
-    the breakdown the analyst could see by eye in the lines. Exact over every matched row, like
-    `_aggregate`; the first `field=` occurrence in a line is the one counted.
-    """
-    rx = _raw_kv_regex(field)
-    counts: dict[str, dict[str, Any]] = {}
-    missing = 0
-    for e in rows:
-        m = rx.search(e.raw or "")
-        if not m:
-            missing += 1
-            continue
-        v = m.group(1) if m.group(1) is not None else m.group(2)
-        if not v:
-            missing += 1
-            continue
-        g = counts.get(v)
-        if g is None:
-            counts[v] = {"value": _s(v, 200), "count": 1, "first": e.ts, "last": e.ts}
-        else:
-            g["count"] += 1
-            if e.ts < g["first"]:
-                g["first"] = e.ts
-            if e.ts > g["last"]:
-                g["last"] = e.ts
-    if not counts:
-        return None
-    ordered = sorted(counts.values(), key=lambda g: (-g["count"], g["value"]))
-    return ordered, len(ordered), missing
+    def column(events: list[Any]) -> tuple[list[Any], None]:
+        out: list[Any] = []
+        for e in events:
+            raw = e.raw or ""
+            # the regex tries every position of every line; most lines do not even hold the literal
+            m = find(raw) if literal in raw.lower() or not raw.isascii() else None
+            out.append((m.group(1) if m.group(1) is not None else m.group(2)) if m else None)
+        return out, None
+    return column
 
 
-def _grouped(rows: list[Any], field: str, *, need_span: bool) -> dict[str, Any]:
-    """Group-by with the two fallbacks a model needs: raw `key=value` text when the field is not parsed,
-    and a did-you-mean when it is neither. `need_span` keeps first/last per group (aggregate_events);
-    the others take the one-C-pass `_count_by` path, which `_aggregate` is pinned equal to."""
-    if need_span:
-        groups, distinct, missing = _aggregate(rows, field)
-    else:
-        pairs, distinct = _count_by(rows, field)
-        groups = [{"value": v, "count": c} for v, c in pairs]
-        missing = _missing_for(rows, field)
-    out: dict[str, Any] = {"groups": groups, "distinct": distinct, "missing": missing}
-    if rows and missing == len(rows) and field not in _GROUP_FIXED:
-        kv = _aggregate_raw_kv(rows, field)
-        if kv is not None:
-            g2, d2, m2 = kv
-            out.update(groups=g2 if need_span else [{"value": g["value"], "count": g["count"]} for g in g2],
-                       distinct=d2, missing=m2,
-                       groupedFrom=f"raw text: no matched event has a PARSED field `{field}`, so the groups "
-                                   f"are the `{field}=value` pairs written in the log lines themselves "
-                                   "(exact over every match; the first occurrence per line)")
+def _grouped(rows: list[Any], field: str, top: int, *, need_span: bool) -> dict[str, Any]:
+    """The `top` groups, with the two fallbacks a model needs: raw `key=value` text when the field is not
+    parsed, and a did-you-mean when it is neither. `need_span` keeps first/last per group."""
+    t = _tally(rows, _column(field), span=need_span)
+    out: dict[str, Any] = {}
+    if rows and t["missing"] == len(rows) and field not in _GROUP_FIXED:
+        kv = _tally(rows, _raw_kv_column(field), span=need_span)
+        if kv["counts"]:
+            t = kv
+            out["groupedFrom"] = (f"raw text: no matched event has a PARSED field `{field}`, so the groups "
+                                  f"are the `{field}=value` pairs written in the log lines themselves "
+                                  "(exact over every match; the first occurrence per line)")
         else:
             sug = suggest_fields(field)
             out["fieldHint"] = (f"none of the {len(rows):,} matched events carries a field `{field}` (parsed, "
                                 f"or as `{field}=value` in the raw line)"
                                 + (f". Known fields with a similar name: {', '.join(sug)}" if sug else
                                    ". Call list_event_fields with the same query to see the real names"))
-    return out
-
-
-def _missing_for(rows: list[Any], field: str) -> int:
-    """Events with no value for `field`, exactly as `_aggregate` counts them."""
-    if field in _COUNT_ATTRS:
-        return sum(1 for e in rows if not getattr(e, field))
-    if field == "detection":
-        return sum(1 for e in rows if not e.detections)
-    if field == "entity":
-        return sum(1 for e in rows if not any(e.entities))
-    return sum(1 for e in rows if e.fields.get(field) in (None, ""))
-
-
-_GROUP_FIXED = {"source": lambda e: [e.source], "sourceId": lambda e: [e.sourceId], "file": lambda e: [e.file],
-                "host": lambda e: [e.host], "user": lambda e: [e.user], "sev": lambda e: [e.sev],
-                "detection": lambda e: [d.id for d in e.detections],
-                "entity": lambda e: list(e.entities)}
-
-
-def _group_values(e: Any, field: str) -> list[str]:
-    fn = _GROUP_FIXED.get(field)
-    if fn is not None:
-        return [v for v in fn(e) if v]
-    v = e.fields.get(field)
-    return [str(v)] if v not in (None, "") else []
-
-
-def _aggregate(rows: list[Any], field: str) -> tuple[list[dict[str, Any]], int, int]:
-    """(groups sorted by count desc, distinct group count, events with no value for the field)."""
-    counts: dict[str, dict[str, Any]] = {}
-    missing = 0
-    for e in rows:
-        vals = _group_values(e, field)
-        if not vals:
-            missing += 1
-            continue
-        for v in vals:
-            g = counts.get(v)
-            if g is None:
-                counts[v] = {"value": _s(v, 200), "count": 1, "first": e.ts, "last": e.ts}
-            else:
-                g["count"] += 1
-                if e.ts < g["first"]:
-                    g["first"] = e.ts
-                if e.ts > g["last"]:
-                    g["last"] = e.ts
-    ordered = sorted(counts.values(), key=lambda g: (-g["count"], g["value"]))
-    return ordered, len(ordered), missing
+    return {"groups": _group_rows(t, top, need_span), "distinct": len(t["counts"]), "missing": t["missing"], **out}
 
 
 _COUNT_ATTRS = frozenset({"source", "sourceId", "file", "host", "user", "sev"})
+_GROUP_FIXED = _COUNT_ATTRS | {"detection", "entity"}
+_TALLY_CHUNK = 50_000        # events read at once: a pool of millions never holds every value of a column
 
 
-def _count_by(rows: list[Any], field: str) -> tuple[list[tuple[str, int]], int]:
-    """([(value, count)] in `_aggregate`'s order, distinct values) - for callers that want ONLY that.
-
-    `_aggregate` also keeps each group's first and last timestamp, which is two string comparisons
-    and a dict-of-dicts update per event, in Python. `source_profile` asks it four questions over
-    every event of a source (severity, detections, hosts, users) and reads nothing but the value and
-    the count - 306 ms at 150,000 rows, most of which was maintaining timestamps nobody looked at.
-    A `Counter` over an attribute is one C pass: the same four answers in ~25 ms.
-
-    The ORDER and the values are `_aggregate`'s exactly - groups keyed by the raw value, shown
-    clipped, empty values dropped, sorted by count descending then by the shown value, ties left in
-    first-seen order by a stable sort - and `tests/test_ai_source_profile_fast.py` holds the two
-    against each other. Anything that needs first/last keeps calling `_aggregate`.
-
-    Two more things are in C here than the first version had, and `tests/test_ai_tool_speed.py`
-    pins both against `_aggregate` on randomised rows:
-      * a PARSED field is counted with `Counter(map(get, map(fields, rows)))` - no generator, no
-        per-event `if` - and the two empties (`None`, `""`) are popped off the Counter afterwards,
-        which is the same filter `v not in (None, "")` applied once per distinct value instead of
-        once per event. A non-string value (an int a parser left in) is `str()`'d after counting,
-        merging with any string spelling of it exactly as `str(v)` per event did;
-      * the sort has no key function: value ascending, then count descending, both stable and both
-        `itemgetter` - which is the (-count, value) order because a stable sort keeps the earlier
-        pass's order within a tie. Measured on 32,178 rows and a 30,000-value column: 74 -> 50 ms.
-    """
-    from collections import Counter
-    from itertools import chain
-    from operator import attrgetter, itemgetter, methodcaller
+def _column(field: str) -> Callable[[list[Any]], tuple[list[Any], Optional[list[Any]]]]:
+    """A reader of one column: events -> (their values, and for a many-valued column each event's list)."""
     if field in _COUNT_ATTRS:
-        c: Any = Counter(map(attrgetter(field), rows))
-    elif field == "detection":
-        c = Counter(map(attrgetter("id"), chain.from_iterable(map(attrgetter("detections"), rows))))
-    elif field == "entity":
-        c = Counter(chain.from_iterable(map(attrgetter("entities"), rows)))
-    else:
-        c = Counter(map(methodcaller("get", field), map(attrgetter("fields"), rows)))
-        c.pop(None, None)
-        c.pop("", None)
-        if any(not isinstance(k, str) for k in c):
-            merged: Any = Counter()
-            for k, n in c.items():
-                merged[str(k)] += n
-            c = merged
-    ordered = [(_s(v, 200), n) for v, n in c.items() if v]
-    ordered.sort(key=itemgetter(0))
-    ordered.sort(key=itemgetter(1), reverse=True)
-    return ordered, len(ordered)
+        attr = attrgetter(field)
+        return lambda events: (list(map(attr, events)), None)
+    if field in ("detection", "entity"):
+        many = attrgetter("detections" if field == "detection" else "entities")
+
+        def column(events: list[Any]) -> tuple[list[Any], list[Any]]:
+            lists = list(map(many, events))
+            flat = chain.from_iterable(lists)
+            return list(map(attrgetter("id"), flat) if field == "detection" else flat), lists
+        return column
+    parsed, get = attrgetter("fields"), methodcaller("get", field)
+    return lambda events: (list(map(get, map(parsed, events))), None)
+
+
+def _tally(rows: list[Any], column: Callable[[list[Any]], tuple[list[Any], Optional[list[Any]]]],
+           span: bool = False) -> dict[str, Any]:
+    """{counts: value -> events, missing: events with no value, first/last: value -> timestamp}.
+
+    One implementation for every tool that counts, so two of them can never disagree. `rows` are in
+    pool order - by timestamp, unstamped events last - so a group's first and last timestamp are those
+    of the first and the last stamped event that carries the value, and need no comparison. Everything
+    per event happens inside dict and Counter, in C; the Python is per chunk.
+    """
+    counts: Counter = Counter()
+    first: dict[Any, str] = {}
+    last: dict[Any, str] = {}
+    missing, many = 0, False
+    for a in range(0, len(rows), _TALLY_CHUNK):
+        events = rows[a:a + _TALLY_CHUNK]
+        values, lists = column(events)
+        counts.update(values)
+        if lists is not None:
+            many = True
+            missing += len(events) - sum(map(any, lists))
+        if not span or not values:
+            continue
+        ts: Any = list(map(attrgetter("ts"), events))
+        if lists is not None:
+            ts = list(chain.from_iterable(map(repeat, ts, map(len, lists))))
+        if not ts[-1]:
+            stamped = [(v, t) for v, t in zip(values, ts) if t]
+            values, ts = [v for v, _t in stamped], [t for _v, t in stamped]
+        latest = dict(zip(values, ts))
+        last.update(latest)
+        new = latest.keys() - first.keys()
+        if len(new) <= 16:
+            for v in new:
+                first[v] = ts[values.index(v)]
+        else:
+            deque(map(first.setdefault, values, ts), maxlen=0)
+    none = counts.pop(None, 0) + counts.pop("", 0)
+    for v in [v for v in counts if not isinstance(v, str)]:      # an int a parser left in, beside its text
+        s = str(v)
+        counts[s] += counts.pop(v)
+        if v in last:
+            first[s], last[s] = min(first.pop(v), first.get(s, "~")), max(last.pop(v), last.get(s, ""))
+    return {"counts": counts, "first": first, "last": last, "missing": missing if many else none}
+
+
+def _group_rows(t: dict[str, Any], top: int, span: bool) -> list[dict[str, Any]]:
+    from ..routers.events import _top_values
+    return [{"value": _s(v, 200), "count": n,
+             **({"first": t["first"].get(v, ""), "last": t["last"].get(v, "")} if span else {})}
+            for v, n in _top_values(t["counts"], top)]
+
+
+def _aggregate(rows: list[Any], field: str, top: int = 0) -> tuple[list[dict[str, Any]], int, int]:
+    """(groups by count desc then value, distinct group count, events with no value for the field)."""
+    t = _tally(rows, _column(field), span=True)
+    return _group_rows(t, top or len(t["counts"]), True), len(t["counts"]), t["missing"]
+
+
+def _count_by(rows: list[Any], field: str, top: int = 0) -> tuple[list[tuple[str, int]], int]:
+    """`_aggregate` without the timestamps: ([(value, events)], how many distinct values there are)."""
+    from ..routers.events import _top_values
+    counts = _tally(rows, _column(field))["counts"]
+    return [(_s(v, 200), n) for v, n in _top_values(counts, top or len(counts))], len(counts)
 
 
 def _cost(res: dict[str, Any]) -> dict[str, Any]:
@@ -1415,16 +1609,18 @@ def _cost(res: dict[str, Any]) -> dict[str, Any]:
       ["query"])
 def _search_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.events import list_events
-    validate_query(_s(args.get("query"), 2000))
+    q = _query(args)
     limit = _int(args, "limit", 20, 1, MAX_ROWS)
     want = _include(args)
-    res = call_route(list_events, q=_s(args.get("query"), 2000), sources=_s(args.get("sources"), 500),
-                     sev=_s(args.get("sev"), 100), from_=_s(args.get("from"), 64) or None,
-                     to=_s(args.get("to"), 64) or None, limit=limit, offset=_int(args, "offset", 0, 0, 100000),
+    frm, to = _window(args)
+    res = call_route(list_events, q=q, sources=_sources(args), sev=_s(args.get("sev"), 100), from_=frm,
+                     to=to, limit=limit, offset=_int(args, "offset", 0, 0, 1 << 40),
                      scope=_scope(args), sort="ts_desc" if str(args.get("sort")) == "ts_desc" else "ts_asc")
+    if not res.get("totalExact", True):
+        res = {**res, **{k: v for k, v in _matching(args, cap=1).items() if k in ("total", "totalExact")}}
     rows = res["rows"]
     raw_cap, field_cap = _detail_caps(len(rows))
-    out = {"total": res["total"], "returned": len(rows), "engine": res.get("engine"),
+    out = {"total": res["total"], **_floor(res), "returned": len(rows), "engine": res.get("engine"),
            "tookMs": res.get("tookMs"),
            "rows": [_row(r, want, raw_cap, field_cap) for r in rows]}
     if not res["total"]:
@@ -1476,7 +1672,8 @@ def _checkpoint(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["query"])
 def _count_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     res = _matching(args, cap=1)
-    out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "total": res["total"], **_cost(res)}
+    out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "total": res["total"], **_floor(res),
+           **_cost(res)}
     if not res["total"]:
         hint = explain_zero(args)
         if hint:
@@ -1501,13 +1698,13 @@ def _aggregate_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     field = _s(args.get("groupBy"), 80).strip()
     if not field:
         raise ToolError("groupBy is required — name the field to count by, e.g. 'source'.")
-    res = _matching(args)
-    g = _grouped(res["rows"], field, need_span=True)
-    distinct = g["distinct"]
     top = _int(args, "top", 25, 1, MAX_GROUPS)
+    res = _matching(args)
+    g = _grouped(res["rows"], field, top, need_span=True)
+    distinct = g["distinct"]
     out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "groupBy": field,
            "total": res["total"], "distinctGroups": distinct, "withoutField": g["missing"],
-           "groups": g["groups"][:top], "truncated": distinct > top, **_cost(res)}
+           "groups": g["groups"], "truncated": distinct > top, **_cost(res)}
     for k in ("groupedFrom", "fieldHint"):
         if k in g:
             out[k] = g[k]
@@ -1531,12 +1728,12 @@ def _distinct_values(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     field = _s(args.get("field"), 80).strip()
     if not field:
         raise ToolError("field is required")
-    res = _matching(args)
-    g = _grouped(res["rows"], field, need_span=False)
-    distinct = g["distinct"]
     limit = _int(args, "limit", 50, 1, MAX_GROUPS)
+    res = _matching(args)
+    g = _grouped(res["rows"], field, limit, need_span=False)
+    distinct = g["distinct"]
     out = {"field": field, "total": res["total"], "distinct": distinct, "withoutField": g["missing"],
-           "values": g["groups"][:limit], "truncated": distinct > limit, **_cost(res)}
+           "values": g["groups"], "truncated": distinct > limit, **_cost(res)}
     for k in ("groupedFrom", "fieldHint"):
         if k in g:
             out[k] = g[k]
@@ -1855,15 +2052,20 @@ def _list_detections(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "limit": {"type": "integer", "description": "fields to return, 1-40 (default 20)"}})
 def _list_fields(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.events import list_fields
-    validate_query(_s(args.get("query"), 2000))
+    frm, to = _window(args)
     # every omitted parameter gets its REAL default here — see call_route. The filters were NOT passed
     # through before, so `list_event_fields(sources=…)` silently answered over the whole pool: a facet
     # about the wrong evidence, which is the one kind of wrong answer this tool layer must not give.
-    res = call_route(list_fields, q=_s(args.get("query"), 2000), scope=_scope(args),
-                     sources=_s(args.get("sources"), 500), sev=_s(args.get("sev"), 100),
-                     from_=_s(args.get("from"), 64) or None, to=_s(args.get("to"), 64) or None,
+    res = call_route(list_fields, q=_query(args), scope=_scope(args),
+                     sources=_sources(args), sev=_s(args.get("sev"), 100), from_=frm, to=to,
                      limit=_int(args, "limit", 20, 1, 40))
-    return {"events": res["events"], "sampled": res["sampled"],
+    # The facets read a bounded number of events and the route stops counting soon after them, so once
+    # they are a sample the number of matches is asked for on its own.
+    n = _matching(args, cap=1) if res["sampled"] else {"total": res["events"]}
+    return {"events": n["total"], **_floor(n), "sampled": res["sampled"],
+            **({"scanned": res["scanned"],
+                "sampledNote": f"field counts and values are from the newest {res['scanned']:,} of those events; "
+                               "aggregate_events counts one field over all of them"} if res["sampled"] else {}),
             "fields": [{"name": f["name"], "count": f["count"],
                         "topValues": f["topValues"][:6]} for f in res["fields"]]}
 
@@ -1891,7 +2093,7 @@ def _build_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     store = _store()
     scope = _scope(args)
     gb = _graph(ctx, scope)             # bounded wait: never parks the run on a multi-minute build
-    sids = [x.strip() for x in _s(args.get("sources"), 500).split(",") if x.strip()]
+    sids = [x.strip() for x in str(args.get("sources") or "").split(",") if x.strip()]
     files: Optional[set[str]] = None
     unknown: list[str] = []
     if sids:
@@ -2105,18 +2307,14 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 
     scope = _scope(args)
     query = GraphBuilder.node_query(value)      # entity:"…" — the ONE query form that matches exactly
-    res = _matching({**args, "query": query, "scope": scope})
+    res = _matching({**args, "query": query, "scope": scope}, positions=True)
     rows = res["rows"]
 
     facets: dict[str, Any] = {}
-    # `_count_by`, not `_aggregate`: value and count are all this reads, and `_aggregate` keeps a
-    # first/last timestamp per group per event in Python (see `_count_by`'s note, and `source_profile`,
-    # where the same swap was measured 306 -> 25 ms at 150,000 rows).
     for field in ("source", "file", "host", "user", "sev", "detection"):
-        groups, distinct = _count_by(rows, field)
+        groups, distinct = _count_by(rows, field, 8)
         if groups:
-            facets[field] = {"distinct": distinct,
-                             "top": [{"value": v, "count": n} for v, n in groups[:8]]}
+            facets[field] = {"distinct": distinct, "top": [{"value": v, "count": n} for v, n in groups]}
 
     # The graph half: typed relations to other entities, which no amount of searching produces.
     #
@@ -2175,15 +2373,16 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     # Iris knows this entity IS, the mention count is every line the string appears in (which also
     # matches 10.0.0.100 when you meant 10.0.0.1, and any line that merely quotes it).
     coverage: dict[str, Any] = {}
+    phrase = _phrase(value)
+    raw_sources = _uninterpreted_sources()
     try:
-        raw_sources = _uninterpreted_sources()
-        mention = _matching({**args, "query": f'"{value}"', "scope": scope})
-        m_groups, _d = _count_by(mention["rows"], "source")
+        mention = _matching({**args, "query": phrase, "scope": scope})
+        m_groups, _d = _count_by(mention["rows"], "source", 12)
         coverage = {
             "exactEntityMatches": res["total"],
             "textMentions": mention["total"],
-            "mentionsBySource": [{"value": v, "count": n} for v, n in m_groups[:12]],
-            "mentionQuery": f'"{value}"',
+            "mentionsBySource": [{"value": v, "count": n} for v, n in m_groups],
+            "mentionQuery": phrase,
         }
         if raw_sources:
             coverage["uninterpretedSources"] = [
@@ -2193,7 +2392,7 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                 f"lines only). They have no extracted entities and no parsed fields, so entity:\"…\" and "
                 f"field:value CANNOT match them — free text can, and does: `textMentions` is the count "
                 f"over the WHOLE pool. Use the mention query for coverage claims, read the lines with "
-                f"search_events(query='\"{value}\"', include='raw') and cite those ids. Never report the "
+                f"search_events(query='{phrase}', include='raw') and cite those ids. Never report the "
                 f"exact-entity count as the total for the workspace while sources are uninterpreted.")
         elif mention["total"] > res["total"]:
             coverage["note"] = (
@@ -2213,7 +2412,7 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         "value": value, "scope": scope, "query": query, "total": res["total"],
         "queryNote": "entity:\"…\" matches this entity EXACTLY, unlike free text.",
         "coverage": coverage,
-        "activity": _histogram(rows, "auto", PROFILE_BUCKETS),
+        "activity": _histogram(rows, "auto", PROFILE_BUCKETS, _epochs_of(res, rows)),
         "breakdown": facets,
         "graph": graph or {"available": True, "relations": [], "totalRelations": 0,
                            "note": "the entity graph IS built and this value is not a node in it — the "
@@ -2225,11 +2424,14 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         if mentions:
             # The case the analyst hit: nothing extracted, thousands of lines. Absence of an EXTRACTED
             # entity is not absence of evidence, and reporting it as such would be the silent-omission bug.
+            why = ("Some sources are still raw (not interpreted) and carry no extracted entities at all."
+                   if raw_sources else
+                   "Every source is interpreted, so Iris read those lines and does not treat this value as "
+                   "an entity (it may be a field value, part of a longer one, or text in a message).")
             out["note"] = (
                 f"no event carries {value!r} as an EXTRACTED entity — but {mentions:,} log line(s) contain "
-                f"the string. Those sources are raw (not interpreted), which is why the extraction is "
-                f"empty. This is NOT absence of evidence: answer from the mentions, read them with "
-                f"search_events(query='\"{value}\"', include='raw') and cite those ids.")
+                f"the string. {why} This is NOT absence of evidence: answer from the mentions, read them "
+                f"with search_events(query='{phrase}', include='raw') and cite those ids.")
         else:
             out["note"] = (f"no event in this workspace carries {value!r} as an extracted entity, and no log "
                            "line contains the string either — it is genuinely not in the ingested logs, "
@@ -2262,8 +2464,9 @@ def _graph_path(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "limit": {"type": "integer", "description": "1-50 (default 30)"}})
 def _list_iocs(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs
-    out = _all_iocs(_scope(args))[: _int(args, "limit", 30, 1, MAX_ROWS)]
-    return {"total": len(out),
+    every = _all_iocs(_scope(args))
+    out = every[: _int(args, "limit", 30, 1, MAX_ROWS)]
+    return {"total": len(every), "shown": len(out),
             "iocs": [{"id": i.id, "kind": i.kind, "value": i.value, "count": i.count, "manual": i.manual,
                       "addedBy": i.addedBy, "firstSeen": i.firstSeen, "lastSeen": i.lastSeen,
                       "files": i.files[:5], "eventIds": [h.eventId for h in i.hits]} for i in out]}
@@ -2276,9 +2479,11 @@ def _list_notes(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     store = _store()
     with store.lock:
         notes = list(store.notes)
+    total = len(notes)
     notes = notes[-_int(args, "limit", 20, 1, MAX_ROWS):]
-    return {"total": len(notes),
+    return {"total": total, "shown": len(notes),
             "notes": [{"id": n.id, "author": n.author, "createdAt": n.createdAt, "text": _s(n.text, 1000),
+                       **({"textCut": len(n.text) - 1000} if len(n.text) > 1000 else {}),
                        "refs": [{"kind": r.kind, "value": r.value} for r in n.refs]} for n in notes]}
 
 
@@ -2509,23 +2714,23 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             results.append({"label": f"#{i + 1}", "error": "each entry must be an object with a `query`"})
             continue
         label = _s(item.get("label"), 120) or f"#{i + 1}"
-        q = _s(item.get("query"), 2000)
+        q = str(item.get("query") or "")
         group = _s(item.get("groupBy"), 80).strip()
         try:
             call = {**shared, "query": q}
             if group:
                 res = _matching(call)
-                g = _grouped(res["rows"], group, need_span=False)
-                top = max(1, min(MAX_GROUPS, int(item.get("top") or 10)))
+                top = _int(item, "top", 10, 1, MAX_GROUPS)
+                g = _grouped(res["rows"], group, top, need_span=False)
                 entry = {"label": label, "query": q, "total": res["total"], "groupBy": group,
                          "distinctGroups": g["distinct"], "withoutField": g["missing"],
-                         "groups": g["groups"][:top], "truncated": g["distinct"] > top, **_cost(res)}
+                         "groups": g["groups"], "truncated": g["distinct"] > top, **_cost(res)}
                 for k in ("groupedFrom", "fieldHint"):
                     if k in g:
                         entry[k] = g[k]
             else:
                 res = _matching(call, cap=1)
-                entry = {"label": label, "query": q, "total": res["total"], **_cost(res)}
+                entry = {"label": label, "query": q, "total": res["total"], **_floor(res), **_cost(res)}
             if not res["total"]:
                 hint = explain_zero(call)
                 if hint:
@@ -2533,13 +2738,14 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             results.append(entry)
         except ToolError as exc:
             # A malformed query is the common case and it must not cost the other eleven answers.
-            results.append({"label": label, "query": q, "error": str(exc)})
+            results.append({"label": label, "query": _s(q, 300), "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            results.append({"label": label, "query": q, "error": f"{type(exc).__name__}: {exc}"})
+            results.append({"label": label, "query": _s(q, 300), "error": f"{type(exc).__name__}: {exc}"})
     hits = [r for r in results if r.get("total")]
     return {"queries": len(results), "withMatches": len(hits),
             "results": results,
-            "note": "counts are exact over every match, not sampled. A query with total 0 matched "
+            "note": "counts are exact over every match, not sampled (one marked atLeast is a lower bound). "
+                    "A query with total 0 matched "
                     "nothing — check it is not a raw-source coverage problem before calling it absence "
                     "(see workspace_overview → coverage)."}
 
@@ -2550,21 +2756,20 @@ def _entity_row(value: str, args: dict[str, Any], samples: int) -> dict[str, Any
     rows = exact["rows"]
     row: dict[str, Any] = {"value": value, "extractedEvents": exact["total"]}
     if rows:
-        # value + count only, so the one-C-pass `_count_by` rather than `_aggregate` (see `_count_by`)
-        srcs, _n = _count_by(rows, "source")
-        hosts, _n = _count_by(rows, "host")
-        users, _n = _count_by(rows, "user")
-        sevs, _n = _count_by(rows, "sev")
-        dets, ndet = _count_by(rows, "detection")
+        srcs, _n = _count_by(rows, "source", 4)
+        hosts, _n = _count_by(rows, "host", 4)
+        users, _n = _count_by(rows, "user", 4)
+        sevs, _n = _count_by(rows, "sev", 10)
+        dets, ndet = _count_by(rows, "detection", 4)
         stamped = [e.ts for e in rows if e.ts]
         row.update({
             "first": min(stamped) if stamped else None,
             "last": max(stamped) if stamped else None,
-            "sources": [{"value": v, "count": n} for v, n in srcs[:4]],
-            "hosts": [{"value": v, "count": n} for v, n in hosts[:4]],
-            "users": [{"value": v, "count": n} for v, n in users[:4]],
+            "sources": [{"value": v, "count": n} for v, n in srcs],
+            "hosts": [{"value": v, "count": n} for v, n in hosts],
+            "users": [{"value": v, "count": n} for v, n in users],
             "severity": dict(sevs),
-            "detections": [{"ruleId": v, "count": n} for v, n in dets[:4]],
+            "detections": [{"ruleId": v, "count": n} for v, n in dets],
             "detectionRules": ndet,
             "sampleEventIds": [e.id for e in rows[:samples]],
         })
@@ -2573,10 +2778,15 @@ def _entity_row(value: str, args: dict[str, Any], samples: int) -> dict[str, Any
     # subset, and reporting it as the total is the silent-omission bug this project keeps fighting.
     mention = _matching({**args, "query": _phrase(value)}, cap=1)
     row["mentions"] = mention["total"]
+    if _floor(mention):
+        row["mentionsAtLeast"] = True
     if mention["total"] > exact["total"]:
+        why = ("the difference can be sources that are still raw, or longer values that contain it"
+               if _uninterpreted_sources() else
+               "every source is interpreted, so the rest are longer values or messages that contain it")
         row["coverageNote"] = (f"{mention['total']} lines MENTION this value but only "
-                               f"{exact['total']} have it as an extracted entity — the difference is "
-                               "in sources that are still raw. Use the free-text form for coverage.")
+                               f"{exact['total']} have it as an extracted entity — {why}. Use the "
+                               "free-text form for coverage.")
     return row
 
 
@@ -2689,17 +2899,23 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
     call: dict[str, Any] = {"query": query, "scope": _scope(args)}
     if frm:
         call["from"], call["to"] = frm, to
-    res = _matching(call)
+    res = _matching(call, positions=True)
     rows = res["rows"]
     seed_ids = {e.id for e in seeds}
-    others = [e for e in rows if e.id not in seed_ids]
+    own = [i for i, e in enumerate(rows) if e.id in seed_ids]
+    others, epochs = rows, _epochs_of(res, rows)
+    if own:
+        import numpy as np
+        others = list(rows)
+        for i in reversed(own):
+            del others[i]
+        epochs = None if epochs is None else np.delete(epochs, own)
 
     def top(field: str, n: int = 6) -> list[dict[str, Any]]:
-        groups, _d = _count_by(others, field)          # value + count only: see `_count_by`
-        return [{"value": v, "count": n_} for v, n_ in groups[:n]]
+        return [{"value": v, "count": n_} for v, n_ in _count_by(others, field, n)[0]]
 
-    co, n_co = _count_by(others, "entity")
     pivot_set = set(pivots)
+    co, n_co = _count_by(others, "entity", 12 + len(pivot_set))
     limit = _int(args, "limit", 8, 0, 25)
     step = max(1, len(others) // limit) if limit and len(others) > limit else 1
     picked = others[::step][:limit] if limit else []
@@ -2708,18 +2924,20 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
         "window": {"from": frm, "to": to, "paddedByMinutes": minutes} if frm else
                   {"note": "the seed events have no parsed timestamp, so the whole pool was searched"},
         "query": query,
-        "relatedEvents": max(0, res["total"] - len(seed_ids & {e.id for e in rows})),
+        "relatedEvents": len(others),
         "bySource": top("source"), "byHost": top("host"), "byUser": top("user"),
-        "bySeverity": dict(_count_by(others, "sev")[0]),
+        "bySeverity": dict(_count_by(others, "sev", 10)[0]),
         "byDetection": top("detection", 5),
         "coOccurringEntities": [{"value": v, "count": n} for v, n in co if v not in pivot_set][:12],
         "distinctCoOccurring": max(0, n_co - len(pivot_set)),
-        "timeline": _histogram(others, "auto", 24) if others else None,
+        "timeline": _histogram(others, "auto", 24, epochs) if others else None,
         "sampleEventIds": [e.id for e in picked],
         **_cost(res),
     }
     if missing:
         out["missingEventIds"] = missing
+    if len(_all_ids(args, "eventIds")) > len(ids):
+        out["ignoredEventIds"] = len(_all_ids(args, "eventIds")) - len(ids)
     if picked:
         raw_cap, field_cap = _detail_caps(len(picked))
         out["rows"] = [_row(r, {"raw"}, raw_cap, field_cap) for r in store.stamp_membership(picked)]
@@ -2753,7 +2971,7 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
 
 TRACE_HOPS_MAX = 3
 TRACE_BRANCH_MAX = 6
-TRACE_ROW_CAP = 2500      # events sampled per expansion; the TOTAL is always exact (search reports it)
+TRACE_ROW_CAP = 2500      # events sampled per expansion
 TRACE_NODES_MAX = 60      # nodes one trace may report
 TRACE_EDGE_IDS = 6        # citations kept per connection
 TRACE_HUB_DEGREE = 24     # distinct co-occurring entities past which a node is treated as infrastructure
@@ -3044,7 +3262,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             call: dict[str, Any] = {"query": _entity_query(value), "scope": scope}
             if frm:
                 call["from"], call["to"] = frm, to
-            res = _matching(call, cap=TRACE_ROW_CAP)
+            # up to 80 of these per call, so a total past the engine's look-ahead stays a floor and says so
+            res = _matching(call, cap=TRACE_ROW_CAP, count=False)
             expansions += 1
             engine = engine or str(res.get("engine") or "")
             took += int(res.get("tookMs") or 0)
@@ -3052,6 +3271,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             total = int(res.get("total") or len(rows))
             node = note_node(value, hop - 1)
             node["events"] = total
+            if not res.get("totalExact", True):
+                node["eventsAtLeast"] = True
             node["expanded"] = True
             node["sampled"] = len(rows) < total
             if rows:
@@ -3061,7 +3282,7 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                 # `_aggregate` maintains a first/last timestamp per group per event in Python -
                 # 306 ms against 25 ms at 150,000 rows when `source_profile` measured it. A walk
                 # does this once per expansion, up to TRACE_MAX_EXPANSIONS times.
-                node["sources"] = [v for v, _n in _count_by(rows, "file")[0][:4]]
+                node["sources"] = [v for v, _n in _count_by(rows, "file", 4)[0]]
                 node["detections"] = sum(1 for r in rows if r.detections)
             if not rows:
                 continue
@@ -3168,6 +3389,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     }
     if missing:
         out["missingEventIds"] = missing
+    if len(_all_ids(args, "seedEventIds")) > len(ids):
+        out["ignoredEventIds"] = len(_all_ids(args, "seedEventIds")) - len(ids)
     if stopped:
         # Never a silent short walk. "I stopped here" and "there was nothing further" are different
         # facts about the evidence, and only one of them means the thread is exhausted.
@@ -3192,9 +3415,9 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     if sampled:
         out["samplingNote"] = (
             f"{len(sampled)} node(s) have more events than the {TRACE_ROW_CAP} this walk read "
-            f"({', '.join(sampled[:5])}): their event COUNTS are exact, but the connections were "
-            f"scored on the earliest {TRACE_ROW_CAP} events in the window. Narrow windowMinutes for "
-            f"an unsampled view of a specific period.")
+            f"({', '.join(sampled[:5])}): the connections were scored on the earliest {TRACE_ROW_CAP} events "
+            f"in the window. Event counts are exact unless a node says eventsAtLeast. Narrow windowMinutes "
+            f"for an unsampled view of a specific period.")
     # What the walk FOUND, before anything is shed to fit one tool result. The two figures are the
     # honest ones and they are stated first: a trace that quietly returned half its connections
     # would read as "these are the connections".
@@ -3243,12 +3466,10 @@ def _source_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     facets = call_route(list_fields, q="", sources=sid, limit=_int(args, "fields", 18, 1, 40), values=6)
     res = _matching({"query": "", "sources": sid}, positions=True)
     rows = res["rows"]
-    # value + count is all this tool reads, so it counts in C rather than maintaining per-group
-    # first/last timestamps over every event of the source four times - see `_count_by`.
-    sevs, _d = _count_by(rows, "sev")
-    dets, ndet = _count_by(rows, "detection")
-    hosts, nhost = _count_by(rows, "host")
-    users, nuser = _count_by(rows, "user")
+    sevs, _d = _count_by(rows, "sev", 10)
+    dets, ndet = _count_by(rows, "detection", 8)
+    hosts, nhost = _count_by(rows, "host", 8)
+    users, nuser = _count_by(rows, "user", 8)
     n = _int(args, "samples", 4, 0, 10)
     picked: list[Any] = []
     if n and rows:
@@ -3266,9 +3487,9 @@ def _source_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                    for f in facets["fields"]],
         "fieldsSampled": facets["sampled"],
         "severity": {v: n for v, n in sevs},
-        "hosts": [{"value": v, "count": n} for v, n in hosts[:8]], "distinctHosts": nhost,
-        "users": [{"value": v, "count": n} for v, n in users[:8]], "distinctUsers": nuser,
-        "detections": [{"ruleId": v, "count": n} for v, n in dets[:8]],
+        "hosts": [{"value": v, "count": n} for v, n in hosts], "distinctHosts": nhost,
+        "users": [{"value": v, "count": n} for v, n in users], "distinctUsers": nuser,
+        "detections": [{"ruleId": v, "count": n} for v, n in dets],
         "detectionRules": ndet,
         "timeline": _histogram(rows, "auto", 24, _epochs_of(res, rows)) if rows else None,
         **_cost(res),
@@ -3476,7 +3697,8 @@ def _delegate_investigation(args: dict[str, Any], ctx: RunContext) -> dict[str, 
 
 # ================================================================= WRITE tools
 def _retag_run(ctx: RunContext, case_id: str, case_name: str) -> None:
-    """A run that creates or switches to a case is filed under THAT case from then on."""
+    """A run that creates or switches to a case records into THAT case, and is filed under it, from then on."""
+    ctx.case_id = case_id
     try:
         from .history import HISTORY
         if getattr(ctx, "run_id", ""):
@@ -3537,7 +3759,7 @@ def _create_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       [], writes=True)
 def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case name/summary")
+    _require_case("the case name/summary", ctx)
     store = _store()
     before = {"name": store.name, "summary": getattr(store, "summary", "")}
     changed = []
@@ -3551,7 +3773,8 @@ def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         raise ToolError("nothing to change — pass name and/or summary")
     store.save_meta()
     action = ctx.record("update_case", f"set case {'/'.join(changed)}",
-                        {"kind": "case_meta", "before": before})
+                        {"kind": "case_meta", "before": before,
+                         "after": {"name": store.name, "summary": getattr(store, "summary", "")}})
     return {"ok": True, "name": store.name, "summary": getattr(store, "summary", ""), "action": action}
 
 
@@ -3565,21 +3788,57 @@ def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["eventIds"], writes=True)
 def _add_events_to_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("case-set membership")
-    ids = _ids(args, "eventIds")
-    if not ids:
-        raise ToolError("eventIds is empty")
+    _require_case("case-set membership", ctx)
+    ids = _ids_or_refuse(args, "eventIds")
     _check_citations(ids, "these events into the case set")
     store = _store()
     labels = [_s(l, 60) for l in (args.get("labels") or []) if str(l).strip()][:8] or ["ai"]
     if "ai" not in labels:
         labels = labels + ["ai"]     # provenance: the label survives in case.json
     note = _prose(args.get("note"), 600)
-    entries = store.add_many_to_case(ids, labels, note or None)
-    added = [e.eventId for e in entries]
+    # An event already on the timeline keeps its labels and its note: somebody wrote them. This call
+    # adds to them, and annotate_case_events is the one that replaces.
+    with store.lock:
+        curated = {i: store.case_set[i].model_dump() for i in ids if i in store.case_set}
+    added = [x.eventId for x in store.add_many_to_case([i for i in ids if i not in curated], labels, note or None)]
+    touched = []
+    for i, was in curated.items():
+        more = [l for l in labels if l not in was["labels"] and l != "ai"]
+        if more or (note and not was["note"]):
+            now = store.add_to_case(i, was["labels"] + more, was["note"] or note)
+            if now is not None:
+                touched.append({"eventId": i, "before": _entry_words(was), "after": _entry_state(now)})
+    if not added and not touched:
+        return {"ok": True, "added": 0, "alreadyThere": list(curated), "unchanged": True}
     action = ctx.record("add_events_to_case", f"added {len(added)} event(s) to the case set",
-                        {"kind": "case_set", "eventIds": added})
-    return {"ok": True, "added": len(added), "eventIds": added, "labels": labels, "action": action}
+                        {"kind": "case_set", "eventIds": added, "entries": touched,
+                         "after": {i: _entry_state(store.case_set[i]) for i in added if i in store.case_set}})
+    out = {"ok": True, "added": len(added), "eventIds": added, "labels": labels, "action": action}
+    if curated:
+        out["alreadyThere"] = list(curated)
+        out["note"] = ("events that were already in the case set kept their labels and note, with your new labels "
+                       "added. Use annotate_case_events to change what an entry says.")
+    return out
+
+
+def _entry_words(entry: dict[str, Any]) -> dict[str, Any]:
+    """The part of a case-set entry a person or the assistant writes."""
+    return {"labels": list(entry.get("labels") or []), "note": str(entry.get("note") or "")}
+
+
+def _entry_state(entry: Any) -> dict[str, Any]:
+    """What a write left behind, with the line it is anchored to: event ids move when a case is reloaded."""
+    return {**_entry_words(entry.model_dump()), "file": entry.file, "rawHash": entry.rawHash}
+
+
+def _case_entry(store: Any, eid: str, after: Any) -> Any:
+    """The case-set entry a run wrote as `eid`, wherever its id has moved to since, or None."""
+    line = (after.get("file"), after.get("rawHash")) if isinstance(after, dict) and after.get("rawHash") else None
+    with store.lock:
+        cur = store.case_set.get(eid)
+        if cur is not None and (line is None or (cur.file, cur.rawHash) == line):
+            return cur
+        return next((x for x in store.case_set.values() if (x.file, x.rawHash) == line), None) if line else None
 
 
 @tool("remove_events_from_case",
@@ -3588,16 +3847,31 @@ def _add_events_to_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]
       ["eventIds"], writes=True)
 def _remove_events_from_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("case-set membership")
-    ids = _ids(args, "eventIds")
-    if not ids:
-        raise ToolError("eventIds is empty")
+    _require_case("case-set membership", ctx)
+    ids = _ids_or_refuse(args, "eventIds")
     store = _store()
-    present = [i for i in ids if i in store.case_set]
+    with store.lock:
+        was = [store.case_set[i].model_dump() for i in ids if i in store.case_set]
+    present = [w["eventId"] for w in was]
+    if not present:
+        raise ToolError("none of those events is in the case set: " + ", ".join(ids[:10]))
     removed = store.remove_many_from_case(present)
     action = ctx.record("remove_events_from_case", f"removed {removed} event(s) from the case set",
-                        {"kind": "case_set_removed", "eventIds": present})
-    return {"ok": True, "removed": removed, "action": action}
+                        {"kind": "case_set_removed", "eventIds": present, "entries": was})
+    out = {"ok": True, "removed": removed, "action": action}
+    if len(present) < len(ids):
+        out["notInCase"] = [i for i in ids if i not in present]
+    return out
+
+
+def _ioc_kind(kind: Any, value: str) -> str:
+    """The kind to file an indicator under: an address is the version it is, whatever it was called."""
+    said = _s(kind, 60).strip().lower() or "other"
+    try:
+        version = ipaddress.ip_address(value.strip()).version
+    except ValueError:
+        return said
+    return f"ipv{version}" if said in ("ip", "ipv4", "ipv6", "address", "ip-address", "other") else said
 
 
 @tool("add_ioc",
@@ -3616,11 +3890,11 @@ def _remove_events_from_case(args: dict[str, Any], ctx: RunContext) -> dict[str,
 def _add_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _apply_citations, _ioc_id, _locate
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     value = _s(args.get("value"), 500).strip()
     if not value:
         raise ToolError("value is required")
-    kind = (_s(args.get("kind"), 60).strip().lower() or "other")
+    kind = _ioc_kind(args.get("kind"), value)
     # WHY is required. An indicator with no note is a bare value on the case — reported as "not much
     # reference as to why those iocs were added" — and the analyst cannot act on, or stand behind, a
     # value nobody explained. Refused rather than accepted empty, so the model supplies it now.
@@ -3680,7 +3954,7 @@ def _add_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     from ..models import NoteRef
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     text = _prose(args.get("text"), 12000).strip()
     if not text:
         raise ToolError("text is required")
@@ -3702,7 +3976,8 @@ def _add_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     note = cases.add_note(store.case_id, text, refs, author=_ai_author(ctx))
     what = "the case summary note" if kind == "summary" else ("a finding note" + (f": {title}" if title else ""))
     action = ctx.record("add_note", f"wrote {what} ({len(cited)} citation(s))",
-                        {"kind": "note", "noteId": note.id, "caseId": store.case_id, "noteKind": kind})
+                        {"kind": "note", "noteId": note.id, "caseId": store.case_id, "noteKind": kind,
+                         "createdAt": note.createdAt})
     return {"ok": True, "noteId": note.id, "kind": kind, "author": note.author, "citedEventIds": cited,
             "action": action}
 
@@ -3800,7 +4075,7 @@ def _write_link(args: dict[str, Any], ctx: RunContext, gb: Any) -> dict[str, Any
       ["source", "target", "relation", "why"], writes=True)
 def _add_graph_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a graph link")
+    _require_case("a graph link", ctx)
     out = _write_link(args, ctx, _graph_or_none(ctx))
     action = ctx.record("add_graph_link",
                         f"linked {out['source']} -{out['relation']}-> {out['target']}",
@@ -3909,7 +4184,7 @@ def _event_link_spec(item: Any) -> Optional[dict[str, Any]]:
       [], writes=True)
 def _link_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("an event link")
+    _require_case("an event link", ctx)
     store = _store()
     raw = args.get("links")
     items = raw if isinstance(raw, list) else []
@@ -3962,7 +4237,7 @@ def _link_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       {"linkId": {"type": "string"}, "why": {"type": "string"}}, ["linkId"], writes=True)
 def _delete_event_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("an event link")
+    _require_case("an event link", ctx)
     lid = _s(args.get("linkId"), 80).strip()
     before = _store().delete_event_link(lid)
     if before is None:
@@ -4002,7 +4277,7 @@ def _build_case_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     model can fix that one instead of re-sending the set (which would then collide with itself).
     """
     _budget(ctx)
-    _require_case("a graph")
+    _require_case("a graph", ctx)
     raw = args.get("links")
     if isinstance(raw, str):
         raw = [line for line in raw.splitlines() if line.strip()]
@@ -4054,15 +4329,18 @@ def _build_case_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 # validation, the save-time ReDoS screen, the RULES_STORE.rev bump the anomaly cache keys on, and
 # STORE.reapply_rule so the detections on the pool match the catalogue. There is deliberately NO tool for
 # `POST /api/rules/clear` or restore-defaults: wiping the built-in catalogue is not an investigative act.
-def _rule_input(args: dict[str, Any], base: Optional[Any] = None) -> Any:
+def _rule_input(args: dict[str, Any], base: Optional[Any] = None, created_by: str = "ai") -> Any:
     """Build the SAME RuleInput the rules screen posts. `base` supplies the values the caller omitted."""
     from ..models import RuleFlags, RuleInput, RuleThreshold
     b = base
     conds = args.get("conditions")
-    if conds is None and b is not None:
+    # A rule matches by a regex OR by conditions, and conditions win: a new pattern replaces them, or
+    # the rule would go on matching what it matched before and report the change as made.
+    to_regex = conds is None and bool(_s(args.get("pattern")).strip())
+    if conds is None and b is not None and not to_regex:
         conds = [c.model_dump() for c in (b.conditions or [])] or None
     th = args.get("threshold")
-    if th is None and b is not None and b.threshold is not None:
+    if th is None and b is not None and b.threshold is not None and not to_regex:
         th = b.threshold.model_dump()
     sev = _s(args.get("sev"), 20).strip().lower() or (b.sev if b else "medium")
     if sev not in ("critical", "high", "medium", "low", "info"):
@@ -4078,7 +4356,8 @@ def _rule_input(args: dict[str, Any], base: Optional[Any] = None) -> Any:
             sev=sev,  # type: ignore[arg-type]
             enabled=bool(args.get("enabled", b.enabled if b else True)),
             kind="conditions" if conds else "regex",
-            pattern=(_s(args.get("pattern"), 2000) if args.get("pattern") is not None
+            # never cut: a shortened pattern usually still compiles, and matches something else
+            pattern=(str(args.get("pattern")) if args.get("pattern") is not None
                      else (b.pattern if b else "")),
             field=_s(args.get("field"), 60).strip() or (b.field if b else "any") or "any",
             flags=RuleFlags(**flags) if isinstance(flags, dict) else None,
@@ -4089,7 +4368,7 @@ def _rule_input(args: dict[str, Any], base: Optional[Any] = None) -> Any:
             threshold=RuleThreshold(**th) if isinstance(th, dict) else None,
             tags=[_s(t, 40) for t in (args.get("tags") or (list(b.tags) if b else []))][:8],
             # provenance, exactly like IOC.addedBy='ai' and note author "AI assistant (<model>)"
-            createdBy="ai")
+            createdBy=created_by)  # type: ignore[arg-type]
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001 — a pydantic complaint must reach the model as a tool error
@@ -4105,7 +4384,7 @@ def _rule_snapshot(r: Any) -> dict[str, Any]:
             "conditions": [c.model_dump() for c in (r.conditions or [])] or None,
             "combinator": r.combinator,
             "threshold": r.threshold.model_dump() if r.threshold else None,
-            "tags": list(r.tags),
+            "tags": list(r.tags), "createdBy": r.createdBy,
             "params": {p.key: p.value for p in (r.params or []) if p.value != p.default}}
 
 
@@ -4117,21 +4396,26 @@ def _rule_row(r: Any) -> dict[str, Any]:
                         "default": p.default} for p in (r.params or [])]}
 
 
-def _reapply(rule_id: str) -> dict[str, Any]:
-    """Re-run one rule over the pool and SAY WHAT IT COST.
+def _save_rule(rejected: str, fn: Callable[..., Any], **kw: Any) -> tuple[Any, dict[str, Any]]:
+    """Call one rules route and SAY WHAT IT COST: (its answer, {hits, reapplyMs, poolEvents}).
 
-    Re-running detections is O(pool) — about ten seconds at 1.2 M events, and a built-in change re-runs
-    the whole built-in pass because the windowed rules depend on each other. It happens on a worker
-    thread (investigator runs every handler through asyncio.to_thread) so the API stays responsive, but
-    the run pays for it in wall clock, so the cost goes back to the model and into the transcript.
+    The route saves the rule AND re-runs it over the pool — about ten seconds at 1.2 M events, and a
+    built-in change re-runs the whole built-in pass because the windowed rules depend on each other.
+    Running it again here would double that. The run pays for it in wall clock, so the cost goes back
+    to the model and into the transcript.
     """
-    from ..store import STORE
-    t0 = datetime.now(UTC)
-    hits = STORE.reapply_rule(rule_id)
-    ms = int((datetime.now(UTC) - t0).total_seconds() * 1000)
-    with STORE.lock:
-        pool = len(STORE.events)
-    return {"hits": hits, "reapplyMs": ms, "poolEvents": pool}
+    from fastapi import HTTPException
+    t0 = time.perf_counter()
+    try:
+        r = call_route(fn, **kw)
+    except HTTPException as exc:
+        raise ToolError(f"{rejected}: {exc.detail}")
+    out = {"hits": int(getattr(r, "hits", 0) or 0), "reapplyMs": int((time.perf_counter() - t0) * 1000),
+           "poolEvents": len(_store().events)}
+    if getattr(r, "mechanism", "") == "graph":
+        out["hits"] = None
+        out["hitsNote"] = "this rule reads the entity graph and tags no event: list_graph_findings shows what it finds"
+    return r, out
 
 
 def _get_rule(rule_id: str) -> Any:
@@ -4191,22 +4475,16 @@ def _list_detection_rules(args: dict[str, Any], ctx: RunContext) -> dict[str, An
        "enabled": {"type": "boolean"}},
       ["name"], writes=True)
 def _create_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..routers.rules import create_rule
     _budget(ctx)
     if not _s(args.get("name"), 120).strip():
         raise ToolError("a rule needs a name")
     if not _s(args.get("pattern"), 2000).strip() and not (args.get("conditions") or []):
         raise ToolError("a custom rule needs either a `pattern` (regex) or at least one entry in `conditions`")
-    body = _rule_input(args)
-    try:
-        r = call_route(create_rule, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the rule was rejected: {exc.detail}")
-    cost = _reapply(r.id)
+    r, cost = _save_rule("the rule was rejected", create_rule, body=_rule_input(args))
     action = ctx.record("create_detection_rule",
                         f"created detection rule {r.id} '{r.name}' ({cost['hits']} hit(s), {cost['reapplyMs']} ms)",
-                        {"kind": "rule_created", "ruleId": r.id})
+                        {"kind": "rule_created", "ruleId": r.id, "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4255,9 +4533,8 @@ def _list_exclusions(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "note": {"type": "string", "description": "why this is benign"}},
       ["name", "conditions"], writes=True)
 def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
+    from ..exclusions import EXCLUSIONS, ExclusionError
     from ..models import ExclusionInput, RuleCondition
-    from ..routers.exclusions import create_exclusion
     _budget(ctx)
     rows = args.get("conditions") or []
     if not isinstance(rows, list) or not rows:
@@ -4265,7 +4542,7 @@ def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                         "switch the whole catalogue off")
     try:
         conds = [RuleCondition(field=_s(c.get("field"), 120), op=_s(c.get("op"), 30) or "contains",
-                               value=_s(c.get("value"), 2000)) for c in rows if isinstance(c, dict)]
+                               value=str(c.get("value") or "")) for c in rows if isinstance(c, dict)]
     except Exception as exc:  # noqa: BLE001
         raise ToolError(f"those conditions are not valid: {exc}")
     body = ExclusionInput(name=_s(args.get("name"), 120), conditions=conds,
@@ -4273,9 +4550,10 @@ def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                           ruleIds=[_s(r, 60) for r in (args.get("ruleIds") or []) if _s(r, 60)],
                           note=_s(args.get("note"), 2000), enabled=True)
     try:
-        ex = call_route(create_exclusion, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the exclusion was rejected: {exc.detail}")
+        ex = EXCLUSIONS.create(body, created_by="ai")      # what the route does, with the author named
+    except ExclusionError as exc:
+        raise ToolError(f"the exclusion was rejected: {exc}")
+    _store().reapply_all_rules()
     action = ctx.record("add_exclusion",
                         f"added exclusion {ex.id} '{ex.name}' ({'every rule' if not ex.ruleIds else str(len(ex.ruleIds)) + ' rule(s)'})",
                         {"kind": "exclusion_added", "exclusionId": ex.id})
@@ -4371,7 +4649,7 @@ def _preview_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, 
 def _list_graph_findings(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import graph_findings
     scope = "case" if _s(args.get("scope"), 8).strip().lower() == "case" else "all"
-    limit = max(1, min(100, int(args.get("limit") or 20)))
+    limit = _int(args, "limit", 20, 1, 100)
     want = {x.strip().lower() for x in _s(args.get("sev"), 80).split(",") if x.strip()}
     # The graph is the expensive part and it may still be building. _await_derived is the same bounded
     # wait every other graph tool takes: it ends, and it refuses with what is still building rather than
@@ -4421,7 +4699,6 @@ def _list_graph_findings(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
        "enabled": {"type": "boolean"}},
       ["ruleId"], writes=True)
 def _update_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..routers.rules import update_rule
     _budget(ctx)
     rid = _s(args.get("ruleId"), 60).strip()
@@ -4430,15 +4707,11 @@ def _update_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, A
         raise ToolError(f"{rid} is a built-in rule: its matching shape is code. Change what it compares "
                         "against with set_builtin_rule_params, or switch it off with set_detection_rule_enabled.")
     before = _rule_snapshot(cur)
-    body = _rule_input(args, cur)
-    try:
-        r = call_route(update_rule, rule_id=rid, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the change was rejected: {exc.detail}")
-    cost = _reapply(rid)
+    r, cost = _save_rule("the change was rejected", update_rule, rule_id=rid,
+                         body=_rule_input(args, cur, cur.createdBy or "user"))
     action = ctx.record("update_detection_rule",
                         f"updated rule {rid} '{r.name}' ({cost['hits']} hit(s), {cost['reapplyMs']} ms)",
-                        {"kind": "rule_updated", "ruleId": rid, "before": before})
+                        {"kind": "rule_updated", "ruleId": rid, "before": before, "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4456,8 +4729,7 @@ def _set_rule_enabled(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     want = bool(args.get("enabled"))
     if cur.enabled == want:
         return {"ok": True, "unchanged": True, "rule": _rule_row(cur)}
-    r = call_route(toggle_rule, rule_id=rid)
-    cost = _reapply(rid)
+    r, cost = _save_rule("the rule could not be switched", toggle_rule, rule_id=rid)
     action = ctx.record("set_detection_rule_enabled",
                         f"{'enabled' if want else 'disabled'} rule {rid} '{r.name}'",
                         {"kind": "rule_enabled", "ruleId": rid, "before": cur.enabled})
@@ -4476,7 +4748,6 @@ def _set_rule_enabled(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "description": {"type": "string", "description": "analyst-facing prose only; it changes nothing about what fires"}},
       ["ruleId", "params"], writes=True)
 def _set_builtin_rule_params(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..models import RuleInput
     from ..routers.rules import update_rule
     _budget(ctx)
@@ -4493,21 +4764,25 @@ def _set_builtin_rule_params(args: dict[str, Any], ctx: RunContext) -> dict[str,
         raise ToolError(f"{rid} has no parameter(s) {', '.join(sorted(unknown))}. Its parameters are: "
                         f"{', '.join(sorted(known)) or '(none)'}.")
     before = _rule_snapshot(cur)
+    # Saving replaces every override of the rule, so what is already tuned goes back in beside the
+    # change: naming one parameter must not put the others back to their shipped values.
+    tuned = {k: ",".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v) for k, v in params.items()}
+    if tuned:
+        tuned = {**before["params"], **tuned}
     sev = _s(args.get("sev"), 20).strip().lower() or cur.sev
     body = RuleInput(name=cur.name, description=(_s(args.get("description"), 1000)
                                                  if args.get("description") is not None else cur.description),
                      sev=sev,  # type: ignore[arg-type]
                      enabled=cur.enabled, kind="builtin", tags=list(cur.tags), createdBy="ai",
-                     params={k: str(v) for k, v in params.items()})
-    try:
-        r = call_route(update_rule, rule_id=rid, body=body)
-    except HTTPException as exc:
-        # detect.parse_param said no — the model gets the reason, and the rule keeps running as it was
-        raise ToolError(f"that parameter value was rejected and NOTHING changed: {exc.detail}")
-    cost = _reapply(rid)
+                     params=tuned)
+    # when detect.parse_param says no, the model gets the reason and the rule keeps running as it was
+    r, cost = _save_rule("that parameter value was rejected and NOTHING changed", update_rule,
+                         rule_id=rid, body=body)
     changed = ", ".join(f"{k}={v}" for k, v in params.items()) or "shipped defaults"
-    action = ctx.record("set_builtin_rule_params", f"retuned {rid} ({changed}) — {cost['hits']} hit(s)",
-                        {"kind": "rule_builtin_params", "ruleId": rid, "before": before})
+    hits = "" if cost["hits"] is None else f" — {cost['hits']} hit(s)"
+    action = ctx.record("set_builtin_rule_params", f"retuned {rid} ({changed}){hits}",
+                        {"kind": "rule_builtin_params", "ruleId": rid, "before": before,
+                         "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4524,8 +4799,7 @@ def _delete_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, A
         raise ToolError(f"{rid} is a built-in rule and must not be deleted. Use "
                         "set_detection_rule_enabled(enabled=false) if it is too noisy.")
     before = _rule_snapshot(cur)
-    call_route(delete_rule, rule_id=rid)
-    cost = _reapply(rid)
+    _r, cost = _save_rule("the rule could not be deleted", delete_rule, rule_id=rid)
     action = ctx.record("delete_detection_rule", f"deleted custom rule {rid} '{cur.name}'",
                         {"kind": "rule_deleted", "before": before})
     return {"ok": True, "ruleId": rid, **cost, "action": action}
@@ -4657,24 +4931,22 @@ CHART_HELP = (
       ["title"], writes=True)
 def _create_chart(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a chart")
+    _require_case("a chart", ctx)
     from .. import charts as chart_build
     store = _store()
-    qs = [_s(q, 2000) for q in (args.get("queries") or [])]
-    # `validate_query` RAISES the correction and returns the cleaned query — a malformed query must
+    # `_query` RAISES the correction and returns the cleaned query — a malformed query must
     # never reach the chart, because the DSL is forgiving and a broken one parses to "matches
     # nothing", which as a line graph is a flat line an analyst reads as a fact about the evidence.
-    for q in qs:
-        validate_query(q)
+    qs = [_query({"query": q}) for q in (args.get("queries") or [])]
+    frm, to = _window(args)
     try:
         chart = chart_build.build(
             store, title=_s(args.get("title"), 200), kind=_s(args.get("kind"), 20) or "line",
             mode=_s(args.get("mode"), 20) or "time", queries=qs,
             labels=[_s(x, 60) for x in (args.get("labels") or [])],
             group_by=_s(args.get("groupBy"), 80), bucket=_s(args.get("bucket"), 20) or "auto",
-            points=_int(args, "points", 60, 8, 240), sources=_s(args.get("sources"), 400),
-            sev=_s(args.get("sev"), 80), frm=_s(args.get("from"), 40) or None,
-            to=_s(args.get("to"), 40) or None, scope=_scope(args), note=_prose(args.get("note"), 600),
+            points=_int(args, "points", 60, 8, 240), sources=_sources(args),
+            sev=_s(args.get("sev"), 80), frm=frm, to=to, scope=_scope(args), note=_prose(args.get("note"), 600),
             created_by=f"AI assistant ({ctx.model})" if getattr(ctx, "model", "") else "AI assistant",
             run_id=ctx.run_id)
     except ValueError as exc:
@@ -4730,7 +5002,7 @@ def _list_charts(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["chartId"], writes=True)
 def _delete_chart(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a chart")
+    _require_case("a chart", ctx)
     store = _store()
     cid = _s(args.get("chartId"), 40).strip()
     with store.lock:
@@ -4763,6 +5035,7 @@ def _activate_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         raise ToolError(f"no such case: {cid}. Existing cases: {', '.join(known) or 'none'}")
     previous = "" if store.pending else store.case_id
     if cid == previous:
+        ctx.case_id = cid
         return {"ok": True, "caseId": cid, "name": store.name, "unchanged": True}
     cases.activate(cid)
     store = _store()
@@ -4785,37 +5058,38 @@ def _activate_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _update_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs, _ioc_id
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     store = _store()
     iid = _s(args.get("iocId"), 300).strip()
     with store.lock:
         target = next((m for m in store.manual_iocs
                        if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
-        if target is None:
-            extracted = any(i.id == iid for i in _all_iocs("all"))
-            raise ToolError(
-                f"{iid} is an EXTRACTED indicator — it comes from the events and cannot be edited; "
-                f"correct the rule or add a manual indicator instead" if extracted else
-                f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
-        before = {"kind": target.get("kind"), "value": target.get("value"), "note": target.get("note", "")}
-        if args.get("value") is not None:
-            new_value = _s(args.get("value"), 500).strip()
-            if not new_value:
-                raise ToolError("value cannot be blanked — delete_ioc removes an indicator")
-            target["value"] = new_value
-        if args.get("kind") is not None:
-            new_kind = _s(args.get("kind"), 60).strip().lower()
-            if new_kind:
-                target["kind"] = new_kind
-        if args.get("note") is not None:
-            target["note"] = _prose(args.get("note"), 600)
-        new_id = _ioc_id(str(target.get("kind") or "other"), str(target.get("value") or ""))
-        target["editedBy"] = "ai"
-        target["editedAt"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        target["runId"] = ctx.run_id
+        if target is not None:
+            before = {"kind": target.get("kind"), "value": target.get("value"), "note": target.get("note", "")}
+            after = dict(before)
+            if args.get("value") is not None:
+                after["value"] = _s(args.get("value"), 500).strip()
+                if not after["value"]:
+                    raise ToolError("value cannot be blanked — delete_ioc removes an indicator")
+            after["kind"] = _ioc_kind(args.get("kind") or before["kind"], str(after["value"] or ""))
+            if args.get("note") is not None:
+                after["note"] = _prose(args.get("note"), 600)
+            new_id = _ioc_id(str(after["kind"] or "other"), str(after["value"] or ""))
+            if any(m is not target and _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == new_id
+                   for m in store.manual_iocs):
+                raise ToolError(f"{new_id} is already tracked on this case — delete_ioc this one if it is a duplicate")
+            target.update(after, editedBy="ai", editedAt=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          runId=ctx.run_id)
+    if target is None:
+        # outside the lock: building the extracted list reads the pool, and every request waits on that lock
+        extracted = any(i.id == iid for i in _all_iocs("all"))
+        raise ToolError(
+            f"{iid} is an EXTRACTED indicator — it comes from the events and cannot be edited; "
+            f"correct the rule or add a manual indicator instead" if extracted else
+            f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
     store.save_meta()
     action = ctx.record("update_ioc", f"edited indicator {iid} -> {new_id}",
-                        {"kind": "ioc_updated", "iocId": new_id, "before": before})
+                        {"kind": "ioc_updated", "iocId": new_id, "before": before, "after": after})
     return {"ok": True, "iocId": new_id, "previousId": iid,
             "kind": target["kind"], "value": target["value"], "note": target.get("note", ""),
             "action": action}
@@ -4831,20 +5105,21 @@ def _update_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _delete_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs, _ioc_id
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     store = _store()
     iid = _s(args.get("iocId"), 300).strip()
     with store.lock:
         target = next((m for m in store.manual_iocs
                        if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
-        if target is None:
-            extracted = any(i.id == iid for i in _all_iocs("all"))
-            raise ToolError(
-                f"{iid} is an EXTRACTED indicator: it is derived from the events and cannot be deleted. "
-                f"Disable or tune the detection rule that produces it instead." if extracted else
-                f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
-        snapshot = dict(target)
-        store.manual_iocs = [m for m in store.manual_iocs if m is not target]
+        if target is not None:
+            snapshot = dict(target)
+            store.manual_iocs = [m for m in store.manual_iocs if m is not target]
+    if target is None:
+        extracted = any(i.id == iid for i in _all_iocs("all"))      # reads the pool: not under the lock
+        raise ToolError(
+            f"{iid} is an EXTRACTED indicator: it is derived from the events and cannot be deleted. "
+            f"Disable or tune the detection rule that produces it instead." if extracted else
+            f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
     store.save_meta()
     action = ctx.record("delete_ioc", f"removed indicator {iid}"
                         + (f" ({_s(args.get('why'), 120)})" if args.get("why") else ""),
@@ -4865,7 +5140,7 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     from ..models import NoteRef
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     store = _store()
     nid = _s(args.get("noteId"), 60).strip()
     with store.lock:
@@ -4892,7 +5167,9 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     except KeyError:
         raise ToolError(f"no note with id {nid} on case {store.case_id}")
     action = ctx.record("update_note", f"edited case note {nid}",
-                        {"kind": "note_updated", "noteId": nid, "caseId": store.case_id, "before": before})
+                        {"kind": "note_updated", "noteId": nid, "caseId": store.case_id, "before": before,
+                         "createdAt": note.createdAt,
+                         "after": {"text": note.text, "refs": [r.model_dump() for r in note.refs]}})
     return {"ok": True, "noteId": note.id, "author": note.author, "updatedAt": note.updatedAt,
             "text": _s(note.text, 600), "action": action}
 
@@ -4906,7 +5183,7 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _delete_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     store = _store()
     nid = _s(args.get("noteId"), 60).strip()
     with store.lock:
@@ -4948,8 +5225,8 @@ def _annotate_one(store: Any, eid: str, labels_arg: Any, note_arg: Any) -> dict[
     entry = store.add_to_case(eid, labels, note)     # add_to_case is an upsert — same path the UI uses
     if entry is None:
         raise ToolError(f"{eid} is not an event in this workspace")
-    return {"eventId": eid, "before": before, "labels": list(entry.labels), "note": _s(entry.note, 400),
-            "unchanged": False}
+    return {"eventId": eid, "before": before, "after": _entry_state(entry),
+            "labels": list(entry.labels), "note": _s(entry.note, 400), "unchanged": False}
 
 
 @tool("annotate_case_event",
@@ -4965,14 +5242,15 @@ def _annotate_one(store: Any, eid: str, labels_arg: Any, note_arg: Any) -> dict[
       ["eventId"], writes=True)
 def _annotate_case_event(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case set")
+    _require_case("the case set", ctx)
     store = _store()
     eid = _s(args.get("eventId"), 60).strip()
     r = _annotate_one(store, eid, args.get("labels"), args.get("note"))
     if r["unchanged"]:
         return {"ok": True, "eventId": eid, "unchanged": True, "labels": r["labels"], "note": r["note"]}
     action = ctx.record("annotate_case_event", f"annotated {eid} ({', '.join(r['labels']) or 'no labels'})",
-                        {"kind": "case_set_annotated", "eventId": eid, "before": r["before"]})
+                        {"kind": "case_set_annotated", "eventId": eid, "before": r["before"],
+                         "after": r["after"]})
     return {"ok": True, "eventId": eid, "labels": r["labels"], "note": r["note"], "action": action}
 
 
@@ -4999,7 +5277,7 @@ def _annotate_case_event(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
       ["entries"], writes=True)
 def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case set")
+    _require_case("the case set", ctx)
     store = _store()
     entries = args.get("entries")
     if not isinstance(entries, list) or not entries:
@@ -5028,7 +5306,7 @@ def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, An
         if r["unchanged"]:
             unchanged.append(eid)
             continue
-        befores.append({"eventId": eid, "before": r["before"]})
+        befores.append({"eventId": eid, "before": r["before"], "after": r["after"]})
         applied.append({"eventId": eid, "labels": r["labels"], "note": r["note"]})
     out: dict[str, Any] = {"ok": True, "annotated": len(applied), "unchanged": unchanged,
                            "entries": applied}
@@ -5052,7 +5330,7 @@ def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, An
       ["linkId"], writes=True)
 def _delete_graph_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a graph link")
+    _require_case("a graph link", ctx)
     store = _store()
     lid = _s(args.get("linkId"), 400).strip()
     with store.lock:
@@ -5076,20 +5354,39 @@ def _restore_rule(before: dict[str, Any], rule_id: str = "") -> bool:
     from fastapi import HTTPException
     from ..routers.rules import create_rule, update_rule
     from ..rules import RULES_STORE
-    from ..store import STORE
     args = dict(before)
     args.pop("params", None)
-    body = _rule_input(args)
+    if args.get("conditions"):
+        args.pop("pattern", None)
     try:
+        body = _rule_input(args, None, str(args.pop("createdBy", "") or "ai"))
         if rule_id and RULES_STORE.get(rule_id) is not None:
             call_route(update_rule, rule_id=rule_id, body=body)
-            STORE.reapply_rule(rule_id)
         else:
-            r = call_route(create_rule, body=body)
-            STORE.reapply_rule(r.id)
+            call_route(create_rule, body=body)
     except (HTTPException, ToolError):
         return False
     return True
+
+
+def _put_back(current: dict[str, Any], undo: dict[str, Any]) -> dict[str, Any]:
+    """`current` with every field the run changed put back, except the ones changed again since.
+
+    A revert takes back what the assistant did. An edit the analyst made afterwards is theirs, so a
+    field that no longer holds what the run wrote is left alone. Records from before `after` was kept
+    cannot tell the two apart and are put back whole, as they always were.
+    """
+    before, after = dict(undo.get("before") or {}), undo.get("after")
+    if not isinstance(after, dict):
+        return {**current, **{k: v for k, v in before.items() if k in current}}
+    return {k: before[k] if k in before and v == after.get(k) else v for k, v in current.items()}
+
+
+def _rule_untouched(rid: str, undo: dict[str, Any]) -> bool:
+    """False when a rule was edited again after the run wrote it: reverting would lose that edit."""
+    from ..rules import RULES_STORE
+    cur, after = RULES_STORE.get(rid), undo.get("after")
+    return cur is None or not isinstance(after, dict) or _rule_snapshot(cur) == after
 
 
 def undo_action(action: dict[str, Any]) -> bool:
@@ -5103,6 +5400,8 @@ def undo_action(action: dict[str, Any]) -> bool:
     store = _store()
     undo = action.get("undo") or {}
     kind = str(undo.get("kind") or "")
+    if kind in _CASE_UNDO and undo.get("caseId") and (store.pending or undo["caseId"] != store.case_id):
+        return False        # it was written to another case, and reversing it here would edit this one
     if kind == "case":
         # Reverting a create_case: the case goes to the TRASH only while it is still empty — the
         # analyst may have kept working in it — and the case that was active before comes back.
@@ -5111,20 +5410,39 @@ def undo_action(action: dict[str, Any]) -> bool:
         try:
             if made and made in [c.id for c in cases.list_cases()]:
                 own_files = any(o == "case" for o in getattr(store, "source_origin", {}).values())
-                if made == store.case_id and not (store.case_set or store.notes or store.manual_iocs
-                                                  or store.graph_links or own_files):
+                was_active = made == store.case_id
+                if was_active and not (store.case_set or store.notes or store.manual_iocs or store.graph_links
+                                       or store.graph_nodes or store.event_links or store.charts or own_files):
                     cases.delete_case(made)
                     changed = True
-                if before and before in [c.id for c in cases.list_cases()] and store.case_id != before:
+                # only from the case this run opened: an analyst who has moved on stays where they are
+                if was_active and before and before in [c.id for c in cases.list_cases()] and store.case_id != before:
                     cases.activate(before)
                     changed = True
         except Exception:  # noqa: BLE001 — an undo that cannot complete reports False, never raises
             return changed
         return changed
     if kind == "case_set":
-        return store.remove_many_from_case(list(undo.get("eventIds") or [])) > 0
+        ids, after = list(undo.get("eventIds") or []), undo.get("after")
+        if isinstance(after, dict):       # an entry somebody has worked on since stays
+            now = [(x, after.get(i) or {}) for i in ids if (x := _case_entry(store, i, after.get(i))) is not None]
+            ids = [x.eventId for x, was in now if (x.labels, x.note) == (was.get("labels"), was.get("note"))]
+        changed = store.remove_many_from_case(ids) > 0
+        return _restore_entries(store, undo.get("entries")) or changed
     if kind == "case_set_removed":
-        return bool(store.add_many_to_case(list(undo.get("eventIds") or []), ["ai"], None))
+        from ..models import CaseSetEntry
+        rows = undo.get("entries")
+        if not isinstance(rows, list):
+            return bool(store.add_many_to_case(list(undo.get("eventIds") or []), ["ai"], None))
+        with store.lock:
+            back = [CaseSetEntry(**r) for r in rows
+                    if r.get("eventId") not in store.case_set and _case_entry(store, r.get("eventId"), r) is None]
+            for x in back:
+                store.case_set[x.eventId] = x
+            store.case_set_rev += 1
+        store._reanchor_case_set()        # the case may have been reloaded since, which moves its ids
+        store.save_meta()
+        return bool(back)
     if kind == "ioc":
         iid = str(undo.get("iocId") or "")
         from ..routers.iocs import _ioc_id
@@ -5137,6 +5455,8 @@ def undo_action(action: dict[str, Any]) -> bool:
         return removed > 0
     if kind == "note":
         try:
+            if _same_note(undo) is None:
+                return False
             cases.delete_note(str(undo.get("caseId") or store.case_id), str(undo.get("noteId") or ""))
             return True
         except KeyError:
@@ -5162,13 +5482,30 @@ def undo_action(action: dict[str, Any]) -> bool:
         from ..routers.rules import delete_rule
         from ..rules import RULES_STORE
         rid = str(undo.get("ruleId") or "")
-        if RULES_STORE.get(rid) is None or RULES_STORE.is_builtin(rid):
+        if RULES_STORE.get(rid) is None or RULES_STORE.is_builtin(rid) or not _rule_untouched(rid, undo):
             return False
         call_route(delete_rule, rule_id=rid)
-        store.reapply_rule(rid)
         return True
     if kind in ("rule_updated", "rule_deleted"):
-        return _restore_rule(dict(undo.get("before") or {}), str(undo.get("ruleId") or ""))
+        rid = str(undo.get("ruleId") or "")
+        return _rule_untouched(rid, undo) and _restore_rule(dict(undo.get("before") or {}), rid)
+    if kind == "exclusion_added":
+        from ..exclusions import EXCLUSIONS
+        if not EXCLUSIONS.delete(str(undo.get("exclusionId") or "")):
+            return False
+        store.reapply_all_rules()
+        return True
+    if kind == "exclusion_deleted":
+        from ..exclusions import EXCLUSIONS, ExclusionError
+        from ..models import ExclusionInput
+        before = dict(undo.get("before") or {})
+        try:
+            EXCLUSIONS.create(ExclusionInput(**{k: before[k] for k in ExclusionInput.model_fields if k in before}),
+                              created_by=str(before.get("createdBy") or "user"))
+        except (ExclusionError, ValueError):
+            return False
+        store.reapply_all_rules()
+        return True
     if kind == "rule_enabled":
         from ..routers.rules import toggle_rule
         from ..rules import RULES_STORE
@@ -5177,7 +5514,6 @@ def undo_action(action: dict[str, Any]) -> bool:
         if cur is None or cur.enabled == bool(undo.get("before")):
             return False
         call_route(toggle_rule, rule_id=rid)
-        store.reapply_rule(rid)
         return True
     if kind == "rule_builtin_params":
         from ..models import RuleInput
@@ -5185,26 +5521,23 @@ def undo_action(action: dict[str, Any]) -> bool:
         from ..rules import RULES_STORE
         rid = str(undo.get("ruleId") or "")
         before = dict(undo.get("before") or {})
-        if not RULES_STORE.is_builtin(rid):
+        if not RULES_STORE.is_builtin(rid) or not _rule_untouched(rid, undo):
             return False
         call_route(update_rule, rule_id=rid,
                    body=RuleInput(name=str(before.get("name") or ""), description=str(before.get("description") or ""),
                                   sev=before.get("sev") or "medium", enabled=bool(before.get("enabled", True)),
                                   kind="builtin", tags=list(before.get("tags") or []), createdBy="ai",
                                   params={k: str(v) for k, v in (before.get("params") or {}).items()}))
-        store.reapply_rule(rid)
         return True
     if kind == "ioc_updated":
         from ..routers.iocs import _ioc_id
-        iid, before = str(undo.get("iocId") or ""), dict(undo.get("before") or {})
+        iid = str(undo.get("iocId") or "")
         with store.lock:
             target = next((m for m in store.manual_iocs
                            if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
             if target is None:
                 return False
-            target["kind"] = before.get("kind") or target.get("kind")
-            target["value"] = before.get("value") or target.get("value")
-            target["note"] = before.get("note", "")
+            target.update(_put_back({k: target.get(k) or "" for k in ("kind", "value", "note")}, undo))
         store.save_meta()
         return True
     if kind == "ioc_deleted":
@@ -5222,10 +5555,13 @@ def undo_action(action: dict[str, Any]) -> bool:
         return True
     if kind == "note_updated":
         from ..models import NoteRef
-        before = dict(undo.get("before") or {})
         try:
+            now = _same_note(undo)
+            if now is None:
+                return False
+            to = _put_back({"text": now.text, "refs": [r.model_dump() for r in now.refs]}, undo)
             cases.update_note(str(undo.get("caseId") or store.case_id), str(undo.get("noteId") or ""),
-                              before.get("text"), [NoteRef(**r) for r in (before.get("refs") or [])])
+                              to["text"], [NoteRef(**r) for r in to["refs"]])
             return True
         except (KeyError, TypeError, ValueError):
             return False
@@ -5240,23 +5576,10 @@ def undo_action(action: dict[str, Any]) -> bool:
         except (KeyError, TypeError, ValueError):
             return False
     if kind == "case_set_annotated":
-        before = dict(undo.get("before") or {})
-        eid = str(undo.get("eventId") or "")
-        if eid not in store.case_set:
-            return False
-        return store.add_to_case(eid, list(before.get("labels") or []), str(before.get("note") or "")) is not None
+        return _restore_entries(store, [undo])
     if kind == "case_set_annotated_many":
         # One batch write is one undo: every entry goes back to the labels and note it carried before.
-        # An entry the analyst has since removed from the case set is skipped, not resurrected.
-        changed = False
-        for ent in (undo.get("entries") or []):
-            eid = str((ent or {}).get("eventId") or "")
-            before = dict((ent or {}).get("before") or {})
-            if not eid or eid not in store.case_set:
-                continue
-            if store.add_to_case(eid, list(before.get("labels") or []), str(before.get("note") or "")) is not None:
-                changed = True
-        return changed
+        return _restore_entries(store, undo.get("entries"))
     if kind == "event_link":
         # The links go, and so do the case-set entries the write added for them — while they are still
         # the bare entries it made (no labels, no note): an entry the analyst has since annotated stays.
@@ -5314,24 +5637,73 @@ def undo_action(action: dict[str, Any]) -> bool:
         except (KeyError, ValueError):
             return False
     if kind == "case_meta":
-        before = undo.get("before") or {}
-        store.name = str(before.get("name") or store.name)
-        store.summary = str(before.get("summary") or "")
+        to = _put_back({"name": store.name, "summary": getattr(store, "summary", "")}, undo)
+        store.name, store.summary = str(to["name"] or store.name), str(to["summary"] or "")
         store.save_meta()
         return True
-    # a created CASE is deliberately not undone: deleting a case is not something the agent path may do
     return False
 
 
+def _restore_entries(store: Any, entries: Any) -> bool:
+    """Case-set entries back to the words they carried before the run. One removed since stays removed."""
+    changed = False
+    for ent in entries or []:
+        cur = _case_entry(store, str((ent or {}).get("eventId") or ""), (ent or {}).get("after"))
+        if cur is None:
+            continue
+        now = _entry_words(cur.model_dump())
+        to = _put_back(now, ent)
+        if to != now and store.add_to_case(cur.eventId, to["labels"], to["note"]) is not None:
+            changed = True
+    return changed
+
+
+def _same_note(undo: dict[str, Any]) -> Any:
+    """The note a run wrote, or None. Note ids are reused, so the id alone can name somebody else's note."""
+    from .. import cases
+    store = _store()
+    note = next((n for n in cases.list_notes(str(undo.get("caseId") or store.case_id))
+                 if n.id == str(undo.get("noteId") or "")), None)
+    if note is None or (undo.get("createdAt") and note.createdAt != undo["createdAt"]):
+        return None
+    if undo.get("kind") == "note" and not note.author.startswith("AI assistant"):
+        return None
+    return note
+
+
+def undo_blocked_by(actions: list[dict[str, Any]], run_case: str = "") -> str:
+    """The case that has to be active before these writes can be taken back, or "" when none is missing.
+
+    Walked newest first, the way they are reversed: undoing a create_case or an activate_case changes
+    which case is active for the ones before it.
+    """
+    from .. import cases
+    store = _store()
+    active = start = "" if store.pending else store.case_id
+    existing = {c.id for c in cases.list_cases()}
+    for a in reversed(actions):
+        undo = a.get("undo") or {}
+        kind, cid = str(undo.get("kind") or ""), str(undo.get("caseId") or "")
+        if a.get("undone") or kind not in _CASE_UNDO | {"case"}:
+            continue
+        if kind in _CASE_UNDO:
+            if cid and cid != active and cid in existing:
+                return cid
+            if not cid and run_case and run_case != start and run_case in existing:
+                return run_case
+        if kind in ("case", "case_active") and cid == active and undo.get("before") in existing:
+            active = str(undo["before"])
+    return ""
+
+
 # ------------------------------------------------------------------ citations in prose
-# Event ids are "e<decimal>" (case sources) or "l<8 hex><hex>" (library sources) — see Store._append_events.
-_ID_RE = re.compile(r"\b(e\d{1,9}|l[0-9a-f]{9,20})\b")
-
-
 def unverified_citations(text: str) -> list[str]:
-    """Ids the model wrote in its answer that are not real events. Reported, not silently dropped."""
-    seen: list[str] = []
-    for m in _ID_RE.finditer(text or ""):
-        if m.group(1) not in seen:
-            seen.append(m.group(1))
-    return verify_event_ids(seen)[:20]
+    """Ids the model wrote in its answer that are not real events. Reported, not silently dropped.
+
+    Anything in backticks that looks like an id was meant as one. A bare word is only taken for an id
+    when it carries a digit, or "bed" and "fade" in a sentence would be reported as made-up evidence.
+    """
+    text = text or ""
+    seen = [m.group(1) for m in eventids.BACKTICKED.finditer(text)]
+    seen += [m.group(1) for m in eventids.BARE.finditer(text) if any(c.isdigit() for c in m.group(1))]
+    return verify_event_ids(list(dict.fromkeys(seen)))[:20]

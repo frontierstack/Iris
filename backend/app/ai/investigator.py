@@ -93,7 +93,7 @@ from .prompts import (CONTINUE_OUTPUT, RESET_NOTE, ARG_TOO_BIG, BUDGET_NOTICE, C
                       RECORD_NUDGE, RECORD_NUDGE_COUNT, RECORD_BEFORE_FINISH, UNRECORDED_TAIL, REPORT_NOW,
                       NARRATE_NUDGE, PARALLEL_NUDGE, PARALLEL_NUDGE_SOLO, SUMMARY_CHECK, WRAP_UP, delegation_block,
                       investigator_user_prompt)
-from .tools import (REGISTRY, ROW_TOOLS, RunContext, ToolError, _s, refit_rows, set_result_room,
+from .tools import (REGISTRY, ROW_TOOLS, RunContext, ToolError, _s, fit_result, refit_rows, set_result_room,
                     tool_budget_seconds, tool_schemas, unverified_citations)
 
 DISABLED_MESSAGE = ("AI assistant is disabled — choose a provider and add an API key in Settings → AI "
@@ -725,7 +725,6 @@ def build_context(store: Any, fresh: bool = False) -> str:
                              "never rename or re-summarise the open case to fit this objective.")
         lines.append(f"Pool: {c.poolEventCount:,} events across {len(c.sources) + len(c.librarySources)} source(s)."
                      + (" A background load is still in progress — results may be incomplete." if c.poolLoading else ""))
-        raw_n = 0
         # The FIELD NAMES of each source, with an example value, so the first query can be a correct
         # field:value term instead of a discovery call or a guess that returns 0. A stride sample —
         # never a pool walk — and budgeted so a workspace of many sources does not bloat every request.
@@ -734,7 +733,8 @@ def build_context(store: Any, fresh: bool = False) -> str:
             catalog = field_catalog()
         except Exception:  # noqa: BLE001 — orientation must never sink the run
             catalog = None
-        listed = (list(c.sources) + list(c.librarySources))[:20]
+        every = list(c.sources) + list(c.librarySources)
+        listed = every[:20]
         # A few sources can show every field (a 26-column proxy export is ~700 characters); many share
         # the budget. source_profile / list_event_fields have the rest.
         per_src = 30 if len(listed) <= 4 else (14 if len(listed) <= 8 else (9 if len(listed) <= 12 else 6))
@@ -757,17 +757,18 @@ def build_context(store: Any, fresh: bool = False) -> str:
             # agent was answering scope questions over the interpreted subset and calling it the pool.
             state = str(getattr(s, "enrich", "") or "")
             tag = "" if state == "enriched" else f", RAW — not interpreted ({state or 'raw'})"
-            if state and state != "enriched":
-                raw_n += 1
             lines.append(f"- source {s.id} {s.file} ({s.parser}, {s.events:,} events{rng}{tag})")
             if catalog is not None and (not state or state == "enriched"):
                 txt = fields_txt.get(s.id, "")
                 if txt:
                     lines.append(f"    fields: {txt}")
                     shown_fields = True
+        if len(every) > len(listed):
+            lines.append(f"- and {len(every) - len(listed)} more source(s) not listed here: list_sources has them all.")
+        raw_n = sum(1 for s in every if str(getattr(s, "enrich", "") or "enriched") != "enriched")
         if raw_n:
             lines.append(
-                f"SCOPE WARNING: {raw_n} of these sources are RAW. Their lines ARE searchable and ARE in "
+                f"SCOPE WARNING: {raw_n} of the {len(every)} sources are RAW. Their lines ARE searchable and ARE in "
                 "the pool, but only by FREE TEXT — they carry no parsed fields and no extracted entities, "
                 "so entity:\"…\" and field:value silently skip them. For any question about totals, "
                 "coverage or 'which logs mention X', search the bare value as free text (or read "
@@ -881,7 +882,7 @@ def _finish_call(run_id: str, entry: dict[str, Any], result_chars: int) -> list[
     if entry["repairs"] and isinstance(payload, dict):
         # the model has to know what it actually sent, or it cannot re-send what was lost
         payload = {**payload, "argumentsRepaired": entry["repairs"]}
-    body = _clip(orjson.dumps(payload).decode(), result_chars)
+    body = _clip(orjson.dumps(fit_result(payload, result_chars)).decode(), result_chars)
     entry["body"] = body
     summary = _summarize(entry["name"], entry["ok"], entry["result"])
     HISTORY.tool_result(run_id, entry["id"], entry["ok"], summary, entry["took"])
@@ -1271,6 +1272,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                      # so `delegate_investigation`'s worker agents run on THIS run's provider
                      client=client)
     case_id, case_name = _case_tag(store)
+    ctx.case_id = case_id
     # A follow-up inherits the conversation, not the run: same thread, fresh budgets. Resolved BEFORE
     # `runs.start`, because the record it writes is what carries `threadId` for every later turn.
     prior_brief, thread_id, parent_id = "", "", ""
@@ -1368,7 +1370,7 @@ async def investigate(store: Any, objective: str, run_id: str,
         {"role": "system", "content": system_text
                                       + (delegation_block(subagents.max_agents(max_parallel)) if multi_agent else "")
                                       + run_budget(lim)},
-        {"role": "user", "content": investigator_user_prompt(asked, build_context(store, fresh=not continue_from),
+        {"role": "user", "content": investigator_user_prompt(asked, await asyncio.to_thread(build_context, store, fresh=not continue_from),
                                                               prior_brief)},
     ]
     started = time.monotonic()
@@ -1666,7 +1668,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                 else:
                     plan, why_not = await autodelegate.plan(
                         autodelegate.planner_client(client, pool), objective, messages,
-                        build_context(store, fresh=False), len(free) if free else width,
+                        await asyncio.to_thread(build_context, store, fresh=False), len(free) if free else width,
                         lambda: runs.stop_requested(run_id))
                 if plan:
                     auto_msg = autodelegate.assistant_turn(run_id, auto_attempts, plan)

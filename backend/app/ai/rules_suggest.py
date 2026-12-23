@@ -1,6 +1,7 @@
 """AI rule builder: natural-language description → draft regex Rule (heuristic fallback when AI is off/fails)."""
 from __future__ import annotations
 
+import asyncio
 import random
 import re
 from typing import Any, Optional
@@ -168,7 +169,8 @@ def _coerce(obj: dict[str, Any], prompt: str) -> tuple[str, str, str, str, str, 
 async def suggest_rule(prompt: str, examples: list[str], events: list[Event]) -> dict[str, Any]:
     """Return {rule, rationale, source}. Never raises: falls back to the heuristic draft (always HTTP 200)."""
     prompt = (prompt or "").strip()
-    fb_rule, fb_rationale = heuristic_rule(prompt, events)
+    # Counting hits runs the pattern over the whole pool, so it never happens on the event loop.
+    fb_rule, fb_rationale = await asyncio.to_thread(heuristic_rule, prompt, events)
     settings = get_settings()
     client = LLMClient.from_settings(settings.ai)
     if not client.configured:
@@ -178,7 +180,7 @@ async def suggest_rule(prompt: str, examples: list[str], events: list[Event]) ->
     lines = [l.rstrip("\r\n") for l in (examples or []) if isinstance(l, str) and l.strip()][:30]
     sampled = False
     if not lines:
-        lines = _sample_lines(events, prompt)
+        lines = await asyncio.to_thread(_sample_lines, events, prompt)
         sampled = True
     user = (
         f"Analyst description:\n{prompt}\n\n"
@@ -201,7 +203,8 @@ async def suggest_rule(prompt: str, examples: list[str], events: list[Event]) ->
         except Exception as exc:  # pragma: no cover - never 500 for a suggestion
             last_error = f"{type(exc).__name__}: {exc}"
             break
-        hits = _count_hits(events, pattern, field, RuleFlags(ignoreCase=ignore_case), source_filter)
+        hits = await asyncio.to_thread(_count_hits, events, pattern, field, RuleFlags(ignoreCase=ignore_case),
+                                       source_filter)
         rule = _draft(name, description, sev, pattern, field, ignore_case, source_filter, tags or ["ai"], "ai", hits)
         result = {"rule": rule, "rationale": (rationale or f"Suggested by {client.model}.")
                   + (f" ({hits} matching event{'s' if hits != 1 else ''} in the active case)" if hits is not None else ""), "source": "ai"}

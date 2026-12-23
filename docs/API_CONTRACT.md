@@ -1438,7 +1438,8 @@ interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPage
 - `POST /api/ai/investigate/{runId}/stop` → `{ok:boolean, runId}` — ask a live run to stop. Checked before every
    step and after every tool call, so a stop lands within one tool call. `ok:false` means there is no live run with
    that id (already finished, or never started). Pass your own `runId` on the request if you want to be able to stop
-   it before the first byte arrives. Closing the stream also ends the run.
+   it before the first byte arrives. A `runId` that already exists is a 409: starting over it would
+   replace that conversation and what Revert needs. Closing the stream also ends the run.
 - **Saved system prompts** (`app/ai/system_prompts.py`, `$IRIS_DATA_DIR/ai/system_prompts.json` — CONFIGURATION,
    kept by clear-all like rules.json). `SystemPrompt {id, name, text, createdAt, updatedAt}` — ADDITIONAL instructions
    for a kind of investigation, always appended to the built-in investigator prompt under an "ADDITIONAL INSTRUCTIONS"
@@ -1484,9 +1485,10 @@ interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPage
   action, never data — the SPA turns each event into a TanStack Query invalidation so the case screens refetch
   what they show (`hooks/useLiveWorkspace.ts`). No history: a subscriber sees what happens after it connects.
 - `POST /api/ai/runs/{id}/undo` → `{ok:true, undone:number, actions:AiAction[]}` — reverse every write of that run,
-   newest first. Idempotent; already-undone actions are skipped. Creating a CASE is deliberately not undone —
-   deleting a case is not an operation this path may perform. The `undone` flags are persisted, so a refresh does
-   not offer to revert the same change twice.
+   newest first. Idempotent; already-undone actions are skipped. What the analyst changed again since the run
+   wrote it is left as they left it. A CASE the run created is removed only while it is still empty. **409** when
+   the changes were made in a case that is not the active one: nothing is reversed, and `detail` names the case to
+   open first. The `undone` flags are persisted, so a refresh does not offer to revert the same change twice.
 
 ### Conversations — a follow-up continues, it does not start over
 The analyst's report: *"when asked for it to continue, it didn't even have context into all the work it had

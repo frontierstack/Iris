@@ -99,6 +99,20 @@ def _tool_descriptor(t: Any) -> dict[str, Any]:
     return d
 
 
+# Session id -> client name. Each call is its own request and only `initialize` names the client, so
+# without this every write from an editor was signed "MCP: unknown client".
+_SESSIONS: dict[str, str] = {}
+_SESSIONS_MAX = 256
+
+
+def _open_session(client: str) -> str:
+    sid = secrets.token_hex(16)
+    _SESSIONS[sid] = client
+    while len(_SESSIONS) > _SESSIONS_MAX:
+        _SESSIONS.pop(next(iter(_SESSIONS)), None)
+    return sid
+
+
 def _client_label(info: Any) -> str:
     if isinstance(info, dict):
         name = str(info.get("name") or "").strip()
@@ -152,6 +166,7 @@ def _handle(msg: dict[str, Any], allow_writes: bool, state: dict[str, Any]) -> O
     if method == "initialize":
         asked = str(params.get("protocolVersion") or "")
         state["client"] = _client_label(params.get("clientInfo"))
+        state["session"] = _open_session(state["client"])
         return _ok(rpc_id, {
             "protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else DEFAULT_PROTOCOL,
             "capabilities": {"tools": {"listChanged": False}},
@@ -237,7 +252,7 @@ async def mcp_endpoint(request: Request, authorization: Optional[str] = Header(N
     # request in the process — the same reason investigator.py uses to_thread.
     import anyio
 
-    state: dict[str, Any] = {"client": "unknown client"}
+    state: dict[str, Any] = {"client": _SESSIONS.get(request.headers.get("mcp-session-id") or "", "unknown client")}
 
     def run_batch() -> list[Any]:
         state["ctx"] = RunContext(run_id=f"mcp-{secrets.token_hex(4)}",
@@ -257,7 +272,8 @@ async def mcp_endpoint(request: Request, authorization: Optional[str] = Header(N
     if not replies:                      # notifications only
         return Response(status_code=202)
     body = replies if isinstance(msg, list) else replies[0]
-    return Response(content=orjson.dumps(body), media_type="application/json")
+    return Response(content=orjson.dumps(body), media_type="application/json",
+                    headers={"Mcp-Session-Id": state["session"]} if "session" in state else None)
 
 
 @router.get("")

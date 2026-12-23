@@ -9,6 +9,7 @@ POST /api/graph/links. `review_graph()` is an async generator of SSE-ready dicts
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, AsyncIterator, Optional
 
 import orjson
@@ -197,19 +198,20 @@ async def review_graph(store: Any, scope: str = "all", focus: Optional[str] = No
             yield {"type": "error", "message": DISABLED_MESSAGE}
             return
 
-        gb = store.graph_v2(scope if scope in ("all", "case") else "all")
+        # Off the event loop: the first call builds the graph, which takes minutes on a large pool.
+        gb = await asyncio.to_thread(store.graph_v2, scope if scope in ("all", "case") else "all")
         focus = (focus or "").strip() or None
         if focus and focus not in gb.nodes:
             yield {"type": "thinking", "text": f"focus node {focus} is not in the graph — reviewing the top of the whole graph instead"}
             focus = None
-        nodes, edges, _stats = gb.select(limit=NODE_LIMIT, focus=focus, hops=2 if focus else 1)
+        nodes, edges, _stats = await asyncio.to_thread(gb.select, limit=NODE_LIMIT, focus=focus, hops=2 if focus else 1)
         if not nodes:
             yield {"type": "error", "message": "the graph is empty — ingest sources (or add events to the case set) first"}
             return
         yield {"type": "thinking", "text": f"reading {len(nodes)} nodes / {len(edges)} edges"
                                             + (f" around {focus}" if focus else "")
                                             + f" ({len(gb.nodes):,} nodes / {len(gb.edges):,} edges in the {scope} graph)"}
-        events = _sample_events(gb, nodes)
+        events = await asyncio.to_thread(_sample_events, gb, nodes)
         yield {"type": "thinking", "text": f"sampling {len(events)} events around the highest-severity nodes"}
         known_links = [l for l in (getattr(store, "graph_links", None) or []) if isinstance(l, dict)]
         user = build_prompt(gb, nodes, edges, events, known_links, focus, question or "")
