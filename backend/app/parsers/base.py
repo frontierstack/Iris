@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Iterable, Iterator, Optional, Protocol, runtime_checkable
 
+from .. import resources
+
 
 @dataclass
 class ParsedEvent:
@@ -20,6 +22,9 @@ class ParsedEvent:
     user: str = ""
     sev: Optional[str] = None
     fields: dict[str, str] = field(default_factory=dict)
+    # A record with no time that is no continuation of the one before it (a row of another table). It stays
+    # without one; a log line without a time takes that of the line above.
+    undated: bool = False
 
 
 @runtime_checkable
@@ -86,6 +91,25 @@ def clean(s: object) -> str:
     if s is None:
         return ""
     return str(s).strip()
+
+
+def put_field(fields: dict[str, str], name: str, value: str) -> None:
+    """Adds a value under `name`, or `name_2` and so on where another value already has that name."""
+    if fields.setdefault(name, value) != value:
+        n = 2
+        while fields.setdefault(f"{name}_{n}", value) != value:
+            n += 1
+
+
+def memory_is_short() -> str:
+    """Why a parser should stop here, or ''. A process that runs out of memory is killed, not told.
+    `IRIS_MEMORY_FLOOR_MB=0` switches this off, as it does for text logs."""
+    from ..enrich import memory_floor_bytes      # enrich imports the parsers
+
+    free = resources.available_bytes()
+    if not free or free >= min(memory_floor_bytes(), 512 << 20):
+        return ""
+    return f"only {free / 1e6:,.0f} MB of memory is left"
 
 
 def flatten(obj: object, prefix: str = "", out: Optional[dict[str, str]] = None, depth: int = 0) -> dict[str, str]:

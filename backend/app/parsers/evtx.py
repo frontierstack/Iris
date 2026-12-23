@@ -17,7 +17,7 @@ from typing import Callable, Iterable, Iterator, Optional, Union
 from xml.sax.saxutils import escape
 
 from ..normalize import parse_ts
-from .base import BaseParser, ParsedEvent
+from .base import BaseParser, ParsedEvent, put_field
 
 EVENT_ID_MESSAGES: dict[int, str] = {
     1102: "The audit log was cleared",
@@ -348,14 +348,6 @@ class _Chunk:
 
 # ------------------------------------------------------------------------------------------- parser
 
-def _put(fields: dict[str, str], name: str, value: str) -> None:
-    """Adds a value, numbering the name if something else has it: <Data Name="Channel"> is not the channel."""
-    if fields.setdefault(name, value) != value:
-        n = 2
-        while fields.setdefault(f"{name}_{n}", value) != value:
-            n += 1
-
-
 class EvtxParser(BaseParser):
     name = "Windows EVTX"
     family = "windows.evtx"
@@ -477,11 +469,11 @@ class EvtxParser(BaseParser):
                         if not name:                     # classic events number their values, param1 first
                             unnamed += 1
                             name = f"param{unnamed}"
-                        _put(fields, name, value)
+                        put_field(fields, name, value)
                 elif text and tag not in ("EventData", "UserData") and len(el) == 0:
-                    _put(fields, tag, text)
+                    put_field(fields, tag, text)
         if rendered:
-            _put(fields, "Message", rendered)
+            put_field(fields, "Message", rendered)
         known = fields.get("Provider", "").lower() in _KNOWN_PROVIDERS or fields.get("Channel") == "Security"
         eid = int(event_id) if known and event_id.isdigit() else -1
         base = EVENT_ID_MESSAGES.get(eid) or rendered.partition("\n")[0].strip() or f"Event {event_id}"

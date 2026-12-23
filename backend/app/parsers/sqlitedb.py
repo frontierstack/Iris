@@ -4,8 +4,10 @@ Evidence databases (browser history, chat apps, EDR/agent caches, application lo
 read-only: the bytes are written to a temp file and opened through a `file:...?mode=ro&immutable=1` URI,
 so sqlite never creates a -wal/-shm sibling, never rolls a journal back and never mutates the evidence.
 
-Every user table is enumerated, timestamp-ish and message/host/user columns are discovered by name AND by
-value shape, and each row becomes one event with the table name in `fields["table"]`.
+Every row of every table becomes one event with the table name in `fields["table"]`. Views are left out:
+they hold no rows of their own. Which column is the time, and on which clock (Unix, Chrome, Apple, Windows,
+.NET), is worked out per column (`TableRoles`); a row that has no time says so and gets none. A damaged page
+costs the rows on it, and the event after the last row before it says how many were not read.
 
 READABILITY IS THE WHOLE POINT, and a normalised database defeats a naive row dump. Brave/Chrome history
 is the case that proved it: `visits` rows came out as `id=1 url=14 visit_time=13426745475080779
@@ -26,16 +28,18 @@ after a stdlib-adjacent name is a trap waiting to happen.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
+import itertools
 import os
 import re
 import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, NamedTuple, Optional, Union
 
 from ..normalize import parse_ts
-from .base import BaseParser, ParsedEvent, clean
+from .base import BaseParser, ParsedEvent, memory_is_short, put_field
 from .tabular import HOST_NAMES, MSG_NAMES, TS_NAMES, USER_NAMES, _norm
 
 UTC = timezone.utc
@@ -54,14 +58,15 @@ EXTENSIONS = (".sqlite", ".sqlite3", ".db", ".db3", ".sqlitedb", ".s3db")
 # claimed here and REFUSED with the sentence that says what to do instead.
 SIBLING_SUFFIXES = ("-wal", "-shm", "-journal")
 
-MAX_ROWS_PER_TABLE = 50_000
-MAX_TOTAL_ROWS = 250_000
-FETCH_SIZE = 500
-MAX_VALUE_LEN = 512
-MAX_BLOB_PREVIEW = 96
+# Rows read of one table and of the whole file. 0 = all of them. A cap that is hit is an event that says so.
+MAX_ROWS_PER_TABLE = 0
+MAX_TOTAL_ROWS = 0
+MEMORY_CHECK_EVERY = 50_000
 SAMPLE_ROWS = 60           # rows sampled per table when guessing column roles
+MAX_BLOB_WORDS = 64 * 1024  # blobs up to this size are searched for words (a message, a path)
 MAX_REF_CACHE = 200_000    # resolved foreign keys held in memory (a bounded dict, not a leak)
-MAX_LABEL_LEN = 200
+MAX_LABEL_LEN = 2000
+MAX_MSG_LEN = 300
 MSG_PARTS = 8              # informative columns folded into one event message
 
 # Columns worth showing as the label of a REFERENCED row, best first. `url` beats `title` because an
@@ -112,11 +117,6 @@ ENUM_DECODERS: dict[tuple[str, str], Any] = {
                                                     9: "reload"}.get(int(v), "") if str(v).lstrip("-").isdigit() else "",
 }
 
-_MIN_YEAR = datetime(1990, 1, 1, tzinfo=UTC)
-_MAX_YEAR = datetime(2100, 1, 1, tzinfo=UTC)
-_EPOCH_1601 = datetime(1601, 1, 1, tzinfo=UTC)
-_EPOCH_0001 = datetime(1, 1, 1, tzinfo=UTC)
-
 # The WAL caveat is a real evidence problem, not a nag: Iris opens the database `immutable=1`, which
 # tells sqlite to ignore any -wal. Rows committed to the WAL but not yet checkpointed into the main file
 # are therefore NOT read - on a live browser profile that is the most recent activity, which is usually
@@ -132,80 +132,126 @@ ENCRYPTED_HINT = (
 )
 
 
-# --------------------------------------------------------------------------- timestamp heuristics
-def ts_from_number(v: float) -> Optional[datetime]:
-    """Decode the numeric timestamp encodings that actually turn up in evidence databases."""
+# --------------------------------------------------------------------------- clocks
+class Clock(NamedTuple):
+    per_second: float      # units in a second
+    offset: float          # seconds from its zero to 1970
+    lo: float              # what the years 2000 to 2035 look like on it
+    hi: float
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _clock(per_second: float, offset: float, least: float = 0) -> Clock:
+    return Clock(per_second, offset, max((946_684_800 + offset) * per_second, least), (2_051_222_400 + offset) * per_second)
+
+
+# Every clock evidence databases keep time by. Their numbers for 2000 to 2035 hardly overlap, so the
+# values of a column say which one it uses; where two fit equally well the first listed wins.
+MILLIS, MICROS = _clock(1e3, 0), _clock(1e6, 0)
+WEBKIT = _clock(1e6, 11_644_473_600)                    # Chrome: microseconds since 1601
+CLOCKS = (_clock(1, 0), MILLIS, MICROS, _clock(1e9, 0), WEBKIT,
+          _clock(1e7, 11_644_473_600),                  # Windows FILETIME
+          _clock(1e7, 62_135_596_800),                  # .NET ticks
+          _clock(1, -978_307_200, 1e8),                 # Apple (Core Data, Safari): seconds since 2001
+          _clock(1e9, -978_307_200, 1e17),              # iMessage: the same in nanoseconds
+          _clock(1, 2_082_844_800),                     # old Mac: seconds since 1904
+          _clock(1 / 86_400, 2_440_587.5 * 86_400))     # Julian day
+
+# Says that a column is a time, that it is not, and that it is when something will end.
+_TIME_NAME = re.compile(r"time|date|stamp|creat|modif|access|visit|epoch|when|utc|start|finish|seen|sent|receiv|occur|changed"
+                        r"|(?:^|_)(?:ts|at|on|end|last)(?:_|$)|[a-z](?:At|On|Ts|TS)$", re.I)
+_NOT_TIME_NAME = re.compile(r"count|duration|zone|size|length|type|state|flag|offset|version|elapsed|taken|interval|bytes|phone"
+                            r"|(?:^|_)id$|[a-z](?:Id|ID)$", re.I)
+_EXPIRY_NAME = re.compile(r"expir|until|valid_?to|not_?after", re.I)
+# The start of a cell that is a date. `10.22.4.19` and `1.2.3` are not, whatever a date parser makes of them.
+_DATE_CELL = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.](?:\d{1,2}|[A-Za-z]{3})[-/.]\d{4}|[A-Z][a-z]{2,8},? +\d|\d{1,2} [A-Z][a-z]{2}")
+_NUMBER_CELL = re.compile(r"[-+]?\d+(?:\.\d+)?\Z")
+
+
+def _number(v: Any) -> Optional[float]:
+    if isinstance(v, (int, float)):
+        return v
+    return float(v) if isinstance(v, str) and _NUMBER_CELL.match(v) else None
+
+
+def clock_of(values: list[float]) -> Optional[Clock]:
+    """The clock on which most of these are a time between 2000 and 2035, if there is one."""
+    best, most = None, 0
+    for clock in CLOCKS:
+        hits = sum(clock.lo <= v < clock.hi for v in values)
+        if hits > most:
+            best, most = clock, hits
+    return best if most and most >= 0.6 * len(values) else None
+
+
+def ts_from_number(v: float, clock: Optional[Clock] = None) -> Optional[datetime]:
+    """The moment `v` stands for on `clock`, or on the clock that makes most sense of it alone."""
     try:
         n = float(v)
-    except (TypeError, ValueError):
+        clock = clock or clock_of([n])
+        when = _EPOCH + timedelta(seconds=n / clock.per_second - clock.offset) if clock else None
+    except (TypeError, ValueError, OverflowError):
         return None
-    if n <= 0:
-        return None
-    try:
-        if 2_400_000.0 <= n <= 2_600_000.0:                     # Julian day (sqlite's own julianday())
-            return datetime.fromtimestamp((n - 2_440_587.5) * 86400.0, UTC)
-        if 1e8 <= n < 4e9:                                      # unix seconds
-            return datetime.fromtimestamp(n, UTC)
-        if 1e11 <= n < 4e12:                                    # unix milliseconds
-            return datetime.fromtimestamp(n / 1e3, UTC)
-        if 1e14 <= n < 5e15:                                    # unix microseconds
-            return datetime.fromtimestamp(n / 1e6, UTC)
-        if 1.0e16 <= n < 2.0e16:                                # WebKit/Chrome: microseconds since 1601
-            return _EPOCH_1601 + timedelta(microseconds=n)
-        if 6.2e17 <= n < 6.7e17:                                # .NET ticks: 100 ns since year 1
-            return _EPOCH_0001 + timedelta(microseconds=n / 10.0)
-        if 1e17 <= n < 4e18:                                    # unix nanoseconds
-            return datetime.fromtimestamp(n / 1e9, UTC)
-    except (OverflowError, OSError, ValueError):
-        return None
-    return None
+    return when if when is not None and 1980 <= when.year <= 2100 else None
 
 
-def ts_from_value(v: Any) -> Optional[datetime]:
-    """Best-effort timestamp for one cell (number in any common epoch, or an ISO-ish string)."""
-    if v is None or isinstance(v, (bytes, bytearray, memoryview)):
+def ts_from_value(v: Any, clock: Optional[Clock] = None) -> Optional[datetime]:
+    """The time in one cell: a number on `clock`, or a written date."""
+    n = _number(v)
+    if n is not None:
+        return ts_from_number(n, clock) if n > 0 else None
+    if not isinstance(v, str) or not _DATE_CELL.match(v):
         return None
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        dt = ts_from_number(v)
-    else:
-        text = str(v).strip()
-        if not text:
-            return None
-        if re.fullmatch(r"[-+]?\d+(\.\d+)?", text):
-            dt = ts_from_number(float(text))
-        else:
-            dt = parse_ts(text)
+    dt = parse_ts(v)
     if dt is None:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    dt = dt.astimezone(UTC)
-    return dt if _MIN_YEAR <= dt <= _MAX_YEAR else None
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    return dt if 1980 <= dt.year <= 2100 else None
 
 
 # --------------------------------------------------------------------------- value rendering
+_WORDS = re.compile("[^\x00-\x1f\x7f-\x9f\ufffd]{10,}")
+
+
+def _text(b: bytes) -> str:
+    """A TEXT value. Old programs store their own code page in one: that is text too, not a blob."""
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        s = b.decode("utf-8", "replace")
+        return b.decode("cp1252", "replace") if s.replace("\ufffd", "").isascii() else s
+
+
+def _blob(b: bytes) -> str:
+    """Text stored as a blob reads as text; of any other, its size, its hash and the words in it."""
+    text = b.decode("utf-8", "replace") if len(b) <= MAX_BLOB_WORDS or b"\0" not in b[:4096] else "\ufffd"
+    if text and "\ufffd" not in text and not any(c < 32 and c not in (9, 10, 13) for c in b):
+        return text.strip()
+    words = _short(" | ".join(_WORDS.findall(text)), 1000)
+    return f"<blob {len(b)} bytes sha256:{hashlib.sha256(b).hexdigest()[:16]}>" + (f" {words}" if words else "")
+
+
+def _short(s: str, n: int) -> str:
+    return s if len(s) <= n else s[:n - 1] + "\u2026"
+
+
 def render(v: Any) -> str:
     """A safe, printable rendering of a cell. BLOBs never leak binary into the event text."""
+    if type(v) is str:
+        return v.strip()
     if v is None:
         return ""
-    if isinstance(v, (bytes, bytearray, memoryview)):
-        b = bytes(v)
-        digest = hashlib.sha256(b).hexdigest()[:16]
-        try:
-            text = b.decode("utf-8")
-        except UnicodeDecodeError:
-            text = ""
-        if text and text.isprintable():
-            return f"{text[:MAX_BLOB_PREVIEW]} <blob {len(b)} bytes sha256:{digest}>"
-        return f"<blob {len(b)} bytes sha256:{digest}>"
+    if isinstance(v, bytes):
+        return _blob(v)
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
-    if isinstance(v, datetime):
-        return v.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if v.tzinfo else v.strftime("%Y-%m-%dT%H:%M:%SZ")
-    s = clean(v)
-    return s[:MAX_VALUE_LEN]
+    return str(v)
+
+
+# `user_agent` is not a user, `event_type` not a message
+_OTHER_THING = re.compile(r"agent|type|count|state|status|version|flag|hash|size|bytes|port|key$")
 
 
 def _name_rank(col: str, names: tuple[str, ...]) -> int:
@@ -213,7 +259,7 @@ def _name_rank(col: str, names: tuple[str, ...]) -> int:
     n = _norm(col)
     if n in names:
         return 0
-    if any(cand in n for cand in names if len(cand) > 3):
+    if any(cand in n for cand in names if len(cand) > 3) and not _OTHER_THING.search(n):
         return 1
     return 2
 
@@ -241,9 +287,8 @@ class Resolver:
     unresolved id is honest, a wrong one is not.
     """
 
-    def __init__(self, conn: sqlite3.Connection, tables: list[str], decode: Any) -> None:
+    def __init__(self, conn: sqlite3.Connection, tables: list[str]) -> None:
         self.conn = conn
-        self.decode = decode
         self.by_lower = {t.lower(): t for t in tables}
         self.plans: dict[tuple[str, str], Optional[tuple[str, str, str, str]]] = {}
         self.cache: dict[tuple[str, int], str] = {}
@@ -258,13 +303,7 @@ class Resolver:
                 info = self.conn.execute(f"PRAGMA table_info({quoted})").fetchall()
             except sqlite3.DatabaseError:
                 info = []
-            out = []
-            for r in info:
-                name = self.decode(r[1])
-                ctype = self.decode(r[2])
-                out.append((name if isinstance(name, str) else str(name),
-                            (ctype if isinstance(ctype, str) else str(ctype or "")).upper(), int(r[5] or 0)))
-            self._cols[table] = out
+            self._cols[table] = [(str(r[1]), str(r[2] or "").upper(), int(r[5] or 0)) for r in info]
         return self._cols[table]
 
     def _declared(self, table: str) -> dict[str, tuple[str, str]]:
@@ -275,9 +314,8 @@ class Resolver:
             return {}
         out: dict[str, tuple[str, str]] = {}
         for r in rows:
-            ref_t, frm, to = self.decode(r[2]), self.decode(r[3]), self.decode(r[4])
-            if isinstance(ref_t, str) and isinstance(frm, str):
-                out[frm.lower()] = (ref_t, to if isinstance(to, str) and to else "")
+            if isinstance(r[2], str) and isinstance(r[3], str):
+                out[r[3].lower()] = (r[2], r[4] or "")
         return out
 
     @staticmethod
@@ -333,7 +371,11 @@ class Resolver:
             ref_table = self.by_lower.get(dec[0].lower(), "")
             ref_key = dec[1]
         if not ref_table:
-            for cand in self._candidates(column):
+            candidates = self._candidates(column)
+            if "_" in table:                # moz_historyvisits.place_id -> moz_places
+                family = table.lower().split("_", 1)[0] + "_"
+                candidates += [family + c for c in candidates]
+            for cand in candidates:
                 hit = self.by_lower.get(cand)
                 if hit and hit.lower() != table.lower():
                     ref_table = hit
@@ -350,11 +392,7 @@ class Resolver:
         return result
 
     # ---------------------------------------------------------------- lookup
-    def lookup(self, plan: tuple[str, str, str, str], value: Any) -> str:
-        try:
-            n = int(value)
-        except (TypeError, ValueError):
-            return ""
+    def lookup(self, plan: tuple[str, str, str, str], n: int) -> str:
         if n <= 0:                      # 0 / -1 are Chrome's "no reference", not row 0
             return ""
         ref_table, ref_key, label, second = plan
@@ -373,8 +411,8 @@ class Resolver:
             return ""
         text = ""
         if row:
-            main = render(self.decode(row[0]))[:MAX_LABEL_LEN]
-            extra = render(self.decode(row[1]))[:80] if second and len(row) > 1 else ""
+            main = _short(render(row[0]), MAX_LABEL_LEN)
+            extra = _short(render(row[1]), 200) if second and len(row) > 1 else ""
             if main and extra and extra != main:
                 text = f"{main} ({extra})"
             else:
@@ -389,7 +427,8 @@ class TableRoles:
 
     def __init__(self, columns: list[str], sample: list[tuple[Any, ...]]) -> None:
         self.columns = columns
-        self.ts = self._pick_ts(columns, sample)
+        self.times = self._pick_times(columns, sample)
+        self.ts = self.times[0][0] if self.times else None
         self.msg = _pick_by_name(columns, MSG_NAMES)
         self.host = _pick_by_name(columns, HOST_NAMES)
         self.user = _pick_by_name(columns, USER_NAMES)
@@ -397,19 +436,35 @@ class TableRoles:
             self.msg = self._widest_text(columns, sample)
 
     @staticmethod
-    def _pick_ts(columns: list[str], sample: list[tuple[Any, ...]]) -> Optional[int]:
-        candidates: list[tuple[int, int, int]] = []  # (name_rank, -hits, index)
+    def _pick_times(columns: list[str], sample: list[tuple[Any, ...]]) -> list[tuple[int, Optional[Clock]]]:
+        """The columns that hold a time, best first, and the clock each uses. A row is dated by the first
+        of them it fills. A size or an id in the right range is not a time: a plain number needs a name
+        that says so, unless it counts milliseconds or microseconds. When a thing expires is not when
+        it happened."""
+        found: list[tuple[int, float, int, Optional[Clock]]] = []
         for i, col in enumerate(columns):
-            vals = [row[i] for row in sample if i < len(row) and row[i] not in (None, "")]
-            if not vals:
+            if _EXPIRY_NAME.search(col):
                 continue
-            hits = sum(1 for v in vals[:SAMPLE_ROWS] if ts_from_value(v) is not None)
-            if hits and hits >= 0.6 * len(vals[:SAMPLE_ROWS]):
-                candidates.append((_name_rank(col, TS_NAMES), -hits, i))
-        if not candidates:
-            return None
-        candidates.sort()
-        return candidates[0][2]
+            named = 0 if _norm(col) in TS_NAMES else 1 if _TIME_NAME.search(col) else 2
+            if named and _NOT_TIME_NAME.search(col):
+                continue
+            vals = [row[i] for row in sample if row[i] not in (None, "", 0, "0", -1)]
+            numbers = [n for n in map(_number, vals) if n is not None]
+            clock = clock_of(numbers) if numbers else None
+            hits = sum(ts_from_value(v, clock) is not None for v in vals)
+            if not vals:
+                if named < 2:                    # nothing in the first rows: judged value by value
+                    found.append((named, 0, i, None))
+            elif hits >= 0.6 * len(vals) and (named < 2 or not numbers or clock in (MILLIS, MICROS, WEBKIT)):
+                found.append((named, -hits, i, clock))
+        return [(i, clock) for _, _, i, clock in sorted(found, key=lambda f: f[:3])]
+
+    def when(self, row: tuple[Any, ...]) -> tuple[Optional[datetime], Optional[int]]:
+        for i, clock in self.times:
+            ts = ts_from_value(row[i], clock)
+            if ts is not None:
+                return ts, i
+        return None, None
 
     @staticmethod
     def _widest_text(columns: list[str], sample: list[tuple[Any, ...]]) -> Optional[int]:
@@ -425,6 +480,13 @@ class TableRoles:
         return best
 
 
+@functools.lru_cache(maxsize=4096)
+def _column_kind(col: str) -> tuple[bool, bool, bool]:
+    """(it is noise, its number is worth showing, it is the id)"""
+    low = col.lower()
+    return low in NOISE_COLS or low.endswith("_guid"), any(k in low for k in NUMERIC_KEEP), low == "id"
+
+
 def _informative(col: str, text: str, resolved: bool) -> bool:
     """Is this cell worth putting in the one-line message?
 
@@ -434,16 +496,14 @@ def _informative(col: str, text: str, resolved: bool) -> bool:
     """
     if not text:
         return False
-    low = col.lower()
     if resolved:
         return True
-    if low in NOISE_COLS or low.endswith("_guid"):
+    noise, count, is_id = _column_kind(col)
+    if noise or text in ("0", "-1", "0.0"):
         return False
-    if text in ("0", "-1", "0.0"):
-        return False
-    if any(ch.isalpha() for ch in text):
-        return len(text) > 1 or low not in ("id",)
-    return any(k in low for k in NUMERIC_KEEP)
+    if not text.isdecimal() and any(map(str.isalpha, text)):
+        return len(text) > 1 or not is_id
+    return count
 
 
 def summarise(table: str, columns: list[str], rendered: list[str], resolved: dict[int, str],
@@ -463,10 +523,10 @@ def summarise(table: str, columns: list[str], rendered: list[str], resolved: dic
         text = resolved.get(i) or rendered[i]
         if not _informative(col, text, i in resolved):
             continue
-        parts.append(f"{col}={text}")
+        parts.append(f"{col}={text[:MAX_MSG_LEN]}")
         if len(parts) >= MSG_PARTS:
             break
-    body = " ".join(x for x in ([lead] + parts) if x)
+    body = " ".join(x for x in ([lead[:MAX_MSG_LEN]] + parts) if x)
     return f"{table}: {body}".strip() if body else f"{table}: (empty row)"
 
 
@@ -524,149 +584,151 @@ class SqliteParser(BaseParser):
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         except sqlite3.Error as exc:
             raise RuntimeError(f"could not open the SQLite database read-only: {exc}")
-        conn.text_factory = bytes  # decode ourselves: evidence rows are frequently not valid UTF-8
+        conn.text_factory = _text
         try:
             tables = self._tables(conn)
             if not tables:
                 raise RuntimeError("the SQLite database contains no user tables")
-            resolver = Resolver(conn, tables, self._decode)
+            resolver = Resolver(conn, tables)
             emitted = 0
             for table in tables:
-                if emitted >= MAX_TOTAL_ROWS:
-                    break
-                for ev in self._table_rows(conn, table, MAX_TOTAL_ROWS - emitted, resolver):
+                for ev in self._table_events(conn, table, resolver):
                     emitted += 1
                     yield ev
+                    stop = ""
+                    if emitted % MEMORY_CHECK_EVERY == 0:
+                        stop = memory_is_short()
+                    elif emitted == MAX_TOTAL_ROWS:
+                        stop = f"no more than {MAX_TOTAL_ROWS:,} rows are read"
+                    if stop:
+                        yield _damage(table, f"Reading stopped in table {table}, after {emitted:,} rows of this database: {stop}")
+                        return
         finally:
             conn.close()
 
-    @staticmethod
-    def _decode(v: Any) -> Any:
-        """text_factory=bytes gives us raw bytes for TEXT columns; recover str where it really is text."""
-        if isinstance(v, bytes):
-            try:
-                return v.decode("utf-8")
-            except UnicodeDecodeError:
-                return v
-        return v
-
-    def _tables(self, conn: sqlite3.Connection) -> list[str]:
+    def _tables(self, conn: sqlite3.Connection, lenient: bool = False) -> list[str]:
         try:
             rows = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'"
+                r"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'"
             ).fetchall()
         except sqlite3.DatabaseError as exc:
             if "not a database" in str(exc).lower():
                 raise RuntimeError(ENCRYPTED_HINT)
+            if not lenient:
+                # A file shorter than its header says is refused as a whole, unless this is set. Nothing
+                # is written: the file is open read-only. What is missing shows table by table.
+                conn.execute("PRAGMA writable_schema=ON")
+                return self._tables(conn, lenient=True)
             raise RuntimeError(f"the SQLite database could not be read (corrupt?): {exc}")
-        out: list[str] = []
-        for (raw,) in rows:
-            name = self._decode(raw)
-            if isinstance(name, str) and name:
-                out.append(name)
-        return sorted(out)
+        return sorted(name for (name,) in rows if name)
 
-    def _table_rows(self, conn: sqlite3.Connection, table: str, budget: int,
-                    resolver: Optional["Resolver"] = None) -> Iterator[ParsedEvent]:
+    @staticmethod
+    def _rows(conn: sqlite3.Connection, table: str) -> Iterator[Union[list[str], tuple[Any, ...], ParsedEvent]]:
+        """The names of the columns, then the rows. Where the file is damaged SQLite stops, so the rows
+        behind the damage are read from the end of the table backwards."""
         quoted = '"' + table.replace('"', '""') + '"'
+        n = 0
         try:
-            info = conn.execute(f"PRAGMA table_info({quoted})").fetchall()
-        except sqlite3.DatabaseError:
+            cur = conn.execute(f"SELECT * FROM {quoted}")
+            yield [d[0] for d in cur.description]
+            for row in cur:
+                n += 1
+                yield row
             return
-        columns = [self._decode(r[1]) for r in info]
-        columns = [c if isinstance(c, str) else str(c) for c in columns]
-        if not columns:
-            return
-        limit = min(budget, MAX_ROWS_PER_TABLE)
-        if limit <= 0:
-            return
-        try:
-            cur = conn.execute(f"SELECT * FROM {quoted} LIMIT {int(limit)}")
-        except sqlite3.DatabaseError:
-            return  # one unreadable table must not abort the rest of the database
-        cur.arraysize = FETCH_SIZE
-        try:
-            sample = [tuple(self._decode(v) for v in row) for row in cur.fetchmany(SAMPLE_ROWS)]
-        except sqlite3.DatabaseError:
-            return
-        roles = TableRoles(columns, sample)
-        row_no = 0
+        except (sqlite3.Error, ValueError) as exc:
+            error = str(exc)
+        # Python steps to the next row before it hands over the one it has, so the last good row went
+        # down with the error: it is asked for by itself.
+        def one(sql: str) -> Optional[tuple[Any, ...]]:
+            try:
+                return conn.execute(sql).fetchone()
+            except (sqlite3.Error, ValueError):
+                return None
+        row = one(f"SELECT * FROM {quoted} LIMIT 1 OFFSET {n}")
+        if row:
+            n += 1
+            yield row
+        at = one(f"SELECT rowid FROM {quoted} LIMIT 1 OFFSET {n - 1}") if n else None
+        last = at[0] if at else 0
+        behind = f"SELECT rowid, * FROM {quoted}" + (f" WHERE rowid > {int(last)}" if at else "") + " ORDER BY rowid DESC"
+        tail: list[tuple[Any, ...]] = []
+        if at or not n:                     # no rowid to go by (WITHOUT ROWID): nothing to read backwards
+            try:
+                tail.extend(conn.execute(behind))
+            except (sqlite3.Error, ValueError):
+                row = one(f"{behind} LIMIT 1 OFFSET {len(tail)}")
+                if row:
+                    tail.append(row)
+        between = (f"after rowid {last} " if n else "") + (f"and before rowid {tail[-1][0]} " if tail else "")
+        yield _damage(table, f"Table {table} could not be read in full: rows {between}are missing ({error})" if between
+                      else f"Table {table} could not be read: {error}")
+        yield from (row[1:] for row in reversed(tail))
+
+    def _table_events(self, conn: sqlite3.Connection, table: str, resolver: Resolver) -> Iterator[ParsedEvent]:
+        rows = self._rows(conn, table)
+        columns: list[str] = []
+        sample: list[Any] = []
+        for row in rows:
+            if isinstance(row, list):
+                columns = row
+            else:
+                sample.append(row)
+                if len(sample) >= SAMPLE_ROWS:
+                    break
+        roles = TableRoles(columns, [r for r in sample if isinstance(r, tuple)])
         # Which columns point at another table, worked out once for the table rather than per row.
-        declared = resolver._declared(table) if resolver is not None else {}
-        ref_plans: dict[int, tuple[str, str, str, str]] = {}
-        if resolver is not None:
-            for i, col in enumerate(columns):
-                if i == roles.ts:
-                    continue
-                plan = resolver.plan(table, col, declared)
-                if plan is not None:
-                    ref_plans[i] = plan
+        declared = resolver._declared(table)
+        time_columns = {i for i, _ in roles.times}
+        ref_plans = {i: plan for i, col in enumerate(columns)
+                     if i not in time_columns and (plan := resolver.plan(table, col, declared)) is not None}
+        id_columns = {i for i in ref_plans if columns[i].lower().endswith("id")}
         enums = {i: ENUM_DECODERS[(table.lower(), col.lower())] for i, col in enumerate(columns)
                  if (table.lower(), col.lower()) in ENUM_DECODERS}
-
-        def emit(row: tuple[Any, ...], n: int) -> Optional[ParsedEvent]:
-            fields: dict[str, str] = {"table": table, "row": str(n)}
-            rendered: list[str] = []
-            resolved: dict[int, str] = {}
-            for i, col in enumerate(columns):
-                if i >= len(row):
-                    break
-                text = render(row[i])
-                rendered.append(text)
-                if text:
-                    fields.setdefault(col, text)
-                # A foreign key is only useful once it is followed: `url=14` is not evidence.
-                if i in ref_plans and resolver is not None and text:
-                    label = resolver.lookup(ref_plans[i], row[i])
-                    if label:
-                        resolved[i] = label
-                        fields[col] = label
-                        fields.setdefault(f"{col}_id", text)
-                elif i in enums and text:
-                    decoded = enums[i](row[i])
-                    if decoded:
-                        resolved[i] = decoded
-                        fields[col] = decoded
-                        fields.setdefault(f"{col}_raw", text)
-            ts = ts_from_value(row[roles.ts]) if roles.ts is not None and roles.ts < len(row) else None
-            if ts is None:  # the named column lost its shape on this row - try any other cell
-                for i, v in enumerate(row):
-                    if i == roles.ts:
-                        continue
-                    ts = ts_from_value(v)
-                    if ts is not None:
-                        break
-            msg = summarise(table, columns, rendered, resolved, roles.msg, roles.ts)
-            raw = f"[{table}] " + " | ".join(
-                f"{c}=" + (f"{resolved[i]} (#{rendered[i]})" if i in resolved and resolved[i] != rendered[i]
-                           else rendered[i])
-                for i, c in enumerate(columns) if i < len(rendered))
+        special = sorted(ref_plans.keys() | enums.keys())
+        n = 0
+        for row in itertools.chain(sample, rows):
+            if isinstance(row, ParsedEvent):
+                yield row
+                continue
+            n += 1
+            rendered = [v.strip() if type(v) is str else render(v) for v in row]
             if not any(rendered):
-                return None
-            return ParsedEvent(
-                raw=raw[:4000], msg=(msg or raw)[:300], ts=ts,
-                ts_text=rendered[roles.ts] if roles.ts is not None and roles.ts < len(rendered) else "",
-                host=(resolved.get(roles.host) or rendered[roles.host])
-                if roles.host is not None and roles.host < len(rendered) else "",
-                user=(resolved.get(roles.user) or rendered[roles.user])
-                if roles.user is not None and roles.user < len(rendered) else "",
+                continue
+            fields: dict[str, str] = {"table": table, "row": str(n)}
+            for col, text in zip(columns, rendered):
+                if text and fields.setdefault(col, text) != text:
+                    put_field(fields, col, text)
+            resolved: dict[int, str] = {}
+            for i in special:
+                text, value = rendered[i], row[i]
+                if not text:
+                    continue
+                # A foreign key is only useful once it is followed: `url=14` is not evidence.
+                if i in ref_plans:
+                    if type(value) is str and i in id_columns and text.isdecimal() and len(text) < 19:
+                        value = int(text)
+                    label, kept = resolver.lookup(ref_plans[i], value) if type(value) is int else "", "id"
+                else:
+                    label, kept = enums[i](value), "raw"
+                if label:
+                    resolved[i] = fields[columns[i]] = label
+                    put_field(fields, f"{columns[i]}_{kept}", text)
+            ts, ts_col = roles.when(row)
+            msg = summarise(table, columns, rendered, resolved, roles.msg, roles.ts)
+            raw = f"[{table}] " + " | ".join([
+                f"{c}={resolved[i]} (#{text})" if i in resolved and resolved[i] != text else f"{c}={text}"
+                for i, (c, text) in enumerate(zip(columns, rendered))])
+            yield ParsedEvent(
+                raw=raw, msg=msg[:MAX_MSG_LEN], ts=ts, undated=ts is None,
+                ts_text=rendered[ts_col] if ts_col is not None else "",
+                host=(resolved.get(roles.host) or rendered[roles.host]) if roles.host is not None else "",
+                user=(resolved.get(roles.user) or rendered[roles.user]) if roles.user is not None else "",
                 fields=fields,
             )
+            if n == MAX_ROWS_PER_TABLE:
+                yield _damage(table, f"No more than {MAX_ROWS_PER_TABLE:,} rows are read of table {table}: the rest are missing here")
+                return
 
-        for row in sample:
-            row_no += 1
-            ev = emit(row, row_no)
-            if ev is not None:
-                yield ev
-        while True:
-            try:
-                chunk = cur.fetchmany(FETCH_SIZE)
-            except sqlite3.DatabaseError:
-                return
-            if not chunk:
-                return
-            for raw_row in chunk:
-                row_no += 1
-                ev = emit(tuple(self._decode(v) for v in raw_row), row_no)
-                if ev is not None:
-                    yield ev
+
+def _damage(table: str, note: str) -> ParsedEvent:
+    return ParsedEvent(raw=note, msg=note, undated=True, fields={"table": table, "parse_error": "incomplete"})

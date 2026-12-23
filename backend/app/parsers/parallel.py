@@ -223,12 +223,12 @@ def normalize_batch(parsed: list[ParsedEvent], sid: str, filename: str, family: 
         t = parsed[i].ts
         if t is not None:
             last = t
-        times[i] = last
+        times[i] = None if t is None and parsed[i].undated else last
     lead_blank = 0
-    while lead_blank < n and times[lead_blank] is None:
+    while lead_blank < n and times[lead_blank] is None and not parsed[lead_blank].undated:
         lead_blank += 1
     first_ts = times[lead_blank] if lead_blank < n else None
-    last_ts = times[n - 1] if n else None
+    last_ts = last
     # Skew estimate: the largest backward jump. The leading blank run is skipped because every one of
     # those records ends up at the same filled value, which is also times[lead_blank] — no jump there.
     max_back = 0.0
