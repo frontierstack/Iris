@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
-from . import jobs, resources
+from . import cold, jobs, resources
 from .models import Event
 from .normalize import leading_ts
 
@@ -57,9 +57,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 log = logging.getLogger("iris.enrich")
 
-# A raw record is one line. Overlong lines are kept whole: truncating evidence at ingest is not this
-# layer's decision, and the search index and the viewer both cope.
-MAX_RAW_PREVIEW = 200
 # How often the raw phase publishes progress is `jobs.PROGRESS_EVERY_RECORDS` — the one knob, owned by
 # the tracker both phases publish into. This module used to declare its own copy with a comment claiming
 # it "matches" that one, which nothing enforced. `import jobs` is safe here and stays that way: jobs.py
@@ -200,7 +197,9 @@ class OutOfMemoryForSource(MemoryError):
 def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], total: int, prefix: str,
                 first_id: int, progress: Optional[Callable[[int, int], None]]) -> list[Event]:
     out: list[Event] = []
-    append = out.append
+    raws: list[str] = []          # lines read since `out` last grew, and their timestamps
+    stamps: list[str] = []
+    source = (sid, family, filename)
     n = first_id
     done = 0
     # The ONE thing worth reading out of a line up front. Everything else a parse would produce —
@@ -223,6 +222,7 @@ def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], t
     # never stops a read.
     floor = memory_floor_bytes()
     next_check = MEMORY_CHECK_EVERY
+    flush_at = cold.READ_STEP                          # events are made in steps: a big log is never held twice
     every = max(1, int(jobs.PROGRESS_EVERY_RECORDS))   # read once per call, so a test can turn it down
     # ...and a BYTE step as well, because a record count alone never fires on a small file: at
     # 20,000 records a 5,000-line log published nothing at all and its bar read 0 % start to
@@ -236,22 +236,24 @@ def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], t
             continue
         if len(ts_cache) > ts_cap:
             ts_cache.clear()
-        if len(out) >= next_check:
+        if n - first_id >= next_check:
             next_check += MEMORY_CHECK_EVERY
             free = resources.available_bytes()
             if free and free < floor:
-                raise OutOfMemoryForSource(len(out), done, total, free)
-        # No fields/entities/detections and no explicit msg: `Event` derives msg from raw[:200] and
-        # points the three containers at the shared frozen empties. On a gigabyte of DNS log that is
-        # the difference between ~666 and ~386 bytes an event — see the note in models.py.
-        append(Event(f"{pre}{n:x}", lead(line, ts_cache), family, sid, filename, "", "",
-                     line[:MAX_RAW_PREVIEW], "info", line))
+                raise OutOfMemoryForSource(n - first_id, done, total, free)
+        raws.append(line)          # whole, however long: cutting evidence is not this layer's decision
+        stamps.append(lead(line, ts_cache))
         n += 1
+        if done >= flush_at:
+            flush_at = done + cold.READ_STEP
+            out += cold.lines_as_events(source, pre, n - len(raws), raws, stamps, piece=True)
+            raws, stamps = [], []
         # the raw phase is fast but not instant on a gigabyte, and a progress bar that only ever reads
         # 0% or 100% is the same "is it hung?" question this whole change exists to answer
-        if progress is not None and (done >= next_at or not len(out) % every):
+        if progress is not None and (done >= next_at or not (n - first_id) % every):
             next_at = done + step
-            progress(min(done, total) if total else done, len(out))
+            progress(min(done, total) if total else done, n - first_id)
+    out += cold.lines_as_events(source, pre, n - len(raws), raws, stamps, piece=bool(out))
     return out
 
 

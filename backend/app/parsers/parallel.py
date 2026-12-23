@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from multiprocessing import get_context
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
+from .. import cold
 from ..models import Event
 from ..normalize import decodes_field, extract_entities, infer_severity, pct_decode, to_iso
 from .base import BaseParser, ParsedEvent
@@ -419,6 +420,8 @@ def _run_piece(parser: bytes, piece: bytes, sid: str, filename: str, family: str
     lines = piece.decode("utf-8", errors="replace").splitlines()
     batch = normalize_batch(list(pickle.loads(parser).resume(lines)), sid, filename, family)
     batch.nbytes = len(piece)
+    cold.freeze(batch.events, piece=True)
+    batch.events = cold.dump(batch.events) or batch.events      # type: ignore[assignment]
     return batch
 
 
@@ -496,6 +499,8 @@ def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, fami
                         blob = pickle.dumps(parser)
             if inflight:
                 batch = inflight.popleft().result()
+                if isinstance(batch.events, bytes):
+                    batch.events = cold.load(batch.events)
                 out.append(batch)
                 done += batch.nbytes
                 if progress is not None:

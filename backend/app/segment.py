@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
+from . import cold
 from .models import _MSG_DERIVE_LEN
 from .query import fold
 
@@ -44,7 +45,6 @@ _KNOWN_MAX = 1_000_000          # values a column may remember at all while it i
 _MOSTLY_NEW = 0.5               # a column whose first cells are mostly distinct is not coded
 
 ATTRS = ("source", "file", "host", "user", "msg")
-_READ = operator.attrgetter("raw", "_msg", "host", "user", "source", "file", "id", "fields", "entities")
 _AT = {"raw": 0, "msg": 1, "host": 2, "user": 3, "source": 4, "file": 5, "id": 6, "fields": 7, "entities": 8}
 
 
@@ -387,15 +387,9 @@ def _checksums(raws: Sequence[str], fields: Sequence[dict], ents: Sequence[list]
 
 
 def _chunks(events: Sequence[Any], n: int) -> Iterable[tuple[int, int, list[list]]]:
-    """(first row, rows, one list per `_READ` attribute), cut smaller where the lines are huge.
-
-    The attributes go through one flat list: a tuple per event that outlives the read counts towards a
-    full garbage collection, which walks every event in the pool.
-    """
-    width = len(_AT)
+    """(first row, rows, one list per name in `_AT`), cut smaller where the lines are huge."""
     for at in range(0, n, CHUNK_ROWS):
-        flat = list(chain.from_iterable(map(_READ, events[at:min(n, at + CHUNK_ROWS)])))
-        got = [flat[i::width] for i in range(width)]
+        got = cold.columns(events[at:min(n, at + CHUNK_ROWS)])
         k = len(got[0])
         if sum(map(len, got[0])) <= _CHUNK_BYTES:
             yield at, k, got
@@ -542,7 +536,11 @@ def pack(events: Sequence[Any], sid: str, tick: Optional[Callable[[int], None]] 
         total = np.zeros(n + 1, dtype=np.int64)
         np.cumsum(counts, out=total[1:])
         seg.ent_off = total.astype(np.uint32) if total[-1] < 1 << 32 else total
-    seg.id_prefix, seg.id_num = _ids(ids, sid)
+    known = cold.numbers(events)
+    if known is not None and int(known[1].max()) < 1 << 32:
+        seg.id_prefix, seg.id_num = known[0], known[1].astype(np.uint32)
+    else:
+        seg.id_prefix, seg.id_num = _ids(ids, sid)
     if n and seg.id_num is None:
         spill["id"] = []
     if odd and not own.all():

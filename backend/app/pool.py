@@ -86,7 +86,7 @@ def _split_id(eid: str) -> int:
     return 1 if eid[:1] == "e" and len(eid) > 1 else 0
 
 
-def _numbers(ids: list[str]) -> Optional[tuple[str, np.ndarray]]:
+def id_numbers(ids: list[str]) -> Optional[tuple[str, np.ndarray]]:
     """(prefix, number of each id) when every id is `prefix + hex(n)` spelled canonically, else None.
 
     "Canonically" is what lets a number stand for the string: `e01`, `e1_0`, `E1` and `e0x1` all parse to a
@@ -214,7 +214,7 @@ class IdIndex(Mapping):
         return out
 
     def _add(self, code: int, ids: list[str], at: np.ndarray) -> None:
-        got = _numbers(ids)
+        got = id_numbers(ids)
         old = self._segs.pop(code, None)
         if got is not None and (old is None or old.prefix == got[0]):
             prefix, nums = got

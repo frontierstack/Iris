@@ -32,7 +32,7 @@ from typing import Any, Iterable, Mapping, Optional
 
 import numpy as np
 
-from . import config, enrich, metrics, pool, pool_store, resources
+from . import cold, config, enrich, metrics, pool, pool_store, resources
 from .detect import RULES, run_rules
 from .exclusions import EXCLUSIONS
 from .rules import RULES_STORE
@@ -2903,6 +2903,8 @@ class Store:
         lost: dict[str, list[str]] = {sid: [] for sid in sids}
         if not sids:
             return lost
+        for evs in by_source.values():
+            cold.freeze(evs)
         incoming: list[Event] = [e for evs in by_source.values() for e in evs]
         enrich.MERGE.start(len(sids), len(self.events), keep_clock=True)
         # A source's raw events may still be sitting in the BULK BUFFER when phase 2 lands: the raw
@@ -3285,6 +3287,7 @@ class Store:
         """
         if not events:
             return
+        cold.freeze(events)
         if self._bulk:
             with self._pending_lock:
                 self._pending.extend(events)
