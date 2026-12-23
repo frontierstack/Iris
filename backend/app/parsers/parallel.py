@@ -64,8 +64,10 @@ HEAD_LINES = 400
 CHUNK_BYTES = 4 * 1024 * 1024
 # A medium file is cut finer than that, so that the workers all have something to do until the end.
 MIN_CHUNK_BYTES = 1024 * 1024
-# Below this the process startup + pickle round trip costs more than the parse it saves.
-MIN_PARALLEL_BYTES = 32 * 1024 * 1024
+# Below this starting the processes costs about what they save: a 10 MB log takes as long either way.
+MIN_PARALLEL_BYTES = 16 * 1024 * 1024
+# Several files queued together keep the workers busier with a whole one each, up to this size.
+WHOLE_FILE_BYTES = 32 * 1024 * 1024
 MAX_WORKERS = 6
 
 
@@ -123,6 +125,10 @@ def parallel_workers() -> int:
 
 def min_parallel_bytes() -> int:
     return _mb_env("IRIS_PARSE_MIN_MB", MIN_PARALLEL_BYTES)
+
+
+def whole_file_bytes() -> int:
+    return _mb_env("IRIS_PARSE_MIN_MB", WHOLE_FILE_BYTES)
 
 
 def chunk_bytes() -> int:
