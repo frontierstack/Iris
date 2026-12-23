@@ -17,6 +17,7 @@ event carrying `parse_error` rather than ending the file — a truncated capture
 """
 from __future__ import annotations
 
+import re
 import struct
 from datetime import datetime, timezone
 from typing import Iterable, Iterator, Optional
@@ -69,8 +70,8 @@ LINK_NAMES = {
 IP_PROTOS = {1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 47: "GRE", 50: "ESP", 51: "AH", 58: "ICMPv6",
              89: "OSPF", 103: "PIM", 132: "SCTP"}
 
-# IPv6 extension headers that are skippable in the (len, next) form. 44 (fragment) is fixed-size 8.
-_V6_EXT_SKIP = {0, 43, 60, 51}
+# IPv6 headers that may stand between the address and the ports: options, routing, fragment, authentication.
+_V6_EXT = {0, 43, 44, 51, 60}
 
 TCP_FLAG_NAMES = ((0x01, "FIN"), (0x02, "SYN"), (0x04, "RST"), (0x08, "PSH"),
                   (0x10, "ACK"), (0x20, "URG"), (0x40, "ECE"), (0x80, "CWR"))
@@ -81,18 +82,18 @@ ICMP6_TYPES = {1: "dest-unreachable", 2: "packet-too-big", 3: "ttl-exceeded", 12
                129: "echo-reply", 133: "router-solicit", 134: "router-advert", 135: "neighbor-solicit",
                136: "neighbor-advert"}
 
-DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA",
-             33: "SRV", 35: "NAPTR", 43: "DS", 46: "RRSIG", 48: "DNSKEY", 65: "HTTPS", 255: "ANY"}
+DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 10: "NULL", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA",
+             33: "SRV", 35: "NAPTR", 43: "DS", 46: "RRSIG", 48: "DNSKEY", 64: "SVCB", 65: "HTTPS", 252: "AXFR",
+             255: "ANY", 257: "CAA"}
 DNS_RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
 
 HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"TRACE ",
                 b"CONNECT ", b"PROPFIND ")
+_HTTP_STARTS = HTTP_METHODS + (b"HTTP/",)
+_HTTP_FIRST = frozenset(m[0] for m in _HTTP_STARTS)
 
 DNS_PORTS = (53, 5353, 5355)
-HTTP_PORTS = (80, 8080, 8000, 8888, 3128)
-TLS_PORTS = (443, 8443, 993, 995, 465, 587, 990, 4443)
 
-MAX_DNS_ANSWERS = 4        # a response can hold dozens; the first few are what identifies the flow
 MAX_NAME_LEN = 253         # a DNS name cannot legally be longer, and a pointer loop must not grow one
 
 
@@ -124,11 +125,10 @@ def _ipv6(b: bytes) -> str:
 
 
 def _mac(b: memoryview, off: int) -> str:
-    return ":".join(f"{b[off + i]:02x}" for i in range(6))
+    return b[off:off + 6].hex(":")
 
 
-def _tcp_flags(bits: int) -> str:
-    return ",".join(name for mask, name in TCP_FLAG_NAMES if bits & mask)
+_TCP_FLAGS = [",".join(name for mask, name in TCP_FLAG_NAMES if bits & mask) for bits in range(256)]
 
 
 def _ts(seconds: float) -> Optional[datetime]:
@@ -139,6 +139,18 @@ def _ts(seconds: float) -> Optional[datetime]:
 
 
 # ------------------------------------------------------------------ DNS
+def _label(raw: bytes) -> str:
+    """Bytes out of a DNS message as text, with the ones that are not text written out: data smuggled in a
+    name has to be readable back."""
+    try:
+        text = raw.decode("utf-8")
+        if text.isprintable():
+            return text
+    except UnicodeDecodeError:
+        pass
+    return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02x}" for b in raw)
+
+
 def _dns_name(buf: memoryview, off: int, end: int) -> tuple[str, int]:
     """Decode a (possibly compressed) DNS name. Returns (name, offset after the name in the record).
 
@@ -172,7 +184,7 @@ def _dns_name(buf: memoryview, off: int, end: int) -> tuple[str, int]:
         total += n + 1
         if total > MAX_NAME_LEN:
             break
-        labels.append(bytes(buf[cur + 1: cur + 1 + n]).decode("utf-8", "replace"))
+        labels.append(_label(bytes(buf[cur + 1: cur + 1 + n])))
         cur += 1 + n
     return (".".join(labels), after if after >= 0 else cur)
 
@@ -191,7 +203,9 @@ def _dns(payload: memoryview, fields: dict[str, str]) -> str:
     qname = ""
     qtype = 0
     if qd:
-        qname, off = _dns_name(payload, off, n)
+        if n < 17:
+            return ""
+        qname, off = _dns_name(payload, off, n) if payload[off] else (".", off + 1)
         if off + 4 > n:
             return ""
         qtype, _qclass = struct.unpack_from("!HH", payload, off)
@@ -202,18 +216,21 @@ def _dns(payload: memoryview, fields: dict[str, str]) -> str:
         fields["dns_query"] = qname
         fields["dns_qtype"] = DNS_TYPES.get(qtype, str(qtype))
     answers: list[str] = []
+    texts: list[str] = []
     if is_resp:
         fields["dns_rcode"] = DNS_RCODES.get(rcode, str(rcode))
-        for _ in range(min(an, MAX_DNS_ANSWERS)):
+        for _ in range(an):
             if off + 10 > n:
                 break
-            _name, off = _dns_name(payload, off, n)
+            name, off = _dns_name(payload, off, n)
             if off + 10 > n:
                 break
             rtype, _rclass, _ttl, rdlen = struct.unpack_from("!HHIH", payload, off)
             off += 10
             if off + rdlen > n:
                 break
+            if not qname:                          # an announcement (mDNS): nobody asked for it
+                qname = fields["dns_name"] = name
             rdata = payload[off: off + rdlen]
             if rtype == 1 and rdlen == 4:
                 answers.append(_ipv4(rdata, 0))
@@ -221,9 +238,24 @@ def _dns(payload: memoryview, fields: dict[str, str]) -> str:
                 answers.append(_ipv6(bytes(rdata)))
             elif rtype in (5, 2, 12):
                 answers.append(_dns_name(payload, off, n)[0])
+            elif rtype == 15 and rdlen > 2:
+                answers.append(_dns_name(payload, off + 2, n)[0])
+            elif rtype == 33 and rdlen > 6:
+                port = struct.unpack_from("!H", rdata, 4)[0]
+                answers.append(f"{_dns_name(payload, off + 6, n)[0]}:{port}")
+            elif rtype == 16:
+                pos, text = 0, ""
+                while pos < rdlen:
+                    text += _label(bytes(rdata[pos + 1: pos + 1 + rdata[pos]]))
+                    pos += 1 + rdata[pos]
+                texts.append(text)
+            elif rtype == 10:
+                texts.append(_label(bytes(rdata)))
             off += rdlen
         if answers:
             fields["dns_answers"] = ",".join(answers)
+        if texts:
+            fields["dns_txt"] = " | ".join(texts)
     if not qname and not answers:
         return ""
     head = "DNS response" if is_resp else "DNS query"
@@ -233,14 +265,24 @@ def _dns(payload: memoryview, fields: dict[str, str]) -> str:
     if is_resp:
         if rcode:
             parts.append(DNS_RCODES.get(rcode, str(rcode)))
-        elif answers:
-            parts.append("-> " + " ".join(answers))
+        elif answers or texts:
+            parts.append("-> " + " ".join(answers + texts))
     return " ".join(parts)
+
+
+def _dns_tcp(payload: memoryview, fields: dict[str, str]) -> str:
+    """DNS over TCP: each message has its length in front, which some resolvers send as a packet of its own."""
+    n = len(payload)
+    if n >= 14 and ((payload[0] << 8) | payload[1]) >= 12:
+        found = _dns(payload[2:], fields)
+        if found:
+            return found
+    return _dns(payload, fields)
 
 
 # ------------------------------------------------------------------ HTTP
 def _http(payload: memoryview, fields: dict[str, str]) -> str:
-    data = bytes(payload[:2048])
+    data = bytes(payload)
     if data.startswith(b"HTTP/"):
         line = data.split(b"\r\n", 1)[0][:200].decode("latin-1", "replace")
         bits = line.split(" ", 2)
@@ -250,29 +292,37 @@ def _http(payload: memoryview, fields: dict[str, str]) -> str:
         return f"HTTP {line}"
     if not data.startswith(HTTP_METHODS):
         return ""
-    head, _, rest = data.partition(b"\r\n")
-    line = head[:400].decode("latin-1", "replace")
+    head, _, rest = data.partition(b"\r\n\r\n")[0].partition(b"\r\n")
+    line = head.decode("latin-1")
     bits = line.split(" ")
     if len(bits) < 2:
         return ""
     fields["http_method"] = bits[0]
-    fields["http_path"] = bits[1][:1000]
+    target = fields["http_path"] = bits[1]
     host = ua = ""
-    for raw_line in rest.split(b"\r\n")[:40]:
+    for raw_line in rest.split(b"\r\n"):
         low = raw_line[:5].lower()
         if low.startswith(b"host:"):
-            host = raw_line[5:].strip()[:255].decode("latin-1", "replace")
+            host = raw_line[5:].strip().decode("latin-1")
         elif raw_line[:11].lower().startswith(b"user-agent:"):
-            ua = raw_line[11:].strip()[:400].decode("latin-1", "replace")
-    if host:
-        fields["http_host"] = host
-        fields["url"] = f"http://{host}{bits[1][:1000]}"
+            ua = raw_line[11:].strip().decode("latin-1")
     if ua:
         fields["user_agent"] = ua
-    return f"HTTP {bits[0]} {host}{bits[1]}" if host else f"HTTP {line}"
+    if host or bits[0] == "CONNECT":
+        fields["http_host"] = host or target
+    if "://" in target[:12]:                       # a request to a proxy names the whole URL
+        fields["url"] = target
+        return f"HTTP {bits[0]} {target}"
+    if bits[0] == "CONNECT" or not host:
+        return f"HTTP {bits[0]} {target}"
+    fields["url"] = f"http://{host}{target}"
+    return f"HTTP {bits[0]} {host}{target}"
 
 
 # ------------------------------------------------------------------ TLS
+TLS_VERSIONS = {0x0301: "1.0", 0x0302: "1.1", 0x0303: "1.2", 0x0304: "1.3"}
+
+
 def _tls(payload: memoryview, fields: dict[str, str]) -> str:
     """ClientHello SNI (and the handshake type otherwise). The SNI is the only readable identity in
     an encrypted flow, which is exactly why a capture is opened."""
@@ -293,7 +343,7 @@ def _tls(payload: memoryview, fields: dict[str, str]) -> str:
         if off + 34 > n:
             return "TLS client hello"
         ver = struct.unpack_from("!H", payload, off)[0]
-        fields["tls_version"] = {0x0301: "1.0", 0x0302: "1.1", 0x0303: "1.2", 0x0304: "1.3"}.get(ver, hex(ver))
+        fields["tls_version"] = TLS_VERSIONS.get(ver, hex(ver))
         off += 34                                 # version(2) + random(32)
         off += 1 + payload[off]                   # session id
         if off + 2 > n:
@@ -306,6 +356,7 @@ def _tls(payload: memoryview, fields: dict[str, str]) -> str:
             return "TLS client hello"
         ext_end = min(n, off + 2 + struct.unpack_from("!H", payload, off)[0])
         off += 2
+        sni = ""
         while off + 4 <= ext_end:
             etype, elen = struct.unpack_from("!HH", payload, off)
             off += 4
@@ -319,11 +370,42 @@ def _tls(payload: memoryview, fields: dict[str, str]) -> str:
                     if sni:
                         fields["tls_sni"] = sni
                         fields["domain"] = sni
-                        return f"TLS client hello {sni}"
+            elif etype == 43:                     # supported_versions: 1.3 says 1.2 everywhere else
+                offered = [v for v in struct.unpack_from(f"!{(elen - 1) // 2}H", payload, off + 1) if v in TLS_VERSIONS]
+                if offered:
+                    fields["tls_version"] = TLS_VERSIONS[max(offered)]
             off += elen
+        if sni:
+            return f"TLS client hello {sni}"
     except (struct.error, IndexError):
         pass
     return "TLS client hello"
+
+
+class _Hellos:
+    """Client hellos that did not fit in one packet, until the rest arrives. Browsers' do not any more, and
+    the server's name is as often in the second packet as in the first."""
+
+    LIMIT = 4096
+
+    def __init__(self) -> None:
+        self.open: dict[tuple, tuple[int, bytes]] = {}       # flow -> (next sequence number, bytes so far)
+
+    def read(self, flow: tuple, seq: int, payload: memoryview, fields: dict[str, str]) -> str:
+        begun = self.open.get(flow)
+        if begun is not None and begun[0] == seq:
+            del self.open[flow]
+            payload = memoryview(begun[1] + bytes(payload))
+        elif payload[0] != 0x16 or len(payload) < 6 or payload[1] != 0x03:
+            return ""
+        said = _tls(payload, fields)
+        whole = 5 + ((payload[3] << 8) | payload[4])
+        if payload[5] == 0x01 and "tls_sni" not in fields and len(payload) < whole:
+            size = len(payload) - (len(begun[1]) if begun is not None and begun[0] == seq else 0)
+            self.open[flow] = ((seq + size) & 0xFFFFFFFF, bytes(payload))
+            if len(self.open) > self.LIMIT:
+                del self.open[next(iter(self.open))]
+        return said
 
 
 # ------------------------------------------------------------------ link / network decode
@@ -378,10 +460,10 @@ def _ports_and_payload(data: memoryview, off: int, proto: int, fields: dict[str,
         if off + 20 > n:
             return ("", 0, 0, empty)
         sport, dport, seq, ack = struct.unpack_from("!HHII", data, off)
-        doff = (data[off + 12] >> 4) * 4
+        doff = max(20, (data[off + 12] >> 4) * 4)
         flags = data[off + 13]
         win = struct.unpack_from("!H", data, off + 14)[0]
-        fields["tcp_flags"] = _tcp_flags(flags)
+        fields["tcp_flags"] = _TCP_FLAGS[flags]
         fields["tcp_seq"] = str(seq)
         if flags & 0x10:
             fields["tcp_ack"] = str(ack)
@@ -406,25 +488,24 @@ def _ports_and_payload(data: memoryview, off: int, proto: int, fields: dict[str,
     return ("", 0, 0, empty)
 
 
-def _app_layer(sport: int, dport: int, payload: memoryview, fields: dict[str, str]) -> str:
-    if not payload:
-        return ""
+def _app_layer(sport: int, dport: int, payload: memoryview, fields: dict[str, str], tcp: bool, flow: tuple,
+               hellos: _Hellos) -> str:
+    """What the payload says. The port decides for DNS only: TLS on 8080 and HTTP on 443 are the cases an
+    analyst cares about, and both start with something that nothing else does."""
     if sport in DNS_PORTS or dport in DNS_PORTS:
-        return _dns(payload, fields)
-    if sport in TLS_PORTS or dport in TLS_PORTS:
-        return _tls(payload, fields)
-    if sport in HTTP_PORTS or dport in HTTP_PORTS:
-        return _http(payload, fields)
-    # An unusual port is exactly where a decode is worth trying rather than assuming: the sniff is
-    # cheap (one byte for TLS, a method token for HTTP) and it is the case an analyst cares about.
-    if payload[0] == 0x16 and len(payload) > 5 and payload[1] == 0x03:
-        return _tls(payload, fields)
-    if bytes(payload[:9]).startswith(HTTP_METHODS):
+        said = _dns_tcp(payload, fields) if tcp else _dns(payload, fields)
+        if said:
+            return said
+    if tcp and (payload[0] == 0x16 or flow in hellos.open):
+        said = hellos.read(flow, int(fields["tcp_seq"]), payload, fields)
+        if said:
+            return said
+    if payload[0] in _HTTP_FIRST and bytes(payload[:9]).startswith(_HTTP_STARTS):
         return _http(payload, fields)
     return ""
 
 
-def _decode(data: memoryview, linktype: int, fields: dict[str, str]) -> str:
+def _decode(data: memoryview, linktype: int, fields: dict[str, str], hellos: _Hellos) -> str:
     """Fill `fields` from one packet's bytes and return the human summary."""
     off, etype = _link(data, linktype, fields)
     n = len(data)
@@ -455,8 +536,10 @@ def _decode(data: memoryview, linktype: int, fields: dict[str, str]) -> str:
         if frag & 0x1FFF:                         # a non-first fragment has no transport header
             fields["ip_fragment"] = str((frag & 0x1FFF) * 8)
             return f"{name} {src} > {dst} (fragment offset {(frag & 0x1FFF) * 8})"
+        if ihl <= total_len < n - off:            # a short frame is padded, and that is nobody's data
+            data = data[:off + total_len]
         extra, sport, dport, payload = _ports_and_payload(data, off + ihl, proto, fields)
-        return _summarise(name, src, dst, sport, dport, extra, payload, fields)
+        return _summarise(name, src, dst, sport, dport, extra, payload, fields, hellos)
     if etype == 0x86DD:                           # IPv6
         if off + 40 > n:
             fields["protocol"] = "IPv6"
@@ -469,19 +552,26 @@ def _decode(data: memoryview, linktype: int, fields: dict[str, str]) -> str:
         fields["ttl"] = str(data[off + 7])
         fields["ip_len"] = str(plen)
         cur = off + 40
-        hops = 0
-        while nxt in _V6_EXT_SKIP and cur + 2 <= n and hops < 8:
-            length = (data[cur + 1] + 1) * 8
+        if 0 < plen < n - cur:                    # padding, as above
+            n = cur + plen
+            data = data[:n]
+        hops = frag = 0
+        while nxt in _V6_EXT and cur + 8 <= n and hops < 8 and not frag:
+            if nxt == 44:                         # fragment: no ports past the first one
+                frag = ((data[cur + 2] << 8) | data[cur + 3]) & 0xFFF8
+                length = 8
+            else:
+                length = (data[cur + 1] + 2) * 4 if nxt == 51 else (data[cur + 1] + 1) * 8
             nxt = data[cur]
             cur += length
             hops += 1
-        if nxt == 44 and cur + 8 <= n:            # fragment header: no ports past the first fragment
-            nxt = data[cur]
-            cur += 8
         name = IP_PROTOS.get(nxt, f"ip-proto-{nxt}")
         fields["protocol"] = name
+        if frag:
+            fields["ip_fragment"] = str(frag)
+            return f"{name} {src} > {dst} (fragment offset {frag})"
         extra, sport, dport, payload = _ports_and_payload(data, cur, nxt, fields)
-        return _summarise(name, src, dst, sport, dport, extra, payload, fields)
+        return _summarise(name, src, dst, sport, dport, extra, payload, fields, hellos)
     link_name = LINK_NAMES.get(linktype, f"linktype-{linktype}")
     if etype >= 0:
         fields["ethertype"] = f"0x{etype:04x}"
@@ -492,12 +582,13 @@ def _decode(data: memoryview, linktype: int, fields: dict[str, str]) -> str:
 
 
 def _summarise(proto: str, src: str, dst: str, sport: int, dport: int, extra: str,
-               payload: memoryview, fields: dict[str, str]) -> str:
+               payload: memoryview, fields: dict[str, str], hellos: _Hellos) -> str:
     if sport:
         fields["src_port"] = str(sport)
     if dport:
         fields["dst_port"] = str(dport)
-    app = _app_layer(sport, dport, payload, fields) if payload else ""
+    app = (_app_layer(sport, dport, payload, fields, proto == "TCP", (src, sport, dst, dport), hellos)
+           if payload else "")
     left = f"{src}:{sport}" if sport else src
     right = f"{dst}:{dport}" if dport else dst
     parts = [proto, left, ">", right]
@@ -515,8 +606,20 @@ def _summarise(proto: str, src: str, dst: str, sport: int, dport: int, extra: st
 
 
 # ------------------------------------------------------------------ container readers
-def _iter_pcap(data: bytes) -> Iterator[tuple[float, int, memoryview, int]]:
-    """(timestamp, linktype, packet bytes, original length) from a classic libpcap file."""
+# (timestamp, link type, packet bytes, original length, what was wrong here). The bytes are None when what was
+# wrong left no packet to show.
+Record = tuple[float, int, Optional[memoryview], int, str]
+
+CUT = "the capture is cut off inside this packet"
+MAX_CAPTURED = 262_144      # what capture tools write at most for one packet; more is a damaged length
+
+
+def _damage(at: int, end: int) -> str:
+    return f"the capture is damaged at byte {at:,}: {end - at:,} bytes could not be read as packets"
+
+
+def _iter_pcap(data: bytes) -> Iterator[Record]:
+    """The packets of a classic libpcap file."""
     magic = data[:4]
     if magic in (PCAP_MAGIC_LE, PCAP_MAGIC_NS_LE):
         endian = "<"
@@ -533,17 +636,46 @@ def _iter_pcap(data: bytes) -> Iterator[tuple[float, int, memoryview, int]]:
     off = 24
     total = len(data)
     div = 1e9 if nanos else 1e6
+    last: Optional[int] = None
+
+    def header_at(pos: int, depth: int = 1) -> bool:
+        """Does a record start here? Judged by its own numbers and the next record's."""
+        if pos + 16 > total:
+            return pos == total
+        sec, frac, size, orig = rec.unpack_from(data, pos)
+        return (abs(sec - last) < 200_000 and frac < div and size <= MAX_CAPTURED and size <= max(orig, 1)
+                and (depth == 0 or pos + 16 + size >= total or header_at(pos + 16 + size, depth - 1)))
+
+    def next_header(pos: int) -> int:
+        """The first record after `pos`, found by the half of its time that does not change for 18 hours."""
+        if last is None:
+            return -1
+        halves = [struct.pack(endian + "H", h & 0xFFFF) for h in {last >> 16, (last >> 16) + 1}]
+        shift = 2 if endian == "<" else 0
+        found = [data.find(h, pos + shift) for h in halves]
+        while any(f >= 0 for f in found):
+            i = min((f, i) for i, f in enumerate(found) if f >= 0)[1]
+            if header_at(found[i] - shift):
+                return found[i] - shift
+            found[i] = data.find(halves[i], found[i] + 1)
+        return -1
+
     while off + 16 <= total:
         ts_sec, ts_frac, incl, orig = rec.unpack_from(data, off)
-        off += 16
-        if incl > total - off:
-            incl = total - off                    # truncated final packet: keep what is there
-            if incl <= 0:
-                break
-            yield (ts_sec + ts_frac / div, linktype, mv[off: off + incl], orig)
-            break
-        yield (ts_sec + ts_frac / div, linktype, mv[off: off + incl], orig)
-        off += incl
+        end = off + 16 + incl
+        if end > total or (incl > MAX_CAPTURED and last is not None and not header_at(end)):
+            again = next_header(off + 1)
+            if again >= 0 or incl > MAX_CAPTURED:
+                again = again if again >= 0 else total
+                yield 0.0, linktype, None, 0, _damage(off, again)
+                off = again
+                continue
+            yield ts_sec + ts_frac / div, linktype, mv[off + 16:], orig, CUT
+            return
+        yield ts_sec + ts_frac / div, linktype, mv[off + 16: end], orig, ""
+        off, last = end, ts_sec
+    if off < total:
+        yield 0.0, linktype, None, 0, "the capture is cut off: the next packet is missing"
 
 
 def _pcapng_options(body: memoryview, off: int, endian: str) -> dict[int, bytes]:
@@ -560,16 +692,28 @@ def _pcapng_options(body: memoryview, off: int, endian: str) -> dict[int, bytes]
     return out
 
 
-def _iter_pcapng(data: bytes) -> Iterator[tuple[float, int, memoryview, int]]:
+_BLOCKS = {e: re.compile(b"(?=%s|%s|%s|%s)" % tuple(re.escape(struct.pack(e + "I", t)) for t in (_EPB, _PB, _SPB, _SHB)))
+           for e in "<>"}
+
+
+def _iter_pcapng(data: bytes) -> Iterator[Record]:
     mv = memoryview(data)
     total = len(data)
     off = 0
     endian = "<"
-    ifaces: list[tuple[int, float]] = []          # (linktype, timestamp resolution divisor)
+    ifaces: list[tuple[int, float, int]] = []     # (linktype, timestamp resolution divisor, clock offset)
+    unknown = (DLT_EN10MB, 1e6, 0)
     saw_shb = False
+
+    def whole(pos: int) -> bool:
+        """Is this a complete block? Its length stands at both ends."""
+        if pos + 12 > total:
+            return pos == total
+        size = struct.unpack_from(endian + "I", data, pos + 4)[0]
+        return (12 <= size <= total - pos and size % 4 == 0
+                and struct.unpack_from(endian + "I", data, pos + size - 4)[0] == size)
+
     while off + 12 <= total:
-        if off + 8 > total:
-            break
         # Every block starts with its type and total length, both in the SECTION's byte order. A new
         # section can flip that order mid-file (concatenated captures do exactly this).
         btype = struct.unpack_from(endian + "I", data, off)[0]
@@ -582,10 +726,20 @@ def _iter_pcapng(data: bytes) -> Iterator[tuple[float, int, memoryview, int]]:
             saw_shb = True
             ifaces = []
         blen = struct.unpack_from(endian + "I", data, off + 4)[0]
-        if blen < 12 or off + blen > total:
+        note = ""
+        if not whole(off) and not (12 <= blen <= total - off and whole(off + blen)):
             if not saw_shb:
                 raise PcapError("not a pcapng file")
-            break                                  # truncated tail: stop, keep everything before it
+            again = next((m.start() for m in _BLOCKS[endian].finditer(data, off + 4)
+                          if (m.start() - off) % 4 == 0 and whole(m.start())), -1)
+            if again < 0 and btype == _EPB and total - off > 28 and blen <= MAX_CAPTURED:
+                note, again = CUT, total           # the last packet: what there is of it
+                blen = total - off + 4
+            else:
+                again = again if again >= 0 else total
+                yield 0.0, DLT_EN10MB, None, 0, _damage(off, again)
+                off = again
+                continue
         body = mv[off + 8: off + blen - 4]
         if btype == _IDB and len(body) >= 8:
             linktype = struct.unpack_from(endian + "H", body, 0)[0]
@@ -595,23 +749,24 @@ def _iter_pcapng(data: bytes) -> Iterator[tuple[float, int, memoryview, int]]:
             if res:
                 r = res[0]
                 div = float(2 ** (r & 0x7F)) if r & 0x80 else float(10 ** (r & 0x7F))
-            ifaces.append((linktype, div))
+            shift = struct.unpack(endian + "q", opts[14])[0] if len(opts.get(14, b"")) == 8 else 0
+            ifaces.append((linktype, div, shift))
         elif btype == _EPB and len(body) >= 20:
             iface, ts_hi, ts_lo, caplen, origlen = struct.unpack_from(endian + "IIIII", body, 0)
-            link, div = ifaces[iface] if iface < len(ifaces) else (DLT_EN10MB, 1e6)
-            pkt = body[20: 20 + min(caplen, len(body) - 20)]
-            yield ((((ts_hi << 32) | ts_lo) / div), link, pkt, origlen)
+            link, div, shift = ifaces[iface] if iface < len(ifaces) else unknown
+            yield ((ts_hi << 32) | ts_lo) / div + shift, link, body[20: 20 + caplen], origlen, note
         elif btype == _SPB and len(body) >= 4:
             origlen = struct.unpack_from(endian + "I", body, 0)[0]
-            link, _div = ifaces[0] if ifaces else (DLT_EN10MB, 1e6)
-            yield (0.0, link, body[4: 4 + min(origlen, len(body) - 4)], origlen)
+            yield 0.0, (ifaces[0] if ifaces else unknown)[0], body[4: 4 + origlen], origlen, note
         elif btype == _PB and len(body) >= 20:
             iface, _drops, ts_hi, ts_lo, caplen, origlen = struct.unpack_from(endian + "HHIIII", body, 0)
-            link, div = ifaces[iface] if iface < len(ifaces) else (DLT_EN10MB, 1e6)
-            yield ((((ts_hi << 32) | ts_lo) / div), link, body[20: 20 + min(caplen, len(body) - 20)], origlen)
+            link, div, shift = ifaces[iface] if iface < len(ifaces) else unknown
+            yield ((ts_hi << 32) | ts_lo) / div + shift, link, body[20: 20 + caplen], origlen, note
         off += blen
     if not saw_shb:
         raise PcapError("not a pcapng file")
+    if off < total:
+        yield 0.0, DLT_EN10MB, None, 0, "the capture is cut off: the next packet is missing"
 
 
 def looks_like_capture(head: bytes) -> bool:
@@ -641,39 +796,39 @@ class PcapParser(BaseParser):
                           fields={"parse_error": "not-text"})
 
     def parse_bytes(self, data: bytes) -> Iterator[ParsedEvent]:
-        head = data[:4]
-        try:
-            if head == PCAPNG_MAGIC:
-                packets = _iter_pcapng(data)
-            elif head in MAGICS:
-                packets = _iter_pcap(data)
-            else:
-                yield ParsedEvent(
-                    raw="", fields={"parse_error": "not-a-capture"},
-                    msg=("this file is named like a packet capture but does not start with a libpcap or "
-                         "pcapng magic number, so there is nothing to decode. If it came out of a tool "
-                         "that wraps captures (a .zip, a .gz), upload that container and Iris will expand it."))
-                return
-        except PcapError as exc:
-            yield ParsedEvent(raw="", msg=f"packet capture unreadable: {exc}", fields={"parse_error": "container"})
+        if not looks_like_capture(data):
+            yield ParsedEvent(
+                raw="", fields={"parse_error": "not-a-capture"},
+                msg=("this file is named like a packet capture but does not start with a libpcap or "
+                     "pcapng magic number, so there is nothing to decode. If it came out of a tool "
+                     "that wraps captures (a .zip, a .gz), upload that container and Iris will expand it."))
             return
-        yield from self._events(packets)
+        try:
+            yield from self._events(_iter_pcapng(data) if data[:4] == PCAPNG_MAGIC else _iter_pcap(data))
+        except PcapError as exc:                  # raised while iterating, so it is caught around that
+            yield ParsedEvent(raw="", msg=f"packet capture unreadable: {exc}", fields={"parse_error": "container"})
 
-    def _events(self, packets: Iterator[tuple[float, int, memoryview, int]]) -> Iterator[ParsedEvent]:
+    def _events(self, packets: Iterator[Record]) -> Iterator[ParsedEvent]:
         frame = 0
-        for ts_epoch, linktype, pkt, origlen in packets:
+        hellos = _Hellos()
+        for ts_epoch, linktype, pkt, origlen, note in packets:
+            if pkt is None:
+                yield ParsedEvent(raw=note, msg=note, fields={"parse_error": "damaged"})
+                continue
             frame += 1
             fields: dict[str, str] = {"frame": str(frame), "cap_len": str(len(pkt)),
                                       "frame_len": str(origlen or len(pkt)),
                                       "link_type": LINK_NAMES.get(linktype, str(linktype))}
             try:
-                summary = _decode(pkt, linktype, fields)
+                summary = _decode(pkt, linktype, fields, hellos)
             except (struct.error, IndexError, ValueError, UnicodeError) as exc:
                 # One malformed packet must not end the capture: a truncated tail is normal evidence.
                 fields["parse_error"] = type(exc).__name__
                 summary = f"undecodable packet ({len(pkt)} bytes captured)"
+            if note:
+                fields["note"] = note
             ts = _ts(ts_epoch) if ts_epoch else None
-            when = ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z" if ts else ""
+            when = ts.isoformat(timespec="milliseconds")[:23] + "Z" if ts else ""
             raw = f"{when} #{frame} {summary}".strip()
             # `host` is deliberately EMPTY: it means the machine that WROTE the log line, and a capture
             # has no such host — the source IP is a party to the packet, not its author. It is in
