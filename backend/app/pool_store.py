@@ -61,10 +61,8 @@ import pickle
 import struct
 import threading
 import time
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Optional
 
 from . import blockcodec, config, eventpack, sealed
 from .models import Event, Source
@@ -335,7 +333,8 @@ def _read_frames(path: Path, sig: str, with_events: bool) -> Optional[dict]:
             spooled = bool(header.get("spooled"))
             events: list[Event] = []
             with eventpack.gc_paused():
-                for k, rows in enumerate(_ahead(lambda k: _frame(fh, nonce, k, end), chunks), 1):
+                for k in range(1, chunks + 1):
+                    rows = _frame(fh, nonce, k, end)
                     if spooled and k == chunks:
                         _finish(events, pickle.loads(rows))
                     else:
@@ -344,20 +343,6 @@ def _read_frames(path: Path, sig: str, with_events: bool) -> Optional[dict]:
     except Exception as exc:                      # noqa: BLE001 — corrupt cache = miss, never a crash
         _log(f"{path.name} unreadable ({type(exc).__name__}: {exc}); re-parsing")
         return None
-
-
-def _ahead(read: Callable[[int], bytes], n: int) -> Iterator[bytes]:
-    """read(1) ... read(n), each on a thread while the one before is being used: checking and unpacking a
-    frame leaves the interpreter free for the other half of the work."""
-    if n < 3:
-        yield from map(read, range(1, n + 1))
-        return
-    with ThreadPoolExecutor(1) as pool:
-        waiting = deque(pool.submit(read, k) for k in (1, 2))
-        for k in range(3, n + 3):
-            yield waiting.popleft().result()
-            if k <= n:
-                waiting.append(pool.submit(read, k))
 
 
 # --------------------------------------------------------------------------- events written as they are parsed
