@@ -2811,8 +2811,8 @@ class Store:
         """The cache entry of a library source about to be parsed, or None when it will not have one."""
         with self.lock:
             name = self.source_library.get(sid, "")
-            origin = self.source_origin.get(sid, "case")
-        return pool_store.Spool(name, sid) if name and origin == "library" and pool_store.enabled() else None
+            ours = self.source_prefix.get(sid) == f"l{sid}"         # see _cache_library_source
+        return pool_store.Spool(name, sid) if name and ours and pool_store.enabled() else None
 
     def _cache_library_source(self, sid: str, events: list[Event], report: bool = True,
                               spool: Optional[pool_store.Spool] = None,
