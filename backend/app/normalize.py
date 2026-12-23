@@ -95,6 +95,14 @@ _DATEISH_RE = re.compile(
 )
 
 
+# Three or more numbers joined by dots are a version or an address far more often than a date. They are a
+# date when the year is written out, or when two digits of it stand beside a clock time.
+_DOTTED_RE = re.compile(r"(?:(?<![\d.])|:)\d+(?:\.\d+){2,}")
+_DOTTED_DATE_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}|\d{4}\.\d{2}\.\d{2}")
+_DOTTED_SHORT_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{2}|\d{4}\.\d{1,2}\.\d{1,2}")
+_CLOCK_RE = re.compile(r"(?<![\d.])\d{1,2}:\d{2}")
+
+
 # A time with no date. dateutil would put it on 1 January; it dates nothing on its own.
 _TIME_OF_DAY_RE = re.compile(
     r"(?:[A-Za-z]{3,9},? +)?T?\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)? ?(?:[ap]\.?m\.?)? ?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2})?", re.I)
@@ -450,12 +458,20 @@ def _parse_ts_raw(text: str, default_year: Optional[int] = None) -> Optional[dat
     # name before handing it the string at all.
     if not _DATEISH_RE.search(text) or _TIME_OF_DAY_RE.fullmatch(text):
         return None
+    day_first = False
+    dotted = _DOTTED_RE.search(text)
+    if dotted:
+        run = dotted.group()
+        if not (_DOTTED_DATE_RE.fullmatch(run) or (_DOTTED_SHORT_RE.fullmatch(run) and _CLOCK_RE.search(text))):
+            return None
+        # 06.01.2025 is 6 January. Not after a year: dateutil would then read 2025.01.06 as 1 June.
+        day_first = int(run.partition(".")[0]) <= 31
     year = default_year or _now_year()
     try:
-        dt = dtparser.parse(text, fuzzy=False, default=datetime(year, 1, 1, tzinfo=UTC))
+        dt = dtparser.parse(text, fuzzy=False, dayfirst=day_first, default=datetime(year, 1, 1, tzinfo=UTC))
         if not default_year and dt.year == year and _future_day(dt):
             # still to come: last year's, unless the year was written (then this reads the same again)
-            dt = dtparser.parse(text, fuzzy=False, default=datetime(year - 1, 1, 1, tzinfo=UTC))
+            dt = dtparser.parse(text, fuzzy=False, dayfirst=day_first, default=datetime(year - 1, 1, 1, tzinfo=UTC))
     except (ValueError, OverflowError, TypeError):
         return None
     if dt.tzinfo is None:
