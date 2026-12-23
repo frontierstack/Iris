@@ -1066,9 +1066,17 @@ class Store:
                 return
             tmp = case_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-            tmp.replace(case_path)
-        except OSError:
-            pass
+            for wait in (0.02, 0.05, 0.1, 0.2, 0.4, 0):
+                try:
+                    tmp.replace(case_path)
+                    return
+                except PermissionError:      # Windows, while anything has case.json open: it passes
+                    if not wait:
+                        raise
+                    time.sleep(wait)
+        except OSError as exc:
+            print(f"[iris] WARNING: {case_path.parent.name} could not be saved "
+                  f"({config.safe_os_error(exc)}); its latest changes are only in memory", flush=True)
 
     def restore(self, case_id: Optional[str] = None) -> bool:
         """Rebuild the case from cases/<id>/case.json + saved uploads. Returns True if anything was restored."""
