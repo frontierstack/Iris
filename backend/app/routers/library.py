@@ -342,6 +342,17 @@ class AttachBody(BaseModel):
     targetCaseId: str = ""
 
 
+def _uploaded_names(meta: dict) -> dict[str, str]:
+    """On-disk name -> the name it was uploaded under, for the files case.json lists. An archive is one
+    file read by several sources, so its name is the archive's and not the last member's."""
+    out: dict[str, str] = {}
+    for s in meta.get("sources") or []:
+        base = str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if base:
+            out[base] = str(s.get("member") or "").partition("!")[0] or str(s.get("file") or base)
+    return out
+
+
 def _display_name(file_name: str, known: dict[str, str]) -> str:
     if file_name in known:
         return known[file_name]
@@ -538,15 +549,8 @@ def _build_library_listing() -> list[LibraryFile]:
     for cid in cases.case_ids():
         meta = cases._read_meta(cid)
         # on-disk name -> original upload name, for entries the case still knows about
-        known: dict[str, str] = {}
-        for s in meta.get("sources", []) or []:
-            raw = str(s.get("path") or "")
-            base = raw.replace("\\", "/").rsplit("/", 1)[-1]
-            if base:
-                known[base] = str(s.get("file") or base)
-            # one pass over case.json, not two: this loop used to run a second time further down
-            if isinstance(s, dict) and s.get("library"):
-                linked.add(str(s["library"]))
+        known = _uploaded_names(meta)
+        linked.update(str(s["library"]) for s in meta.get("sources") or [] if s.get("library"))
         for name, size in _dir_files(config.upload_dir(cid)):
             display = _display_name(name, known)
             hit = parsed_by_path.get(name)
@@ -1017,10 +1021,7 @@ def attach(body: AttachBody) -> list[Source]:
                     added.extend(mine)
                     continue
             known = cases._read_meta(item.caseId)
-            display = _display_name(item.fileName, {
-                str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]: str(s.get("file") or "")
-                for s in (known.get("sources") or [])
-            })
+            display = _display_name(item.fileName, _uploaded_names(known))
         # COPY the bytes into the case; never materialise them. This branch is reached for a staged
         # file that is NOT in the pool, and the commonest reason for that is that the pool refused it
         # FOR MEMORY — so `read_bytes()` here held the whole of the analyst's 1.15 GB DNS export in

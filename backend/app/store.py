@@ -501,6 +501,7 @@ class Store:
         self._library_loading = self._library_again = False      # see load_library
         self._landing = threading.local()   # .rev: the catalogue this thread checked its new events with
         self._remapping: dict[str, tuple[list[str], list[Optional[str]]]] = {}   # ids and lines before a remap
+        self._library_reading: set[str] = set()     # staged files a thread is reading into the pool
         # >0 while a BULK load (restore / library restore) is running: per-source detection re-runs and
         # index warms are suppressed, because both are O(whole pool) and doing them once per file made
         # restoring 40 library files quadratic (100% CPU for minutes with the API still unreachable).
@@ -1011,13 +1012,13 @@ class Store:
             self.pending = False
             config.upload_dir(self.case_id).mkdir(parents=True, exist_ok=True)
 
-    def save_meta(self) -> None:
     def when_open(self) -> None:
         """Return once no case is being opened. Opening gives a case's own logs the event ids they had; a file
         added before that is done takes numbers from under them, and quoted ids then name other lines."""
         while self._switching:
             time.sleep(0.05)
 
+    def save_meta(self) -> None:
         """Persist case metadata + source list so a restart (e.g. container recreate) can restore the case.
 
         REFUSES while a case switch is in flight. `activate` clears the in-memory case and then reads
@@ -1154,7 +1155,6 @@ class Store:
                 self.created_at = datetime.fromisoformat(meta["created_at"])
             except (KeyError, ValueError):
                 pass
-        restored = False
             # All of the curation before any log: reading the logs back can take minutes, and what is added
             # to the case meanwhile belongs beside this and may not be replaced by it afterwards.
             #
@@ -1168,6 +1168,7 @@ class Store:
                     continue
                 self.case_set[entry.eventId] = entry
             self.case_set_rev += 1
+        restored = False
         # ONE detection pass and ONE index warm for the whole case, not one per file
         opened: dict[str, Any] = {}
         # In the order they took their ids, which is not the order they are listed in when uploads ran side
@@ -1401,6 +1402,7 @@ class Store:
                   f"whose event ids had moved", flush=True)
         return healed
 
+    @staticmethod
     def library_sid(file_name: str) -> str:
         """The source id of a staged library file.
 
@@ -1458,6 +1460,20 @@ class Store:
         read here — it comes back `passthrough` and `add_file` streams it. The 3.35 GB capture bundle is
         why: `expand(filename, data)` cannot look at the first member without the whole archive in RAM.
         """
+        with self.lock:
+            if name in self._library_reading:
+                return []           # another request, or the startup load, is putting it in the pool
+            self._library_reading.add(name)
+        try:
+            out = self._read_library_members(name, display, data, background_ok)
+        finally:
+            with self.lock:
+                self._library_reading.discard(name)
+        self._reapply_mappings(name, out)
+        return out
+
+    def _read_library_members(self, name: str, display: str, data: Optional[bytes],
+                              background_ok: bool) -> list[Source]:
         path = config.LIBRARY_DIR / name
         if data is None:
             expanded = archives.expand_path(display or name, path)
@@ -1670,6 +1686,10 @@ class Store:
                 out.append(src)
                 continue
             parser = parser_by_name(src.parser)
+            if src.parser == "delimited (mapped)":
+                # with its columns: attaching writes them to case.json, which reads the file again
+                parser = DelimitedParser(fields=src.guessedFields, delimiter=src.delimiter,
+                                         family=self._family_for_delimited(src.file))
             with self.lock:
                 if src.id in self.sources:
                     continue
@@ -1959,6 +1979,8 @@ class Store:
         the parse fails the source lands in the pool in state ERROR carrying the reason.
         """
         path = config.LIBRARY_DIR / Path(name).name
+        if path.name in self._library_reading:
+            return []       # clicked twice, or the startup load has reached it
         with open(path, "rb") as probe:   # OSError is the caller's to report, before anything changes
             probe.read(1)
         guard_begin(path.name, reset=True)
@@ -2053,8 +2075,12 @@ class Store:
             return ""
         # what is staged is the FILE, so a member's archive is what it is listed as
         original = member.partition("!")[0] or src.file or "upload.log"
+        with self.lock:
+            mine = [s for s in self.source_order if s == sid or (name and self.source_library.get(s) == name)]
+            mapped = {s: p for s in mine if isinstance(p := self.source_parsers.get(s), DelimitedParser) and p.mapping}
         if not re.fullmatch(r"[0-9a-f]{8}_[A-Za-z0-9._-]+", name):
             name = f"{uuid.uuid4().hex[:8]}_{_plain_name(original)}"
+            mapped = {self.library_sid(name): p for s, p in mapped.items() if s == sid}  # the id it gets there
         config.LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
         target = config.LIBRARY_DIR / name
         try:
@@ -2065,7 +2091,11 @@ class Store:
         # entry the Sources page would show the sanitized on-disk name instead.
         try:
             from .routers.library import _update_library_index  # lazy: routers import the store
-            entry = {"file": original, "size": target.stat().st_size, "uploadedAt": to_iso(datetime.now(UTC))}
+            entry: dict[str, Any] = {"file": original, "size": target.stat().st_size,
+                                     "uploadedAt": to_iso(datetime.now(UTC))}
+            if mapped:
+                entry["mappings"] = {s: {"fields": list(p.mapping), "delimiter": p.delimiter}
+                                     for s, p in mapped.items()}
             # under the ONE index lock — an unlocked read-modify-write here raced the upload lanes
             _update_library_index(lambda idx: idx.__setitem__(name, entry) or True)
         except (OSError, ValueError):
@@ -3080,12 +3110,36 @@ class Store:
         return fam if any(h in lower for h in hints) else "delimited"
 
     def remap_source(self, sid: str, fields: list[str], delimiter: Optional[str]) -> Source:
-        with self.lock:
-            src = self.sources[sid]
-        # source_bytes, not source_paths[sid].read_bytes(): for a member of a staged archive the
-        # recorded path is the CONTAINER, and re-parsing that as the member is how a mapping accepted
-        # on a log inside a zip used to fill the pool with the zip's own bytes.
-        data = self.source_bytes(sid)
+        """Read a source again under the analyst's column names. KeyError when it is not in the pool.
+
+        One reading at a time: a second mapping would put its own copy of every line in the pool, and an
+        interpretation already running would land afterwards and put the guessed columns back."""
+        while True:
+            with self.lock:
+                src = self.sources[sid]
+                if sid not in self._remapping and src.enrich != "enriching" and src.state != "PARSING":
+                    self._remapping[sid] = ([], [])
+                    was = src.enrich
+                    src.enrich = "enriched"     # this IS the interpretation: none may start beside it
+                    break
+            time.sleep(0.05)
+        enrich.QUEUE.cancel(sid)
+        try:
+            try:
+                # source_bytes, not source_paths[sid].read_bytes(): for a member of a staged archive the
+                # recorded path is the CONTAINER, and re-parsing that as the member is how a mapping
+                # accepted on a log inside a zip used to fill the pool with the zip's own bytes.
+                data = self.source_bytes(sid)
+            except Exception:
+                src.enrich = was                # nothing was changed yet
+                if was == "queued":
+                    enrich.QUEUE.submit(sid)
+                raise
+            return self._remap(sid, src, data, list(fields), delimiter)
+        finally:
+            self._remapping.pop(sid, None)
+
+    def _remap(self, sid: str, src: Source, data: bytes, fields: list[str], delimiter: Optional[str]) -> Source:
         parser = DelimitedParser(fields=fields, delimiter=delimiter, family=self._family_for_delimited(src.file))
         self._flush_pending()       # restoring a case: its lines are read but may not be in the pool yet
         ids = self._raw_ids_in_record_order(sid)
@@ -3096,11 +3150,49 @@ class Store:
             src.delimiter = delimiter
             src.guessedFields = list(fields)
             src.state = "PARSING"
+            src.error = src.enrichError = None
+            src.enrichedAt = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._remember_mapping(sid, fields, delimiter)
         self._remove_events_of_many({sid}, keep_curation=True)
         self._parse_source(sid, data, "READY", 0.95)
-        self._remapping.pop(sid, None)
+        if src.state == "ERROR":
+            src.enrich, src.enrichError = "error", src.error  # type: ignore[assignment]
         self._reanchor_case_set()
         return self.sources[sid]
+
+    def _remember_mapping(self, sid: str, fields: list[str], delimiter: Optional[str]) -> None:
+        """case.json keeps the mappings of a case's own sources; a staged file's go with its entry in the
+        library index. The pool cache alone loses them with every new version of the parsers."""
+        from .routers.library import _update_library_index  # lazy: routers import the store
+        name = self.source_library.get(sid, "")
+        if not name or not (config.LIBRARY_DIR / name).is_file():
+            return
+        pool_store.remember_skip(sid, False)
+        row = {"fields": fields, "delimiter": delimiter}
+
+        def put(idx: dict[str, dict]) -> bool:
+            maps = idx.setdefault(name, {}).setdefault("mappings", {})
+            changed = maps.get(sid) != row
+            maps[sid] = row
+            return changed
+        try:
+            _update_library_index(put)
+        except OSError as exc:
+            print(f"[iris] the column mapping of {name} will not survive a restart: "
+                  f"{config.safe_os_error(exc)}", flush=True)
+
+    def _reapply_mappings(self, name: str, added: list[Source]) -> None:
+        """A staged file has just been read again: give its sources the columns the analyst named."""
+        from .routers.library import _library_index
+        maps = (_library_index().get(name) or {}).get("mappings") or {}
+        for src in added:
+            m = maps.get(src.id)
+            if m and src.state != "ERROR":
+                try:
+                    self.remap_source(src.id, m["fields"], m.get("delimiter"))
+                except Exception as exc:  # noqa: BLE001 - the lines are in the pool either way
+                    print(f"[iris] {src.file}: its column mapping could not be applied again: {_why(exc, src.file)}",
+                          flush=True)
 
     def _parse_source(self, sid: str, data: Optional[bytes], state: str, confidence: float) -> None:
         """Parse one source into the pool.
@@ -3410,6 +3502,8 @@ class Store:
         if not events:
             return
         RULES_STORE.load()
+        EXCLUSIONS.load()
+        self._landing.rev = getattr(self._landing, "rev", None) or (RULES_STORE.rev, EXCLUSIONS.rev)
         excl = EXCLUSIONS.matcher()
         ordered = _sort_events(events)
         ts = _epochs(ordered) if ordered else np.zeros(0, dtype=np.float64)
@@ -3506,8 +3600,6 @@ class Store:
             # a correction saw only part of the catalogue, so its suppression tallies are partial;
             # the last FULL pass's whole-pool figures stand until the next one.
             EXCLUSIONS.record(excl.counts())
-        EXCLUSIONS.load()
-        self._landing.rev = getattr(self._landing, "rev", None) or (RULES_STORE.rev, EXCLUSIONS.rev)
         self.rules_fired = int(info["fired"]) + custom  # type: ignore[arg-type]
         return self._detections_fingerprint() != before
 
@@ -3714,6 +3806,11 @@ class Store:
         """
         # A pass that writes the cache back is correcting a stamp an OLDER catalogue produced, and
         # only the whole catalogue can do that — a correction keeps every per-event stamp it finds.
+        #
+        # So is one after events this thread checked before a rule or an exclusion was edited: the pass
+        # that followed the edit could not see them, they were not in the pool yet.
+        rev, self._landing.rev = getattr(self._landing, "rev", None), None
+        full = full or (rev is not None and rev != (RULES_STORE.rev, EXCLUSIONS.rev))
         with self.lock:
             # kept where the running thread will see them: it may be in the middle of a mere correction
             self._detect_full = getattr(self, "_detect_full", False) or full or resave_cache
@@ -3809,11 +3906,6 @@ class Store:
         try:
             from .graph_store import PARTS
             PARTS.prune(set(self.sources))
-        #
-        # So is one after events this thread checked before a rule or an exclusion was edited: the pass
-        # that followed the edit could not see them, they were not in the pool yet.
-        rev, self._landing.rev = getattr(self._landing, "rev", None), None
-        full = full or (rev is not None and rev != (RULES_STORE.rev, EXCLUSIONS.rev))
         except Exception:  # noqa: BLE001 — a cache tidy must never fail a delete
             pass
         if delete_file:

@@ -195,7 +195,12 @@ def map_source(sid: str, body: Mapping) -> Source:
         raise HTTPException(404, "source not found")
     if not body.fields:
         raise HTTPException(400, "fields must not be empty")
-    return STORE.remap_source(sid, body.fields, body.delimiter)
+    try:
+        return STORE.remap_source(sid, body.fields, body.delimiter)
+    except KeyError:
+        if sid in STORE.sources:
+            raise
+        raise HTTPException(404, "the source was deleted while it was being read")
 
 
 def _pending_mapping_ids() -> list[str]:
