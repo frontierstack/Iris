@@ -259,10 +259,10 @@ def _detection_rules(query: str, scope: str) -> list[dict]:
 
 @router.get("/path")
 def path(from_: str = Query(..., alias="from"), to: str = Query(...), maxHops: int = Query(4, ge=1, le=8),
-         scope: str = Query("all", pattern="^(all|case)$")) -> dict:
-    """Shortest chain between two entities — 'how does this IP reach that file?'"""
+         scope: str = Query("all", pattern="^(all|case)$"), sources: str = "") -> dict:
+    """Shortest chain between two entities — 'how does this IP reach that file?' `sources` as in GET /api/graph."""
     gb = STORE.graph_v2(scope)
-    nodes, edges = gb.shortest_path(from_, to, maxHops)
+    nodes, edges = gb.shortest_path(from_, to, maxHops, _files_for(sources))
     return {"found": bool(nodes), "path": [n.model_dump() for n in nodes], "edges": [e.model_dump() for e in edges]}
 
 

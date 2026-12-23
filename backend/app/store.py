@@ -496,8 +496,12 @@ class Store:
         # sid -> the number its first event id was assigned from. See `_assign_ids`; persisted so a
         # reload reproduces the ids a case set already cites.
         self.source_id_base: dict[str, int] = {}
+        # sid -> the highest number ever given to a line of this library source; see `_hand_back_ids`
+        self._id_top: dict[str, int] = {}
         self._library_loading = self._library_again = False      # see load_library
+        self._landing = threading.local()   # .rev: the catalogue this thread checked its new events with
         self._remapping: dict[str, tuple[list[str], list[Optional[str]]]] = {}   # ids and lines before a remap
+        self._library_reading: set[str] = set()     # staged files a thread is reading into the pool
         # >0 while a BULK load (restore / library restore) is running: per-source detection re-runs and
         # index warms are suppressed, because both are O(whole pool) and doing them once per file made
         # restoring 40 library files quadratic (100% CPU for minutes with the API still unreachable).
@@ -722,7 +726,10 @@ class Store:
             # rolling merge - see search.note_append.
             self._append_hint = None
             events, ts, index = self._pool_now()
-            self.events, self.ts, self.event_index, _ = pool.remove(events, ts, index, set(index.sids) - keep)
+            events, ts, index, _ = pool.remove(events, ts, index, set(index.sids) - keep)
+            for sid in keep - self.source_prefix.keys():
+                events, index = self._as_library_ids(sid, events, index)
+            self.events, self.ts, self.event_index = events, ts, index
             self.case_set = OrderedDict()
             self.notes: list[CaseNote] = []
             self.summary = ""
@@ -743,6 +750,25 @@ class Store:
             self.charts = []
             self._event_seq = 0
             self.source_id_base = {}
+
+    def _as_library_ids(self, sid: str, events: list[Event], index: pool.IdIndex) -> tuple[list[Event], pool.IdIndex]:
+        """(events, index) with a source taken out of a case numbered as a library file. Its `e` ids are the
+        closing case's, and the next case counts from its own start."""
+        rows = index.rows([sid]).tolist()
+        name = self.source_library.get(sid, "")
+        prefix = f"l{sid if self.source_member.get(sid) or not name else Store.library_sid(name)}"
+        base = self.source_id_base.get(sid, 0)
+        self.source_prefix[sid] = prefix
+        if not rows:
+            return events, index
+        events = list(events)
+        top = 0
+        for i in rows:
+            n = int(events[i].id[1:], 16) - base
+            events[i] = events[i].model_copy(update={"id": f"{prefix}{n:x}"})
+            top = max(top, n)
+        self._id_top[sid] = top
+        return events, pool.IdIndex.build(events)
 
     def clear_all(self, reset_settings: bool = False) -> dict[str, int]:
         """Wipe the whole WORKSPACE — disk AND memory — and hand back a reserved (pending) case id.
@@ -986,6 +1012,12 @@ class Store:
             self.pending = False
             config.upload_dir(self.case_id).mkdir(parents=True, exist_ok=True)
 
+    def when_open(self) -> None:
+        """Return once no case is being opened. Opening gives a case's own logs the event ids they had; a file
+        added before that is done takes numbers from under them, and quoted ids then name other lines."""
+        while self._switching:
+            time.sleep(0.05)
+
     def save_meta(self) -> None:
         """Persist case metadata + source list so a restart (e.g. container recreate) can restore the case.
 
@@ -1019,6 +1051,8 @@ class Store:
                     "graph_nodes": list(self.graph_nodes), "event_links": list(self.event_links),
                     "charts": list(self.charts), "snapshot": snap,
                     "event_count": sum(self.sources[s].events for s in self.case_source_ids()),
+                    # no id up to here may name another line, even once the file that had it is deleted
+                    "eventSeq": self._event_seq,
                     "sources": [
                         self.source_unread[sid] if sid in self.source_unread and not self.sources[sid].events else
                         {"id": sid, "file": self.sources[sid].file, "path": str(self.source_paths.get(sid, "")),
@@ -1121,11 +1155,29 @@ class Store:
                 self.created_at = datetime.fromisoformat(meta["created_at"])
             except (KeyError, ValueError):
                 pass
+            # All of the curation before any log: reading the logs back can take minutes, and what is added
+            # to the case meanwhile belongs beside this and may not be replaced by it afterwards.
+            #
+            # An entry is kept even when its event is not (yet) in the pool: it is the analyst's record, not
+            # a view of the pool. Dropping it here and saving below deleted timelines for good.
+            self.case_set = OrderedDict()
+            for raw in meta.get("case_set") or []:
+                try:
+                    entry = CaseSetEntry.model_validate(raw)
+                except Exception:
+                    continue
+                self.case_set[entry.eventId] = entry
+            self.case_set_rev += 1
         restored = False
         # ONE detection pass and ONE index warm for the whole case, not one per file
         opened: dict[str, Any] = {}
+        # In the order they took their ids, which is not the order they are listed in when uploads ran side
+        # by side: the counter below only moves up, so out of order a file would start at another number.
+        saved = [s for s in meta.get("sources", []) if isinstance(s, dict)]
+        order = [str(s.get("id") or "") for s in saved]
+        saved.sort(key=_id_base)
         with self.bulk_load():
-            for src in meta.get("sources", []):
+            for src in saved:
                 raw = str(src.get("path") or "")
                 path = Path(raw)
                 # case.json is data, not code: an absolute path in it is only trusted when it stays
@@ -1147,14 +1199,15 @@ class Store:
                 # Replay the id base this source was parsed with, so `e4` comes back as `e4`. Restore
                 # is sequential and holds no other writer, so setting the counter here is enough — the
                 # assignment itself takes the store lock a moment later.
-                try:
-                    id_base = int(src.get("idBase") or 0)
-                except (TypeError, ValueError):
-                    id_base = 0
-                if id_base:
+                if id_base := _id_base(src):
                     with self.lock:
                         self._event_seq = max(self._event_seq, id_base)
                 got = self._restore_source(src, path, opened)
+                if ("eventSeq" not in meta and got.enrich in ("raw", "queued") and got.events != src.get("events")
+                        and not self.source_prefix.get(got.id)):
+                    # Written by a build that numbered the parsed records from scratch: these ids meant
+                    # other lines, so they may not come back.
+                    self._renumber_pending(got.id)
                 if src.get("mapping") and got.id not in self.source_unread:
                     try:
                         self.remap_source(src["id"], src["mapping"], src.get("delimiter"))
@@ -1163,22 +1216,10 @@ class Store:
                 restored = True
             opened.clear()
         with self.lock:
-            self.case_set = OrderedDict()
-            for raw in meta.get("case_set") or []:
-                try:
-                    entry = CaseSetEntry.model_validate(raw)
-                except Exception:
-                    continue
-                # KEEP IT even when the event is not (yet) in the pool. This line used to be
-                # `if entry.eventId in self.event_index`, and `save_meta()` runs a few lines below — so a
-                # reload in which the ids came out different silently deleted the analyst's timeline AND
-                # WROTE THAT BACK, permanently. Reported as "when viewing a case, and leaving, the
-                # timeline events disappear and do not show up again", and the same for the graph.
-                # A curated entry is the ANALYST'S record, not a view of the pool: it survives a source
-                # being removed, a re-parse, a restart. The screens already render an entry whose event
-                # cannot be resolved as "event not in the pool", which is the honest answer; deleting it
-                # is not.
-                self.case_set[entry.eventId] = entry
+            here = set(order)
+            self.source_order = ([s for s in self.source_order if s not in here]
+                                 + [s for s in order if s in self.sources])
+            self._event_seq = max(self._event_seq, _whole(meta.get("eventSeq")))
             # migrate the pre-case-set format: a bare list of pinned event ids
             for eid in meta.get("pinned") or []:
                 if isinstance(eid, str) and eid in self.event_index and eid not in self.case_set:
@@ -1186,6 +1227,19 @@ class Store:
         self._reanchor_case_set()
         self.save_meta()
         return restored
+
+    def _renumber_pending(self, sid: str) -> None:
+        """Fresh ids for a source `restore` has just read, before its lines reach the pool."""
+        self._flush_pending()
+        evs = [e.model_copy() for e in self._events_of([sid])]
+        with self.lock:
+            base = self.source_id_base[sid] = self._event_seq
+            self._event_seq += len(evs)
+        fresh = {old: f"e{n:x}" for n, old in enumerate(self._raw_ids_in_record_order(sid), base + 1)}
+        for e in evs:
+            e.id = fresh[e.id]
+        self._remove_events_of_many({sid}, keep_curation=True)
+        self._append_events(evs, sid)
 
     def _restore_source(self, src: dict[str, Any], path: Path, opened: dict[str, Any]) -> Source:
         """Put one case.json source back. What cannot be read becomes an ERROR source naming the file:
@@ -1348,6 +1402,7 @@ class Store:
                   f"whose event ids had moved", flush=True)
         return healed
 
+    @staticmethod
     def library_sid(file_name: str) -> str:
         """The source id of a staged library file.
 
@@ -1407,6 +1462,20 @@ class Store:
         read here — it comes back `passthrough` and `add_file` streams it. The 3.35 GB capture bundle is
         why: `expand(filename, data)` cannot look at the first member without the whole archive in RAM.
         """
+        with self.lock:
+            if name in self._library_reading:
+                return []           # another request, or the startup load, is putting it in the pool
+            self._library_reading.add(name)
+        try:
+            out = self._read_library_members(name, display, data, background_ok)
+        finally:
+            with self.lock:
+                self._library_reading.discard(name)
+        self._reapply_mappings(name, out)
+        return out
+
+    def _read_library_members(self, name: str, display: str, data: Optional[bytes],
+                              background_ok: bool) -> list[Source]:
         path = config.LIBRARY_DIR / name
         if data is None:
             expanded = archives.expand_path(display or name, path)
@@ -1621,6 +1690,10 @@ class Store:
                 out.append(src)
                 continue
             parser = parser_by_name(src.parser)
+            if src.parser == "delimited (mapped)":
+                # with its columns: attaching writes them to case.json, which reads the file again
+                parser = DelimitedParser(fields=src.guessedFields, delimiter=src.delimiter,
+                                         family=self._family_for_delimited(src.file))
             with self.lock:
                 if src.id in self.sources:
                     continue
@@ -1910,6 +1983,8 @@ class Store:
         the parse fails the source lands in the pool in state ERROR carrying the reason.
         """
         path = config.LIBRARY_DIR / Path(name).name
+        if path.name in self._library_reading:
+            return []       # clicked twice, or the startup load has reached it
         with open(path, "rb") as probe:   # OSError is the caller's to report, before anything changes
             probe.read(1)
         guard_begin(path.name, reset=True)
@@ -2004,8 +2079,12 @@ class Store:
             return ""
         # what is staged is the FILE, so a member's archive is what it is listed as
         original = member.partition("!")[0] or src.file or "upload.log"
+        with self.lock:
+            mine = [s for s in self.source_order if s == sid or (name and self.source_library.get(s) == name)]
+            mapped = {s: p for s in mine if isinstance(p := self.source_parsers.get(s), DelimitedParser) and p.mapping}
         if not re.fullmatch(r"[0-9a-f]{8}_[A-Za-z0-9._-]+", name):
             name = f"{uuid.uuid4().hex[:8]}_{_plain_name(original)}"
+            mapped = {self.library_sid(name): p for s, p in mapped.items() if s == sid}  # the id it gets there
         config.LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
         target = config.LIBRARY_DIR / name
         try:
@@ -2016,7 +2095,11 @@ class Store:
         # entry the Sources page would show the sanitized on-disk name instead.
         try:
             from .routers.library import _update_library_index  # lazy: routers import the store
-            entry = {"file": original, "size": target.stat().st_size, "uploadedAt": to_iso(datetime.now(UTC))}
+            entry: dict[str, Any] = {"file": original, "size": target.stat().st_size,
+                                     "uploadedAt": to_iso(datetime.now(UTC))}
+            if mapped:
+                entry["mappings"] = {s: {"fields": list(p.mapping), "delimiter": p.delimiter}
+                                     for s, p in mapped.items()}
             # under the ONE index lock — an unlocked read-modify-write here raced the upload lanes
             _update_library_index(lambda idx: idx.__setitem__(name, entry) or True)
         except (OSError, ValueError):
@@ -2527,6 +2610,14 @@ class Store:
                 src.state, src.error = "ERROR", msg  # type: ignore[assignment]
         self.bump()
 
+    def record_number(self, e: Event) -> int:
+        """Which record of its file this event was read from, counting from 0, as its id says it."""
+        prefix = self.source_prefix.get(e.sourceId, "") or "e"
+        try:
+            return max(0, int(e.id[len(prefix):], 16) - self.source_id_base.get(e.sourceId, 0) - 1)
+        except ValueError:
+            return 0
+
     def _raw_ids_in_record_order(self, sid: str) -> list[str]:
         """This source's phase-1 event ids, in the order its RECORDS were read.
 
@@ -2628,28 +2719,9 @@ class Store:
             return enrich.EnrichResult(sid=sid, ok=False, error=msg)
 
         one_to_one = len(events) == len(old_ids)
-        remap: dict[str, str] = {}
+        remap: dict[str, str] = {}       # nothing to move: a line that is still there keeps its id
         try:
-            if one_to_one:
-                # the ids the analyst may already have cited stay exactly where they are
-                for ev, old in zip(events, old_ids):
-                    ev.id = old
-            else:
-                with self.lock:
-                    prefix = self.source_prefix.get(sid, "")
-                    base = self._event_seq
-                    self.source_id_base[sid] = base
-                    if not prefix:
-                        self._event_seq += len(events)
-                for i, ev in enumerate(events):
-                    ev.id = f"{prefix}{i + 1:x}" if prefix else f"e{base + i + 1:x}"
-                # a citation follows its RAW TEXT, which is the one thing both phases agree on
-                by_raw: dict[str, str] = {}
-                for ev in events:
-                    by_raw.setdefault(ev.raw, ev.id)
-                for e in self._events_of([sid]):
-                    if e.raw in by_raw:
-                        remap[e.id] = by_raw[e.raw]
+            self._hand_back_ids(sid, events, old_ids, self._raws_of(sid, old_ids), pair=True)
             events = _sort_events(events)
             with self.lock:
                 gone = sid not in self.sources
@@ -3046,26 +3118,89 @@ class Store:
         return fam if any(h in lower for h in hints) else "delimited"
 
     def remap_source(self, sid: str, fields: list[str], delimiter: Optional[str]) -> Source:
-        with self.lock:
-            src = self.sources[sid]
-        # source_bytes, not source_paths[sid].read_bytes(): for a member of a staged archive the
-        # recorded path is the CONTAINER, and re-parsing that as the member is how a mapping accepted
-        # on a log inside a zip used to fill the pool with the zip's own bytes.
-        data = self.source_bytes(sid)
+        """Read a source again under the analyst's column names. KeyError when it is not in the pool.
+
+        One reading at a time: a second mapping would put its own copy of every line in the pool, and an
+        interpretation already running would land afterwards and put the guessed columns back."""
+        while True:
+            with self.lock:
+                src = self.sources[sid]
+                if sid not in self._remapping and src.enrich != "enriching" and src.state != "PARSING":
+                    self._remapping[sid] = ([], [])
+                    was = src.enrich
+                    src.enrich = "enriched"     # this IS the interpretation: none may start beside it
+                    break
+            time.sleep(0.05)
+        enrich.QUEUE.cancel(sid)
+        try:
+            try:
+                # source_bytes, not source_paths[sid].read_bytes(): for a member of a staged archive the
+                # recorded path is the CONTAINER, and re-parsing that as the member is how a mapping
+                # accepted on a log inside a zip used to fill the pool with the zip's own bytes.
+                data = self.source_bytes(sid)
+            except Exception:
+                src.enrich = was                # nothing was changed yet
+                if was == "queued":
+                    enrich.QUEUE.submit(sid)
+                raise
+            return self._remap(sid, src, data, list(fields), delimiter)
+        finally:
+            self._remapping.pop(sid, None)
+
+    def _remap(self, sid: str, src: Source, data: bytes, fields: list[str], delimiter: Optional[str]) -> Source:
         parser = DelimitedParser(fields=fields, delimiter=delimiter, family=self._family_for_delimited(src.file))
+        self._flush_pending()       # restoring a case: its lines are read but may not be in the pool yet
         ids = self._raw_ids_in_record_order(sid)
-        self._remapping[sid] = (ids, [e.raw if (e := self.event(i)) else None for i in ids])
+        self._remapping[sid] = (ids, self._raws_of(sid, ids))
         with self.lock:
             self.source_parsers[sid] = parser
             src.parser = parser.name
             src.delimiter = delimiter
             src.guessedFields = list(fields)
             src.state = "PARSING"
+            src.error = src.enrichError = None
+            src.enrichedAt = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._remember_mapping(sid, fields, delimiter)
         self._remove_events_of_many({sid}, keep_curation=True)
         self._parse_source(sid, data, "READY", 0.95)
-        self._remapping.pop(sid, None)
+        if src.state == "ERROR":
+            src.enrich, src.enrichError = "error", src.error  # type: ignore[assignment]
         self._reanchor_case_set()
         return self.sources[sid]
+
+    def _remember_mapping(self, sid: str, fields: list[str], delimiter: Optional[str]) -> None:
+        """case.json keeps the mappings of a case's own sources; a staged file's go with its entry in the
+        library index. The pool cache alone loses them with every new version of the parsers."""
+        from .routers.library import _update_library_index  # lazy: routers import the store
+        name = self.source_library.get(sid, "")
+        if not name or not (config.LIBRARY_DIR / name).is_file():
+            return
+        pool_store.remember_skip(sid, False)
+        row = {"fields": fields, "delimiter": delimiter}
+
+        def put(idx: dict[str, dict]) -> bool:
+            maps = idx.setdefault(name, {}).setdefault("mappings", {})
+            changed = maps.get(sid) != row
+            maps[sid] = row
+            return changed
+        try:
+            _update_library_index(put)
+        except OSError as exc:
+            print(f"[iris] the column mapping of {name} will not survive a restart: "
+                  f"{config.safe_os_error(exc)}", flush=True)
+
+    def _reapply_mappings(self, name: str, added: list[Source]) -> None:
+        """A staged file has just been read again: give its sources the columns the analyst named."""
+        from .routers.library import _library_index
+        maps = (_library_index().get(name) or {}).get("mappings") or {}
+        for src in added:
+            m = maps.get(src.id)
+            if m and src.state != "ERROR":
+                try:
+                    self.remap_source(src.id, m["fields"], m.get("delimiter"))
+                except Exception as exc:  # noqa: BLE001 - the lines are in the pool either way
+                    print(f"[iris] {src.file}: its column mapping could not be applied again: {_why(exc, src.file)}",
+                          flush=True)
 
     def _parse_source(self, sid: str, data: Optional[bytes], state: str, confidence: float) -> None:
         """Parse one source into the pool.
@@ -3230,34 +3365,41 @@ class Store:
             # enrichment assigns them itself: the whole point is to reuse the ids the raw phase handed
             # out, which are already cited by case sets, notes and indicators
             return events, skew, unmapped
-        ids, raws = self._remapping.get(sid, ((), ()))
-        if ids and len(ids) == len(events) and all(e.raw == r for e, r in zip(events, raws)):
-            # a remap that reads the same lines: whatever cites one of them stays true
-            for ev, eid in zip(events, ids):
-                ev.id = eid
-            return _sort_events(events), skew, unmapped
+        self._hand_back_ids(sid, events, *self._remapping.get(sid, ([], [])))
+        return _sort_events(events), skew, unmapped
+
+    def _raws_of(self, sid: str, ids: list[str]) -> list[str]:
+        """The lines these ids of one source stand for, in the order of `ids`."""
+        evs = self._events_of([sid])
+        if len(evs) == len(ids) and all(e.id == i for e, i in zip(evs, ids)):
+            return [e.raw for e in evs]
+        by_id = {e.id: e.raw for e in evs}
+        return [by_id.get(i, "") for i in ids]
+
+    def _hand_back_ids(self, sid: str, events: list[Event], ids: list[str], raws: list[str],
+                       pair: bool = False) -> None:
+        """Number a source's records, given in file order. Every id is quoted as plain text somewhere, so a
+        record whose line already had an id gets it back and the rest get numbers this source never used.
+
+        `ids`/`raws` are what the source holds now, in file order. `pair`: see `_keep_ids`.
+        """
+        new = _keep_ids(events, ids, raws, pair) if ids else range(len(events))
         with self.lock:
             prefix = self.source_prefix.get(sid, "")
-            base = self._event_seq
-            # Remember where this source's ids START. Persisted per source in case.json (`idBase`) and
-            # replayed by `restore`, because the legacy global counter is only stable if the SAME
-            # sources are parsed in the SAME order into a pool of the same size — and they are not: an
-            # upload lands in a pool that already holds other sources, while a restore starts from an
-            # empty one. That mismatch is what made a case's own event ids differ from the ids its
-            # case set cites.
-            self.source_id_base[sid] = base
-            if not prefix:
-                # legacy global counter: ids are e1, e2, … in ingest order. Case sources KEEP it so event
-                # ids already persisted in a case set do not move under an analyst's feet.
-                self._event_seq += len(events)
-        if prefix:
-            for i, ev in enumerate(events):
-                ev.id = f"{prefix}{i + 1:x}"
-        else:
-            for i, ev in enumerate(events):
-                ev.id = f"e{base + i + 1:x}"
-        events = _sort_events(events)
-        return events, skew, unmapped
+            if prefix:
+                top = self._id_top.get(sid, 0)
+                base = max(top, int(ids[-1][len(prefix):], 16)) if ids else 0
+                self._id_top[sid] = max(top, base + len(new))
+            else:
+                base = self._event_seq
+                self._event_seq += len(new)
+                if not ids:
+                    # Where this source's ids START, persisted as `idBase` and replayed by `restore`: a
+                    # reload reads the same sources into a pool of another size.
+                    self.source_id_base[sid] = base
+        prefix = prefix or "e"
+        for n, k in enumerate(new, base + 1):
+            events[k].id = f"{prefix}{n:x}"
 
     def _normalize(self, sid: str, filename: str, family: str, parsed: list[ParsedEvent]) -> tuple[list[Event], Optional[float], int]:
         """Single-batch normalization. The per-record work lives in parsers.parallel.normalize_batch so
@@ -3368,6 +3510,8 @@ class Store:
         if not events:
             return
         RULES_STORE.load()
+        EXCLUSIONS.load()
+        self._landing.rev = getattr(self._landing, "rev", None) or (RULES_STORE.rev, EXCLUSIONS.rev)
         excl = EXCLUSIONS.matcher()
         ordered = _sort_events(events)
         ts = _epochs(ordered) if ordered else np.zeros(0, dtype=np.float64)
@@ -3454,11 +3598,12 @@ class Store:
         # the _prx hoisting fixed. `record` publishes what it actually suppressed, which is what keeps a
         # suppression list from being invisible on the screen that manages it.
         excl = EXCLUSIONS.matcher()
-        info = run_rules(self.events, self.ts, disabled=RULES_STORE.detection_disabled(),
+        events, ts, _ = self._pool_now()        # one pool for the whole pass, with the times that belong to it
+        info = run_rules(events, ts, disabled=RULES_STORE.detection_disabled(),
                          overrides=RULES_STORE.detection_overrides(),
                          params=RULES_STORE.detection_params(),
                          exclude=excl, progress=progress, correction=correction)
-        custom = RULES_STORE.apply_all(self.events, excl, correction=correction)
+        custom = RULES_STORE.apply_all(events, excl, correction=correction)
         if not correction:
             # a correction saw only part of the catalogue, so its suppression tallies are partial;
             # the last FULL pass's whole-pool figures stand until the next one.
@@ -3577,7 +3722,8 @@ class Store:
         Used to decide whether a case switch has to re-run detections. Sources are a few dozen entries,
         so this is free; the pass it can skip is minutes.
         """
-        return tuple(sorted((sid, s.events, s.range) for sid, s in self.sources.items()))
+        return tuple(sorted((sid, s.events, s.range, self.source_prefix.get(sid, ""))
+                            for sid, s in self.sources.items()))
 
     def _remove_events_of(self, sid: str) -> None:
         self._remove_events_of_many({sid})
@@ -3668,6 +3814,11 @@ class Store:
         """
         # A pass that writes the cache back is correcting a stamp an OLDER catalogue produced, and
         # only the whole catalogue can do that — a correction keeps every per-event stamp it finds.
+        #
+        # So is one after events this thread checked before a rule or an exclusion was edited: the pass
+        # that followed the edit could not see them, they were not in the pool yet.
+        rev, self._landing.rev = getattr(self._landing, "rev", None), None
+        full = full or (rev is not None and rev != (RULES_STORE.rev, EXCLUSIONS.rev))
         with self.lock:
             # kept where the running thread will see them: it may be in the middle of a mere correction
             self._detect_full = getattr(self, "_detect_full", False) or full or resave_cache
@@ -3784,8 +3935,11 @@ class Store:
 
     # ------------------------------------------------------------- queries
     def event(self, eid: str) -> Optional[Event]:
-        i = self.event_index.get(eid)
-        return self.events[i] if i is not None else None
+        i, events = self.event_index.get(eid), self.events
+        if i is not None and not (i < len(events) and events[i].id == eid):
+            with self.lock:             # the pool was replaced between the two reads
+                i, events = self.event_index.get(eid), self.events
+        return events[i] if i is not None else None
 
     # ------------------------------------------------------------- case set
     def add_to_case(self, eid: str, labels: Optional[list[str]] = None, note: Optional[str] = None,
@@ -3921,8 +4075,9 @@ class Store:
     def case_set_events(self) -> list[Event]:
         """Case-set events in timestamp order (the analyzer needs them sorted)."""
         with self.lock:
-            idx = [self.event_index[e] for e in self.case_set if e in self.event_index]
-        return sorted((self.events[i] for i in idx), key=ts_key)
+            events, index = self.events, self.event_index
+            got = [index.get(e) for e in self.case_set]
+        return sorted((events[i] for i in got if i is not None), key=ts_key)
 
     def case_labels(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -4055,33 +4210,37 @@ class Store:
         from . import graph_store
         from .graph import GRAPH_CACHE, GraphBuilder
 
-        events, _ = self._scope_events(scope)
-        # `_scope_events` took and released the store lock; nothing below holds it. The multi-process
-        # extraction dispatches from THIS thread, so holding it here would put the store lock in the
-        # hands of a thread that blocks on subprocesses.
+        # The events, their positions by id, and the name a saved graph of exactly these events has. A log
+        # that lands in between would give the old events' graph the new pool's name, for good.
+        for _ in range(3):
+            whole, _, index = self._pool_now()
+            rev, events = self.case_set_rev, whole
+            if scope == "case":
+                events = self.case_set_events()
+                index = {e.id: i for i, e in enumerate(events)}
+            sig = graph_store.signature(self, scope)
+            if self.events is whole and self.case_set_rev == rev:
+                break
+        else:
+            sig = ""                    # logs keep landing: neither looked up nor saved
+        # Nothing below holds the store lock: this thread waits for the extraction processes.
         cancelled = (lambda: self._derived_key(scope) != cancel_key) if cancel_key else None
         # A restart re-parses the same library into the same pool; the graph built last time is that
         # pool's graph. graph_store keys on the pool's CONTENT and stores event references as ids, so
         # a hit is exact and a miss is silent. This is what makes the graph usable within seconds of a
         # restart instead of after a 60-190 s extraction.
-        sig = graph_store.signature(self, scope)
-        pre = graph_store.load(self, scope, sig)
-        groups = sigs = index = cache = None
+        pre = graph_store.load(self, scope, sig, index) if sig else None
+        groups = sigs = cache = None
         if pre is None and events:
             # Per-source extraction with a per-source partial cache (graph_parts): a rebuild costs the
-            # sources that CHANGED. Scope 'all' is the pool, whose ids `event_index` already maps;
-            # scope 'case' is a subset with its own positions, and small — no cache for it.
+            # sources that CHANGED. A case set is small, so it has no cache.
             groups, sigs = self._graph_groups(events)
-            if scope == "all":
-                index = pool.index_of(events, self._pool_now()[2])
-                cache = graph_store.PARTS
-            else:
-                index = {e.id: i for i, e in enumerate(events)}
+            cache = graph_store.PARTS if scope == "all" else None
         gb = GraphBuilder(events, progress=lambda i: GRAPH_CACHE.tick(scope, i), cancelled=cancelled,
                           preloaded=pre, groups=groups, sigs=sigs, index=index, cache=cache)
         if gb.build_note:
             print(f"[iris] graph: {gb.build_note}", flush=True)
-        if pre is None and events:
+        if pre is None and events and sig:
             graph_store.save(self, scope, gb, sig)
         return gb
 
@@ -4481,6 +4640,75 @@ def _clean_labels(labels: Optional[list[str]]) -> list[str]:
 # one. `ts_key` and `_iso_to_epoch` must agree on that ordering or the array and the list disagree.
 def ts_key(e: "Event") -> tuple[int, str]:
     return (1, "") if not e.ts else (0, e.ts)
+
+
+def _whole(v: Any) -> int:
+    """A number read back from case.json, 0 for anything that is not one."""
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _id_base(src: dict[str, Any]) -> int:
+    return _whole(src.get("idBase"))
+
+
+def _keep_ids(events: list[Event], ids: list[str], raws: list[str], pair: bool = False) -> list[int]:
+    """Give each record the id its line had; returns the positions of those that had none (id "").
+
+    Both sides are in file order. Reading a file another way drops lines (a header) or joins several into
+    one record (a quoted cell, a stack trace), so a record is the first line it holds, looked for from
+    where the last one was found and then anywhere: a line an earlier reading left out got a number after
+    all the others. `pair` also matches the records of a stretch nothing matched when it is as long as the
+    lines it stands for and the two sides are as long overall: a parser that respells each line.
+    """
+    left: list[int] = []
+    n = len(ids)
+    used = bytearray(n)
+    pair = pair and len(events) == n
+    i = gap = 0                   # the next line, and where in `left` the current stretch began
+    order = hashes = None         # an index over the lines, built when a near look fails
+
+    def settle(upto: int) -> None:
+        """Lines i..upto matched no record; neither did left[gap:]."""
+        nonlocal gap
+        if pair and len(left) - gap == upto - i and not any(used[i:upto]):
+            for k, p in zip(left[gap:], range(i, upto)):
+                events[k].id = ids[p]
+                used[p] = 1
+            del left[gap:]
+        gap = len(left)
+
+    for k, ev in enumerate(events):
+        raw = ev.raw
+        if i < n and raws[i] == raw and not used[i]:
+            j = i
+        else:
+            first = raw.split("\n", 1)[0].strip()
+            j = next((p for p in range(i, min(n, i + 8)) if raws[p].strip() == first and not used[p]), -1)
+            if j < 0 and first and n:
+                if order is None:
+                    h = np.fromiter((hash(r.strip()) for r in raws), dtype=np.int64, count=n)
+                    order = np.argsort(h, kind="stable")
+                    hashes = h[order]
+                at = int(np.searchsorted(hashes, hash(first)))
+                end = int(np.searchsorted(hashes, hash(first), side="right"))
+                here = at + int(np.searchsorted(order[at:end], i))
+                j = next((p for span in (order[here:end], order[at:here]) for p in map(int, span)
+                          if not used[p] and raws[p].strip() == first), -1)
+        if j < 0:
+            ev.id = ""
+            left.append(k)
+            continue
+        if len(left) > gap:
+            settle(j)
+        ev.id = ids[j]
+        used[j] = 1
+        i = j + 1
+    if len(left) > gap:
+        settle(n)
+    return left
 
 
 def _ids_in_suffix_order(ids: list[str], prefix: str) -> Optional[list[str]]:

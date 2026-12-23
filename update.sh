@@ -45,7 +45,7 @@ STASH=0
 RESTART=1
 BRANCH=""
 REMOTE=origin
-PORT="${IRIS_PORT:-8000}"
+PORT="${IRIS_PORT:-}"
 ADOPT=0
 NO_INSTALL=0
 
@@ -71,7 +71,7 @@ case "$MODE" in auto|docker|local|none) ;; *) echo "[iris] --mode must be auto, 
 
 BIND_HOST="${IRIS_BIND_HOST:-127.0.0.1}"
 case "$BIND_HOST" in 0.0.0.0|::|"*"|"") BIND_HOST="127.0.0.1" ;; esac
-URL="http://${BIND_HOST}:${PORT}"
+URL="http://${BIND_HOST}:${PORT:-8000}"
 STEP=0
 if [ -t 1 ]; then C_DIM=$'\033[90m'; C_CY=$'\033[36m'; C_GR=$'\033[32m'; C_YE=$'\033[33m'; C_RE=$'\033[31m'; C_B=$'\033[1m'; C_0=$'\033[0m'
 else C_DIM=''; C_CY=''; C_GR=''; C_YE=''; C_RE=''; C_B=''; C_0=''; fi
@@ -556,6 +556,8 @@ if [ "$RESTART" = "0" ]; then
 elif [ "$INSTALL" = "docker" ]; then
   step "Rebuilding and restarting the Docker install"
   info "start.sh --build: new image, container recreated, health checked, the old image removed"
+  # The update may not move Iris: it goes back on the port the container is on.
+  [ -n "$PORT" ] || PORT="$(docker inspect iris --format '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}}{{end}}{{end}}' 2>/dev/null || true)"
   ./start.sh --build --no-browser --port="$PORT" || die "the rebuild failed - the code is updated; fix the error above and run ./start.sh --build (or ./update.sh rollback)"
 elif [ "$INSTALL" = "local" ]; then
   step "Refreshing the local install"

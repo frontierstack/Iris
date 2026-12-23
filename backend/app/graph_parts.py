@@ -23,8 +23,8 @@ Two representation decisions make a cached partial legal across pool versions:
   * **The per-node head/tail are re-derived at the final fold, not replayed.** The serial build kept
     the first `_HEAD` and last `_TAIL` pool indices of each node in encounter order. The global first
     200 of a node's events is a subset of the union of its per-source first-200s (an event among the
-    global first 200 is within its own source's first 200), so the fold unions the heads, resolves to
-    indices, and keeps the 200 smallest; likewise the 200 largest for the tail window, which
+    global first 200 is within its own source's first 200), so the fold unions the heads and
+    `materialise` keeps the 200 smallest positions; likewise the 200 largest for the tail window, which
     `_finalise` turns into the ring `_NodeAgg.add` would have built. Edge `events` (first 20) the
     same way.
 
@@ -42,6 +42,7 @@ in-process extraction: slower, but the API keeps answering and the process stays
 from __future__ import annotations
 
 import os
+import pickle
 import sys
 import time
 from array import array
@@ -52,6 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 import numpy as np
 
 from .models import SEV_ORDER
+from .pool_store import _no_gc
 
 # Approximate resident cost of one spawn worker once the app is imported, plus a chunk in flight.
 WORKER_MB = 300
@@ -60,6 +62,7 @@ RESERVE_MB = 1024
 MAX_WORKERS = 6
 CHUNK_EVENTS = 25_000
 CHUNK_TIMEOUT = 300.0
+EDGE_EVENTS = 20          # event ids kept per relation: the first ones in the pool
 # Extract in-process below this many events in the source — a process round trip is not worth it.
 MIN_PARALLEL_EVENTS = 50_000
 
@@ -170,45 +173,61 @@ def pack(events: list, idx: Iterable[int]) -> list:
 # `head_ids` are the node's first _HEAD events IN THIS SLICE (pool order), `tail_ids` its last _TAIL.
 
 def extract_chunk(rows: list) -> tuple:
-    """WORKER ENTRY POINT (also run in-process). `graph.aggregate` over the rows, flattened to a partial."""
+    """`graph.aggregate` over the rows, flattened to a partial."""
     from . import graph
-    shims = [_Row(*r) for r in rows]
-    nodes: dict[str, Any] = {}
-    edges: dict[tuple[str, str, str], Any] = {}
-    graph.aggregate(shims, nodes, edges, 0)
-    ids = [s.id for s in shims]
-    node_rows = []
-    for nid, n in nodes.items():
-        head = [ids[i] for i in n.events]
-        tail = [ids[i] for i in n.recent()[-graph._TAIL:]] if len(n.tail) else []
-        node_rows.append((nid, n.type, n.value, n.label, n.count, n.first, n.last, n.sev, n.detections,
-                          head, tail, n.srcs, n.files))
-    edge_rows = [(s, t, k, e.count, e.first, e.last, e.sev, e.outcomes, e.why, e.events, sorted(e.files))
-                 for (s, t, k), e in edges.items()]
+    with _no_gc():
+        shims = [_Row(*r) for r in rows]
+        nodes: dict[str, Any] = {}
+        edges: dict[tuple[str, str, str], Any] = {}
+        graph.aggregate(shims, nodes, edges, 0)
+        ids = [s.id for s in shims]
+        node_rows = []
+        for nid, n in nodes.items():
+            head = [ids[i] for i in n.events]
+            tail = [ids[i] for i in n.recent()[-graph._TAIL:]] if len(n.tail) else []
+            node_rows.append((nid, n.type, n.value, n.label, n.count, n.first, n.last, n.sev, n.detections,
+                              head, tail, n.srcs, n.files))
+        edge_rows = [(s, t, k, e.count, e.first, e.last, e.sev, e.outcomes, e.why, e.events, sorted(e.files))
+                     for (s, t, k), e in edges.items()]
     return node_rows, edge_rows
 
 
+def _chunk_bytes(rows: list) -> bytes:
+    """WORKER ENTRY POINT. Pickled here so that the parent unpickles in `_unpacked`, where the garbage
+    collector is off, and not on the pool's own thread, where it is not."""
+    return pickle.dumps(extract_chunk(rows), protocol=pickle.HIGHEST_PROTOCOL)
+
+
+@_no_gc()
+def _unpacked(blob: bytes) -> tuple:
+    return pickle.loads(blob)
+
+
 class _Acc:
-    """The id-based fold: partials in, one partial out. Order-preserving, so chunk order = pool order
-    within a source keeps every head/tail list ascending — the final fold sorts across sources."""
+    """The id-based fold: partials in, one partial out. It takes over the lists and dicts of the partial.
+
+    The chunks of ONE source arrive in pool order, so a node's first `head_cap` and last `tail_cap` ids
+    can be cut as they come. Sources overlap in time: folding those passes no caps, and `materialise`
+    picks the pool's first and last from everything the sources kept."""
     __slots__ = ("nodes", "edges")
 
     def __init__(self) -> None:
         self.nodes: dict[str, list] = {}
         self.edges: dict[tuple[str, str, str], list] = {}
 
-    def fold(self, partial: tuple, head_cap: int, tail_cap: int) -> None:
+    @_no_gc()
+    def fold(self, partial: tuple, head_cap: Optional[int] = None, tail_cap: Optional[int] = None) -> None:
+        edge_cap = None if head_cap is None else EDGE_EVENTS
         node_rows, edge_rows = partial
         nodes = self.nodes
         for row in node_rows:
             nid = row[0]
             cur = nodes.get(nid)
             if cur is None:
-                nodes[nid] = [row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8],
-                              list(row[9]), list(row[10]), dict(row[11]), dict(row[12])]
+                nodes[nid] = list(row[1:])
                 continue
             cur[3] += row[4]
-            if row[5] < cur[4]:
+            if row[5] and (row[5] < cur[4] or not cur[4]):      # "" = no dated event, not "earliest"
                 cur[4] = row[5]
             if row[6] > cur[5]:
                 cur[5] = row[6]
@@ -216,12 +235,12 @@ class _Acc:
                 cur[6] = row[7]
             cur[7] += row[8]
             head = cur[8]
-            if len(head) < head_cap:
-                head.extend(row[9][:head_cap - len(head)])
             tail = cur[9]
             tail.extend(row[10] if row[10] else row[9])
-            if len(tail) > tail_cap:
-                del tail[:len(tail) - tail_cap]
+            head.extend(row[9])
+            if head_cap is not None:
+                del head[head_cap:]
+                del tail[:-tail_cap]
             for s, c in row[11].items():
                 cur[10][s] = cur[10].get(s, 0) + c
             for f, c in row[12].items():
@@ -231,10 +250,10 @@ class _Acc:
             key = (s, t, k)
             cur = edges.get(key)
             if cur is None:
-                edges[key] = [cnt, first, last, sev, dict(outcomes), dict(why), list(evs), set(files)]
+                edges[key] = [cnt, first, last, sev, outcomes, why, evs, set(files)]
                 continue
             cur[0] += cnt
-            if first < cur[1]:
+            if first and (first < cur[1] or not cur[1]):
                 cur[1] = first
             if last > cur[2]:
                 cur[2] = last
@@ -244,10 +263,12 @@ class _Acc:
                 cur[4][o] = cur[4].get(o, 0) + c
             for w, c in why.items():
                 cur[5][w] = cur[5].get(w, 0) + c
-            if len(cur[6]) < 20:
-                cur[6].extend(evs[:20 - len(cur[6])])
+            cur[6].extend(evs)
+            if edge_cap is not None:
+                del cur[6][edge_cap:]
             cur[7].update(files)
 
+    @_no_gc()
     def partial(self) -> tuple:
         node_rows = [(nid, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11])
                      for nid, v in self.nodes.items()]
@@ -256,25 +277,46 @@ class _Acc:
         return node_rows, edge_rows
 
 
+class Positions(dict):
+    """id -> pool position (-1 when the id is gone), asked of the index once per id: an event is named by
+    each of its ~14 nodes and relations."""
+
+    def __init__(self, index: Any) -> None:
+        super().__init__()
+        self._get = index.get
+
+    def __missing__(self, eid: str) -> int:
+        p = self[eid] = self._get(eid, -1)
+        return p
+
+    def of(self, ids: Iterable[str]) -> list[int]:
+        """The positions of these ids, ascending, each once."""
+        at = {self[x] for x in ids}
+        at.discard(-1)
+        return sorted(at)
+
+
+@_no_gc()
 def materialise(acc: _Acc, index: dict, nodes: dict, edges: dict) -> None:
     """The final fold into `_NodeAgg` / `_EdgeAgg`, resolving ids to the CURRENT pool's indices."""
     from .graph import _EdgeAgg, _HEAD, _NodeAgg, _TAIL
-    get = index.get
+    pos = Positions(index)
     for nid, v in acc.nodes.items():
         n = _NodeAgg(v[0], v[1], v[2], v[4], v[5])
         n.count, n.sev, n.detections = v[3], v[6], v[7]
-        head = sorted({i for i in (get(x) for x in v[8]) if i is not None})[:_HEAD]
-        n.events = array("i", head)
-        window = sorted({i for i in (get(x) for x in v[9]) if i is not None})[-_TAIL:]
-        n.tail = array("i", window)
+        n.events = array("i", pos.of(v[8])[:_HEAD])
+        if v[3] > _HEAD:
+            n.tail = array("i", pos.of(v[8] + v[9])[-_TAIL:])
         n.srcs, n.files = v[10], v[11]
         nodes[nid] = n
-    for (s, t, k), v in acc.edges.items():
-        e = _EdgeAgg(s, t, k, v[1], v[2])
-        e.count, e.sev, e.outcomes, e.why, e.files = v[0], v[3], v[4], v[5], set(v[7])
-        evs = sorted({i for i in (get(x) for x in v[6]) if i is not None})[:20]
-        e.events = [x for x in v[6] if get(x) in set(evs)][:20] if evs else []
-        edges[(s, t, k)] = e
+    for key, v in acc.edges.items():
+        e = _EdgeAgg(*key, v[1], v[2])
+        e.count, e.sev, e.outcomes, e.why, e.files = v[0], v[3], v[4], v[5], v[7]
+        ids = v[6]
+        if len(ids) > 1:
+            ids = sorted(dict.fromkeys(ids), key=pos.__getitem__)
+        e.events = [x for x in ids if pos[x] >= 0][:EDGE_EVENTS]
+        edges[key] = e
     _finalise(nodes)
 
 
@@ -382,18 +424,18 @@ def build(events: list, nodes: dict, edges: dict, *,
         try:
             while nxt < len(bounds) and len(inflight) < window:
                 s, e = bounds[nxt]
-                inflight.append((pool.submit(extract_chunk, pack(events, idx[s:e])), e - s))
+                inflight.append((pool.submit(_chunk_bytes, pack(events, idx[s:e])), e - s))
                 nxt += 1
             while inflight:
                 check()
                 fut, size = inflight.pop(0)
-                src_acc.fold(fut.result(timeout=CHUNK_TIMEOUT), _HEAD, _TAIL)   # chunk order = pool order
+                src_acc.fold(_unpacked(fut.result(timeout=CHUNK_TIMEOUT)), _HEAD, _TAIL)   # chunk order = pool order
                 done += size
                 if progress is not None:
                     progress(done)
                 if nxt < len(bounds):
                     s, e = bounds[nxt]
-                    inflight.append((pool.submit(extract_chunk, pack(events, idx[s:e])), e - s))
+                    inflight.append((pool.submit(_chunk_bytes, pack(events, idx[s:e])), e - s))
                     nxt += 1
             return src_acc.partial()
         except GraphBuildCancelled:
@@ -422,7 +464,8 @@ def build(events: list, nodes: dict, edges: dict, *,
         for sid, idx in groups:
             check()
             sig = sigs.get(sid, "")
-            part = cache.get(sid, sig) if (cache is not None and sig) else None
+            with _no_gc():
+                part = cache.get(sid, sig) if (cache is not None and sig) else None
             if part is not None:
                 hits += 1
                 done += len(idx)
@@ -433,7 +476,7 @@ def build(events: list, nodes: dict, edges: dict, *,
                 part = extract_source(idx)
                 if cache is not None and sig:
                     cache.put(sid, sig, part)
-            acc.fold(part, _HEAD, _TAIL)
+            acc.fold(part)
     except GraphBuildCancelled:
         _shutdown(pool)
         raise

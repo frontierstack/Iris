@@ -1032,8 +1032,10 @@ export interface FieldFacet {
   sample: string[];
   /** ≤ 8 most common values */
   topValues: FieldFacetValue[];
-  /** distinct values seen (over the scanned events) */
+  /** distinct values seen */
   distinct: number;
+  /** false: the values were not read off every match, so their counts and `distinct` are "at least" */
+  exact: boolean;
 }
 export interface FieldFacetsResponse {
   fields: FieldFacet[];
@@ -1041,9 +1043,11 @@ export interface FieldFacetsResponse {
   total: number;
   /** matching events */
   events: number;
-  /** events actually walked (≤ 20 000) */
+  /** false: at least that many */
+  eventsExact: boolean;
+  /** matches the counts are over */
   scanned: number;
-  /** true when the result set was larger than the scan cap — counts are over the first 20 000 matches */
+  /** true when that is not all of them (no search index yet: the newest 20 000) */
   sampled: boolean;
   engine: 'cuda' | 'vector' | 'cpu';
   tookMs: number;

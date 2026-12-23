@@ -36,7 +36,7 @@ param(
   [switch]$NoRestart,
   [string]$Branch = '',
   [string]$Remote = 'origin',
-  [int]$Port = 8000,
+  [int]$Port = 0,
   [switch]$Adopt,
   [switch]$NoInstall
 )
@@ -59,7 +59,7 @@ $GitCfg = @('-c', 'core.safecrlf=false')
 # Keep it that way: a new feature that needs any of the above belongs in setup.ps1, not here.
 $BindHost = if ($env:IRIS_BIND_HOST) { $env:IRIS_BIND_HOST } else { '127.0.0.1' }
 if ($BindHost -in @('0.0.0.0', '::', '*')) { $BindHost = '127.0.0.1' }
-$Url = "http://${BindHost}:$Port"
+$Url = "http://${BindHost}:$(if ($Port) { $Port } elseif ($env:IRIS_PORT) { $env:IRIS_PORT } else { 8000 })"
 $script:StepNo = 0
 $script:Tty = -not [Console]::IsOutputRedirected
 
@@ -756,6 +756,12 @@ if ($NoRestart) {
   # PowerShell with policy flags is a pattern security software blocks, and nothing here needs it -
   # start.ps1 sits beside this file, so whatever let this script run lets it run. Its `exit` returns
   # here with $LASTEXITCODE set; reset first, so a stale value from an earlier native call cannot pass.
+  #
+  # The update may not move Iris: it goes back on the port the container is on.
+  if (-not $Port) {
+    $at = docker inspect iris --format '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}}{{end}}{{end}}' 2>$null
+    if ("$at" -match '^\d+$') { $Port = [int]"$at" }
+  }
   $global:LASTEXITCODE = 0
   & (Join-Path $PSScriptRoot 'start.ps1') -Build -NoBrowser -Port $Port
   $startOk = ($LASTEXITCODE -eq 0)

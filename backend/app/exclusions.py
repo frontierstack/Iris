@@ -394,7 +394,7 @@ class ExclusionStore:
         self.load()
         with self.lock:
             ex = self.items.get(eid)
-            return ex.model_copy() if ex else None
+            return ex.model_copy(update={"suppressed": self._suppressed.get(eid)}) if ex else None
 
     def matcher(self) -> Matcher:
         """The compiled set for ONE detection pass."""

@@ -993,7 +993,8 @@ def attach(body: AttachBody) -> list[Source]:
         if target not in cases.case_ids():
             raise HTTPException(404, f"no such case: {target}")
         cases.activate(target)
-    elif STORE.pending:
+    STORE.when_open()
+    if STORE.pending:
         raise HTTPException(409, "there is no active case to file these into — create one first, or name "
                                  "an existing case with targetCaseId")
     added: list[Source] = []

@@ -587,4 +587,7 @@ Compose ($files + @('up','-d','--build','--force-recreate'))
 if ($LASTEXITCODE -ne 0) { Die "compose up failed" }
 # NOT `localhost`: it resolves to ::1 first, nothing is published there, and the connection hangs
 # until it times out rather than being refused - measured 2,084 ms against 5 ms for 127.0.0.1.
-Log "Iris is up -> http://127.0.0.1:8000   (Settings > Compute shows the active backend)"
+$port = $env:IRIS_PORT
+if (-not $port) { $port = (Get-Content .env | Where-Object { $_ -match '^IRIS_PORT=\s*["'']?\d' } | Select-Object -Last 1) -replace '\D', '' }
+if (-not $port) { $port = '8000' }
+Log "Iris is up -> http://127.0.0.1:$port   (Settings > Compute shows the active backend)"

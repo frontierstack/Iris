@@ -82,7 +82,7 @@ anyway — these scripts print progress you are meant to read.
 | `-Mode status` | `status` | Up/down, pool size, whether it is still loading. |
 | `-Build` | `--build`, `-b` | Rebuild the image first. Otherwise it builds when no `iris:*` image exists, or when a source file is newer than the image. |
 | `-NoBrowser` | `--no-browser`, `-n` | Don't open the browser. |
-| `-Port <n>` | `--port=<n>`, `$IRIS_PORT` | Port to serve/probe. |
+| `-Port <n>` | `--port=<n>` | Port to serve on. Default: `IRIS_PORT` (environment or, for Docker, `.env`), then 8000. `status` and `restart` use the port the container is on. |
 | `-SkipWslCheck` | *(n/a — Windows only)* | Skip the `.wslconfig` drift check. |
 
 **What the output means.** Each long operation prints a numbered step, a live spinner with elapsed time and *what
@@ -410,7 +410,7 @@ start. Docker compose does **not** support inline comments in `.env` — keep co
 |---|---|---|
 | `IRIS_DATA_DIR` | `backend/data` (`/data` in Docker) | Where cases, library, settings, rules and caches live. |
 | `IRIS_DATA_HOST_DIR` | `./backend/data` | Host path bind-mounted to `/data` by compose. |
-| `IRIS_PORT` | `8000` | Port used by `start.sh` (PowerShell: `-Port`). |
+| `IRIS_PORT` | `8000` | Port on this machine: what `start.*` serve on and Docker publishes. `--port` / `-Port` wins. |
 | `IRIS_COMPUTE_MODE` | `auto` | `auto` \| `cuda` \| `cpu`. |
 | `IRIS_ENV_OVERRIDES` | unset | `1` makes env win over saved settings on every start. |
 
@@ -891,8 +891,8 @@ Full contract: `docs/API_CONTRACT.md`.
   Desktop must use the WSL 2 backend + a current Windows driver (`wsl --update`); Linux → install the NVIDIA
   Container Toolkit, `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`. Then
   re-run setup in `gpu` mode — the CPU image never has cupy installed.
-- **Port 8000 in use** — `.\start.ps1 -Port 8080` / `./start.sh --port=8080`, or change the left side of
-  `ports: "8000:8000"` in `docker-compose.yml`. On Windows, `127.0.0.1:8000` can also be squatted by another WSL
+- **Port 8000 in use** — `.\start.ps1 -Port 8080` / `./start.sh --port=8080`, or `IRIS_PORT=8080` in `.env` to
+  keep it there. On Windows, `127.0.0.1:8000` can also be squatted by another WSL
   relay while `127.0.0.1:8000` works — try the explicit IP before assuming Iris is down.
 - **Docker not running** — the setup scripts start Docker Desktop for you; otherwise start it and re-run.
 - **Container keeps restarting / segfaults during a big load (Windows)** — run `.\wsl.ps1`, apply the settings, and

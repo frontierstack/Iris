@@ -1,7 +1,7 @@
 """Correlation: clusters, per-event correlations, entity graph, baselines.
 
-Vectorized parts (time bucketing / burst ratios, entity co-occurrence matrix) use the active
-array backend from app.compute.xp() (cupy when CUDA is active, numpy otherwise).
+The entity co-occurrence matrix uses the active array backend from app.compute.xp() (cupy when CUDA is
+active, numpy otherwise).
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import heapq
 import os
 import re
 from array import array
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -100,7 +101,9 @@ def _cooccurrence_np(masks: np.ndarray, ncols: int) -> np.ndarray:
     co = np.zeros((ncols, ncols), dtype=np.int64)
     for s in range(0, masks.shape[0], 100_000):
         blk = masks[s:s + 100_000]
-        a = ((blk[:, None] >> shifts) & one).astype(np.int32)
+        # float32 goes to BLAS and integers do not: 1.9 s a chunk against 0.03. A chunk's counts are
+        # far below 2**24, so they are exact.
+        a = ((blk[:, None] >> shifts) & one).astype(np.float32)
         co += (a.T @ a).astype(np.int64)
     return co
 
@@ -217,36 +220,30 @@ class Analyzer:
         self.generic = {k for k, v in self.entity_index.items() if self.n > 20 and len(v) > _GENERIC_SHARE * self.n}
         self.seed_set = set(self.seeds)
         self._ratio_cache: dict[int, Optional[float]] = {}
-        # `i in seed_set` once per entity occurrence is millions of dict probes in graph(); as a bool
-        # array the same question is one gather per entity.
         self.seed_mask = np.zeros(self.n, dtype=bool)
         if self.seeds:
             self.seed_mask[np.asarray(self.seeds, dtype=np.int64)] = True
 
     # ------------------------------------------------------------ bursts
     def burst_ratio(self, anchor: int) -> Optional[float]:
-        """Anchor's per-minute rate vs the median non-empty minute for the same source (histogram on xp)."""
+        """Anchor's per-minute rate vs the median non-empty minute for the same source."""
         if anchor in self._ratio_cache:
             return self._ratio_cache[anchor]
         sid = self.events[anchor].sourceId
         idx = self.source_index.get(sid, array("i"))
         result: Optional[float] = None
-        if len(idx) >= 30:
-            ap = xp()
-            sub = self.ts[idx]
+        if len(idx) >= 30 and np.isfinite(self.ts[anchor]):
+            sub = self.ts[_ints(idx)]
             sub = sub[np.isfinite(sub)]        # unstamped events have no per-minute rate
             if len(sub) < 30:
                 self._ratio_cache[anchor] = None
                 return None
-            lo, hi = float(sub.min()), float(sub.max())
-            bins = max(2, int((hi - lo) // 60) + 1)
-            hist, _ = ap.histogram(ap.asarray(sub), bins=bins, range=(lo, lo + bins * 60))
-            hist = asnumpy(hist).astype(np.float64)
-            nonzero = hist[hist > 0]
-            if len(nonzero) >= 3:
-                baseline = float(np.median(nonzero))
-                peak = float(hist[min(int((self.ts[anchor] - lo) // 60), bins - 1)])
-                result = peak / baseline if baseline > 0 else None
+            lo = float(sub.min())
+            # only the minutes that hold something: one line dated 1970 is thirty million empty ones
+            minutes, counts = np.unique((sub - lo) // 60, return_counts=True)
+            if len(minutes) >= 3:
+                peak = counts[np.searchsorted(minutes, (self.ts[anchor] - lo) // 60)]
+                result = float(peak) / float(np.median(counts))
         self._ratio_cache[anchor] = result
         return result
 
@@ -348,12 +345,13 @@ class Analyzer:
 
     # ------------------------------------------------------------- graph
     def graph(self) -> tuple[list[Entity], list[Edge], dict[str, Entity]]:
-        events, ts = self.events, self.ts
+        events = self.events
         score: Counter = Counter()
+        detected = Counter(x for i in self.seeds for x in events[i].entities)
         for name, idx in self.entity_index.items():
-            det = int(self.seed_mask[_ints(idx)].sum()) if len(idx) < 50000 else 0
+            det = detected.get(name, 0) if len(idx) < 50000 else 0
             s = det * 1000 + min(len(idx), 999)
-            if re.fullmatch(r"[\w.-]+\[\d+\]", name):  # process[pid] nodes are too granular for the graph
+            if name[-1:] == "]" and re.fullmatch(r"[\w.-]+\[\d+\]", name):  # process[pid] nodes are too granular
                 s -= 100000
             score[name] = s
         top = [name for name, s in score.most_common(GRAPH_MAX_ENTITIES) if s > 0]
@@ -388,8 +386,8 @@ class Analyzer:
         emap: dict[str, Entity] = {}
         for name in top:
             idx = self.entity_index[name]
-            first_i = min(idx, key=lambda i: ts[i])
-            last_i = max(idx, key=lambda i: ts[i])
+            # the pool is in time order with the unstamped lines last, and those were not seen "last"
+            first_i, last_i = idx[0], idx[max(bisect_left(idx, self.n_stamped) - 1, 0)]
             kind = self._kind(name, idx)
             facts: list[tuple[str, str]] = [("Kind", kind), ("Events", f"{len(idx):,}"),
                                             ("First seen in case", clock(events[first_i].ts)), ("Last seen", clock(events[last_i].ts))]
@@ -524,18 +522,22 @@ class Analyzer:
         for x in e.entities:
             if x in self.generic:
                 continue
-            for j in self.entity_index.get(x, [])[:5000]:
+            idx = self.entity_index.get(x, ())
+            at = max(bisect_left(idx, i) - 2500, 0)        # the ones around it, not the first in the log
+            for j in idx[at:at + 5000]:
                 if j != i:
                     cands[j].append(f"shares {x}")
         if np.isfinite(ts[i]):
             lo = int(np.searchsorted(ts, ts[i] - 90, side="left"))
             hi = int(np.searchsorted(ts, ts[i] + 90, side="right"))
+            lo = min(max(lo, i - 1000), max(lo, hi - 2000))
         else:
             lo = hi = i   # no timestamp, no "happened around the same time" — only shared entities
 
         for j in range(lo, min(hi, lo + 2000)):
             if j != i:
                 cands[j].append(f"within {int(abs(ts[j] - ts[i]))}s")
+        timed = bool(np.isfinite(ts[i]))
         det_ids = {d.id for d in e.detections}
         if det_ids:
             self._same_detection(cands, i, det_ids, limit)
@@ -545,7 +547,8 @@ class Analyzer:
             shares = sum(1 for r in reasons if r.startswith("shares"))
             same = 1 if any(r.startswith("same") for r in reasons) else 0
             has_det = 1 if events[j].detections else 0
-            return (-(shares * 2 + has_det * 3 + same), -SEV_ORDER.get(events[j].sev, 0), abs(ts[j] - ts[i]))
+            return (-(shares * 2 + has_det * 3 + same), -SEV_ORDER.get(events[j].sev, 0),
+                    abs(ts[j] - ts[i]) if timed else 0.0)
 
         out: list[Correlation] = []
         for j in sorted(cands, key=rank)[:limit]:
