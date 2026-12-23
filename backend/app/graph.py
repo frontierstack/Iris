@@ -18,7 +18,7 @@ import re
 from array import array
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import numpy as np
 
@@ -1283,20 +1283,29 @@ class GraphBuilder:
         return {**self._node_out(n, in_case or set()).model_dump(), "neighbours": [self._edge_out(e) for e in neigh],
                 "neighbourTotal": len(rels), "timeline": tl, "query": self._events_query(n)}
 
-    def shortest_path(self, a: str, b: str, max_hops: int = 4) -> tuple[list[GraphNode], list[GraphEdge]]:
-        if a not in self.nodes or b not in self.nodes:
+    def shortest_path(self, a: str, b: str, max_hops: int = 4,
+                      files: Optional[set[str]] = None) -> tuple[list[GraphNode], list[GraphEdge]]:
+        """`files` as in select(): only relations seen in those log files are walked, and drawn."""
+        if any(i not in self.nodes or (files is not None and self.nodes[i].files.keys().isdisjoint(files))
+               for i in (a, b)):
             return [], []
+
+        def relations(i: str) -> Iterator[tuple[str, _EdgeAgg]]:
+            for key in self.edges_of(i):
+                ed = self.edges[key]
+                if files is None or not ed.files.isdisjoint(files):
+                    yield (key[1] if key[0] == i else key[0]), ed
         prev: dict[str, Optional[str]] = {a: None}
         q = deque([(a, 0)])
-        while q:
+        while q and b not in prev:
             cur, d = q.popleft()
-            if cur == b:
-                break
             if d >= max_hops:
-                continue
-            for nx in self.adj.get(cur, ()):
+                break
+            for nx, _ in relations(cur):
                 if nx not in prev:
                     prev[nx] = cur
+                    if nx == b:
+                        break
                     q.append((nx, d + 1))
         if b not in prev:
             return [], []
@@ -1309,14 +1318,8 @@ class GraphBuilder:
         nodes = [self._node_out(self.nodes[i], set()) for i in path]
         edges: list[GraphEdge] = []
         for x, y in zip(path, path[1:]):
-            best = None
-            for key in self.edges_of(x):
-                if key[0] in (x, y) and key[1] in (x, y):
-                    ed = self.edges[key]
-                    if best is None or ed.count > best.count:
-                        best = ed
-            if best:
-                edges.append(self._edge_out(best))
+            best = max((ed for nx, ed in relations(x) if nx == y), key=lambda ed: ed.count)
+            edges.append(self._edge_out(best))
         return nodes, edges
 
 
