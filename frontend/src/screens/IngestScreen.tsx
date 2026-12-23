@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import type { Case, EnrichState, MappingSuggestion, ParserInfo, RawLine, Source, SourceState, UploadJob } from '../api/types';
@@ -579,6 +579,92 @@ function ParsingCell({ source }: { source: Source }) {
     </div>
   );
 }
+
+/* ───────────── One source in the table ───────────── */
+/* Its own memo: with a few hundred files, a key typed in the filter or a poll that changed one source
+   rendered every row again. */
+const SourceRow = memo(function SourceRow({ s, going, onOpen, onRaw, onDelete }: {
+  s: Source;
+  /** the delete is on its way */
+  going: boolean;
+  onOpen: (s: Source) => void; onRaw: (s: Source) => void; onDelete: (id: string) => void;
+}) {
+  return (
+    <div className={cx('table__row sources-grid clickable', going && 'row--going')}
+      role="button" tabIndex={0} onClick={() => onOpen(s)} onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) onOpen(s); }}>
+      <div className="cell-mono cell-bright ellipsis rawlog-cell" title={s.file}>
+        <span className="ellipsis">{s.file}</span>
+        {s.origin === 'library' && (
+          <span className="pill" title="In the library — analysed, but filed in no case">library</span>
+        )}
+        <button className="rawlog-open" onClick={(e) => { e.stopPropagation(); onRaw(s); }} aria-label={`View raw log of ${s.file}`} title="View raw log">
+          <Icon.Doc />
+        </button>
+      </div>
+      <div style={{ fontSize: 'var(--fs-md)' }} className="ellipsis">{s.parser}</div>
+      {/* A parsing source has a real, rising event count in the tracker — an ellipsis threw it away
+          and left the one column that proves the parse is producing something blank. */}
+      <div className="cell-mono num">
+        {s.state === 'PARSING'
+          ? (s.progress?.events ? <span title="events parsed so far">{fmtInt(s.progress.events)}</span>
+                                : <span className="muted">…</span>)
+          : fmtInt(s.events)}
+      </div>
+      <div className="cell-mono cell-dim num" title={s.size > 0 ? `${s.size.toLocaleString('en-US')} bytes` : 'size unknown'}>{fmtSize(s.size)}</div>
+      <div className="cell-mono cell-dim" style={{ fontSize: 'var(--fs-sm)' }}>{fmtRange(s.range)}</div>
+      <div className="conf">
+        <Bar pct={s.confidence * 100} color={confColor(s.confidence)} width={52} />
+        <span className="conf__pct" style={{ color: confColor(s.confidence) }}>{pct(s.confidence)}</span>
+      </div>
+      <div>
+        {s.state === 'PARSING' ? <ParsingCell source={s} /> : (
+          <span className={cx('pill', 'pill--state', STATE_PILL[s.state], s.error && 'tip')} data-tip={s.error || undefined}>
+            {s.state === 'ERROR' && <Icon.Warn width={10} height={10} />}
+            {s.state}
+          </span>
+        )}
+      </div>
+      {/* Phase 2: has this file been interpreted, and the two ways to change that. */}
+      <div className="enrich-cell">
+        <EnrichChip source={s} />
+        <EnrichActions source={s} />
+      </div>
+      {/* One click, no dialog. The tooltip carries the consequence, and the toast that follows
+          names what left the workspace. */}
+      <button className="row-del" aria-label={`Delete ${s.file}`} disabled={going}
+        title={`Delete ${s.file} — its ${fmtInt(s.events)} events leave the workspace and the file is removed from disk`}
+        onClick={(e) => { e.stopPropagation(); onDelete(s.id); }}>
+        {going ? <span className="spinner" /> : <Icon.Trash />}
+      </button>
+      {/* A failure the analyst cannot read is not a report. The tooltip is not enough: the
+          message is what says whether this file needs a mapping, a different parser, or is
+          simply not what it claimed to be. */}
+      {/* Same rule for a parse failure: the tooltip on the state pill was the only place the
+          message lived, and a tooltip is not a report. The row already names the file. */}
+      {s.state === 'ERROR' && s.error && (
+        <div className="enrich-err" title="Parse error">
+          failed — {s.error}
+        </div>
+      )}
+      {enrichOf(s) === 'error' && s.enrichError && (
+        <div className="enrich-err" title="Enrichment error">
+          enrichment failed — {s.enrichError}
+        </div>
+      )}
+      {!!s.lostCitations?.length && (
+        <div
+          className="enrich-err"
+          title={`Case-set entries that no longer resolve to a line in this file: ${s.lostCitations.join(', ')}`}
+        >
+          {s.lostCitations.length === 1
+            ? '1 timeline entry lost its evidence link'
+            : `${s.lostCitations.length} timeline entries lost their evidence link`}
+          {' '}— they are still on the case, but no longer point at a line here
+        </div>
+      )}
+    </div>
+  );
+});
 
 /* ───────────── Upload / parse progress row ───────────── */
 function JobRow({ job, pct, localError }: { job: UploadJob; pct?: number; localError?: string }) {
@@ -1244,81 +1330,7 @@ export function IngestScreen() {
               )}
             </div>
           )}
-          {pool.map((s) => (
-            <div key={s.id} className={cx('table__row sources-grid clickable', deleting.has(s.id) && 'row--going')}
-              role="button" tabIndex={0} onClick={() => setOpenSrc(s)} onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) setOpenSrc(s); }}>
-              <div className="cell-mono cell-bright ellipsis rawlog-cell" title={s.file}>
-                <span className="ellipsis">{s.file}</span>
-                {s.origin === 'library' && (
-                  <span className="pill" title="In the library — analysed, but filed in no case">library</span>
-                )}
-                <button className="rawlog-open" onClick={(e) => { e.stopPropagation(); setRawSrc(s); }} aria-label={`View raw log of ${s.file}`} title="View raw log">
-                  <Icon.Doc />
-                </button>
-              </div>
-              <div style={{ fontSize: 'var(--fs-md)' }} className="ellipsis">{s.parser}</div>
-              {/* A parsing source has a real, rising event count in the tracker — an ellipsis threw it away
-                  and left the one column that proves the parse is producing something blank. */}
-              <div className="cell-mono num">
-                {s.state === 'PARSING'
-                  ? (s.progress?.events ? <span title="events parsed so far">{fmtInt(s.progress.events)}</span>
-                                        : <span className="muted">…</span>)
-                  : fmtInt(s.events)}
-              </div>
-              <div className="cell-mono cell-dim num" title={s.size > 0 ? `${s.size.toLocaleString('en-US')} bytes` : 'size unknown'}>{fmtSize(s.size)}</div>
-              <div className="cell-mono cell-dim" style={{ fontSize: 'var(--fs-sm)' }}>{fmtRange(s.range)}</div>
-              <div className="conf">
-                <Bar pct={s.confidence * 100} color={confColor(s.confidence)} width={52} />
-                <span className="conf__pct" style={{ color: confColor(s.confidence) }}>{pct(s.confidence)}</span>
-              </div>
-              <div>
-                {s.state === 'PARSING' ? <ParsingCell source={s} /> : (
-                  <span className={cx('pill', 'pill--state', STATE_PILL[s.state], s.error && 'tip')} data-tip={s.error || undefined}>
-                    {s.state === 'ERROR' && <Icon.Warn width={10} height={10} />}
-                    {s.state}
-                  </span>
-                )}
-              </div>
-              {/* Phase 2: has this file been interpreted, and the two ways to change that. */}
-              <div className="enrich-cell">
-                <EnrichChip source={s} />
-                <EnrichActions source={s} />
-              </div>
-              {/* One click, no dialog. The tooltip carries the consequence, and the toast that follows
-                  names what left the workspace. */}
-              <button className="row-del" aria-label={`Delete ${s.file}`} disabled={deleting.has(s.id)}
-                title={`Delete ${s.file} — its ${fmtInt(s.events)} events leave the workspace and the file is removed from disk`}
-                onClick={(e) => { e.stopPropagation(); del.mutate(s.id); }}>
-                {deleting.has(s.id) ? <span className="spinner" /> : <Icon.Trash />}
-              </button>
-              {/* A failure the analyst cannot read is not a report. The tooltip is not enough: the
-                  message is what says whether this file needs a mapping, a different parser, or is
-                  simply not what it claimed to be. */}
-              {/* Same rule for a parse failure: the tooltip on the state pill was the only place the
-                  message lived, and a tooltip is not a report. The row already names the file. */}
-              {s.state === 'ERROR' && s.error && (
-                <div className="enrich-err" title="Parse error">
-                  failed — {s.error}
-                </div>
-              )}
-              {enrichOf(s) === 'error' && s.enrichError && (
-                <div className="enrich-err" title="Enrichment error">
-                  enrichment failed — {s.enrichError}
-                </div>
-              )}
-              {!!s.lostCitations?.length && (
-                <div
-                  className="enrich-err"
-                  title={`Case-set entries that no longer resolve to a line in this file: ${s.lostCitations.join(', ')}`}
-                >
-                  {s.lostCitations.length === 1
-                    ? '1 timeline entry lost its evidence link'
-                    : `${s.lostCitations.length} timeline entries lost their evidence link`}
-                  {' '}— they are still on the case, but no longer point at a line here
-                </div>
-              )}
-            </div>
-          ))}
+          {pool.map((s) => <SourceRow key={s.id} s={s} going={deleting.has(s.id)} onOpen={setOpenSrc} onRaw={setRawSrc} onDelete={del.mutate} />)}
         </div>
       </section>
 
