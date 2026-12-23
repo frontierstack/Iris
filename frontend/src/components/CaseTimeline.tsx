@@ -31,6 +31,7 @@ import type { CaseSetEntry, Event, Source } from '../api/types';
 import { useAddToCase, useCaseSet, useRemoveFromCase } from '../hooks/queries';
 import { useToast } from '../hooks/useToast';
 import { useArrivals, useTypewriter } from '../hooks/useArrivals';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtClock, fmtDay, fmtInt, fmtTs, sevVar } from '../utils/format';
 import { inlineMd } from '../utils/markdown';
 import { gapLabel, noteLine, WhyBlocks } from './timelineText';
@@ -211,7 +212,7 @@ function EntryDetail({ en, e, editing, onEdit, onDone }: {
               <div className="entity-chips">
                 {e.entities.map((t) => (
                   <button key={t} className="chip chip--mono"
-                    onClick={() => nav(`/search?q=${encodeURIComponent(`entity:"${t}"`)}`)}
+                    onClick={() => nav(`/search?q=${encodeURIComponent(entityTerm(t))}`)}
                     title={`Search every event mentioning ${t}`}>{t}</button>
                 ))}
               </div>

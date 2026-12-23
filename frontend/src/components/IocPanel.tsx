@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import type { Ioc, Scope } from '../api/types';
 import { useIocs } from '../hooks/queries';
 import { useToast } from '../hooks/useToast';
+import { freeTerm } from '../utils/dsl';
 import { cx, fmtInt, fmtTs } from '../utils/format';
 import { Icon } from './icons';
 import { EmptyState, ErrorState, Loading, SkeletonRows } from './ui';
@@ -66,7 +67,7 @@ function IocRow({ ioc }: { ioc: Ioc }) {
           <div className="ioc__detail-head">
             <span className="lbl">Seen in</span>
             <span className="ioc__detail-acts">
-              <button className="btn btn--sm" onClick={() => nav(`/search?q=${encodeURIComponent(ioc.value)}`)}>
+              <button className="btn btn--sm" onClick={() => nav(`/search?q=${encodeURIComponent(freeTerm(ioc.value))}`)}>
                 <Icon.Search /> Search every occurrence
               </button>
               {ioc.manual && <RemoveIoc ioc={ioc} />}

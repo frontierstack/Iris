@@ -7,6 +7,7 @@ import { NoteAboutButton } from '../components/CaseNotes';
 import { AddToCaseButton } from '../components/CaseSet';
 import { ErrorState, Loading, SevTag } from '../components/ui';
 import { qk, useCase } from '../hooks/queries';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtClock, fmtTs, sevVar } from '../utils/format';
 
 /** Where this event sits in its original log file, with a few lines of context.
@@ -203,7 +204,7 @@ export function EventDetailScreen() {
                       onClick={() => nav(`/graph?q=${encodeURIComponent(t)}&sources=${encodeURIComponent(e.sourceId)}&entity=${encodeURIComponent(t)}`)}
                       title={`Show ${t} and its neighbours in the entity graph`}>{t}</button>
                     <button className="chip chip--icon"
-                      onClick={() => nav(`/search?q=${encodeURIComponent(`entity:"${t}"`)}`)}
+                      onClick={() => nav(`/search?q=${encodeURIComponent(entityTerm(t))}`)}
                       title={`Search every event mentioning ${t}`} aria-label={`Search events for ${t}`}>
                       <Icon.Search width={11} height={11} />
                     </button>

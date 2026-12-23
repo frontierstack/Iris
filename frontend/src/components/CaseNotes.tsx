@@ -8,6 +8,7 @@ import type { CaseNote, NoteRef } from '../api/types';
 import { qk, useNotes } from '../hooks/queries';
 import { useArrivals, useTypewriter } from '../hooks/useArrivals';
 import { useToast } from '../hooks/useToast';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtRelative, fmtTs, initials } from '../utils/format';
 import { renderMarkdown } from '../utils/markdown';
 import { Icon } from './icons';
@@ -82,7 +83,7 @@ function RefChips({ refs }: { refs: NoteRef[] }) {
   const go = (r: NoteRef) => {
     if (r.kind === 'event') nav(`/events/${encodeURIComponent(r.value)}`);
     else if (r.kind === 'search') nav(`/search?q=${encodeURIComponent(r.value)}`);
-    else if (r.kind === 'entity') nav(`/graph?entity=${encodeURIComponent(r.value)}`);
+    else if (r.kind === 'entity') nav(`/search?q=${encodeURIComponent(entityTerm(r.value))}`);
     else if (r.kind === 'cluster') nav('/cases');
     else if (r.kind === 'source') nav('/ingest');
   };
