@@ -702,8 +702,8 @@ export function GraphScreen() {
   /* ── path finder ── */
   const [pathFrom, setPathFrom] = useState<string | null>(null);
   const pathQ = useQuery({
-    queryKey: ['graph-path', pathFrom, selected, scope],
-    queryFn: () => api.graphPath(pathFrom!, selected!, scope),
+    queryKey: ['graph-path', pathFrom, selected, scope, srcSel],
+    queryFn: () => api.graphPath(pathFrom!, selected!, scope, srcSel),
     enabled: !!pathFrom && !!selected && pathFrom !== selected,
   });
   const foundIds = useMemo(() => new Set(pathQ.data?.found ? pathQ.data.path.map((n) => n.id) : []), [pathQ.data]);
