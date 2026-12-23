@@ -9,8 +9,8 @@ from the staged file name, so a reload reproduces them exactly), which is what m
 Two things make this exact rather than merely fast:
 
 * **The key is the pool's content, not a version counter and not source identity.** `signature()` folds
-  every source's FILE, event count and time range, plus the total, plus GRAPH_FORMAT — so a parser change
-  or a rule change that alters what a source produced misses. Source IDS are deliberately excluded: a case
+  every source's state (`source_state`), the detections stamped on its events, the total, the detection
+  catalogue and GRAPH_FORMAT. Source IDS are deliberately excluded: a case
   source is assigned a fresh `uuid4().hex[:8]` on every restore, so keying on them made the cache miss on
   every restart — it saved every time and never loaded once, which is exactly what the first version did.
 * **Per-node event references are saved as EVENT IDS, never as pool indices.** A node keeps the first
@@ -31,6 +31,7 @@ import pickle
 import sys
 import threading
 import time
+import zlib
 from array import array
 from pathlib import Path
 from typing import Any, Optional
@@ -123,18 +124,60 @@ def catalogue_digest() -> str:
     return h.hexdigest()[:16]
 
 
+def source_state(s: Any) -> tuple:
+    """Everything about a source, short of its events, that decides what extraction makes of it.
+
+    A raw source and the same source interpreted, or parsed under another column mapping, have the same
+    file, event count and usually the same time range — and a different graph. Every state short of
+    'enriched' holds the raw lines, so they are one state here.
+    """
+    lo, hi = s.range if s.range else ("", "")
+    return (s.file, s.events, lo, hi, s.parser, s.delimiter or "", tuple(s.guessedFields or ()),
+            s.enrich == "enriched")
+
+
+def detection_stamps(events: Any) -> dict[str, int]:
+    """{sourceId: digest of the detections currently stamped on its events}.
+
+    Nodes carry detection counts and severities, and those move without any rule or source changing:
+    the background burst correction adds and removes hits after the graph may already have been saved.
+    A sum, so it does not depend on how events sharing a timestamp were ordered by this load.
+    """
+    out: dict[str, int] = {}
+    weight: dict[tuple, int] = {}
+    crc = zlib.crc32
+    for e in events:
+        ds = e.detections
+        if not ds:
+            continue
+        key = (ds[0].id, ds[0].level) if len(ds) == 1 else tuple(sorted((d.id, d.level) for d in ds))
+        w = weight.get(key)
+        if w is None:
+            w = weight[key] = int.from_bytes(hashlib.sha256(repr(key).encode()).digest()[:8], "big") | 1
+        sid = e.sourceId
+        out[sid] = (out.get(sid, 0) + (crc(e.id.encode()) + 1) * w) & 0xFFFFFFFFFFFFFFFF
+    return out
+
+
+def part_signature(state: tuple, stamp: int) -> str:
+    """The key of one source's partial graph in `Parts`."""
+    return f"{GRAPH_FORMAT}|{state!r}|{stamp:x}"
+
+
 def signature(store: Any, scope: str) -> str:
     """A digest of what the graph was built FROM. Same digest -> same graph, byte for byte."""
     h = hashlib.sha256()
     h.update(f"format={GRAPH_FORMAT};scope={scope};".encode())
+    events = store.case_set_events() if scope == "case" else store.events
+    # off the lock: it reads every event, and `store.events` is swapped, never mutated in place
+    stamps = detection_stamps(events)
     with store.lock:
         # CONTENT, not identity: a case source is assigned a fresh `uuid4().hex[:8]` on every restore, so
         # a signature containing source ids could never hit across a restart — which is the only time
         # this cache matters. File name + event count + time range identifies what a source contributed;
         # the event IDS the cache stores are stable across restarts by construction (case sources keep
         # their case.json order, library sources derive theirs from the staged file name).
-        srcs = sorted((s.file, s.events, s.range[0] if s.range else "", s.range[1] if s.range else "")
-                      for s in store.sources.values())
+        srcs = sorted((source_state(s), stamps.get(sid, 0)) for sid, s in store.sources.items())
         n = len(store.case_set) if scope == "case" else len(store.events)
         if scope == "case":
             for eid in sorted(store.case_set):
