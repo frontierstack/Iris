@@ -18,7 +18,7 @@ from . import compute, metrics
 # leaves no trace of where. Three exit-139s during library loads were invisible until it was on.
 faulthandler.enable(all_threads=True)
 from . import cases as case_store
-from . import security
+from . import security, uploads
 from .config import VERSION, load_settings
 from .routers import (admin, ai, anomalies, attachments, auth as auth_router, case, case_set, cases, charts as charts_router, compute as compute_router, events, exclusions as exclusions_router, graph, iocs, jobs, library, mcp, parsers,
                       report, rules, settings, sources, timeline)
@@ -43,6 +43,7 @@ async def lifespan(_: FastAPI):
         # re-packing 11 M events (165 s, during which every query takes the 35-45 s scan path).
         STORE.install_index_signature_provider()
         _cases.startup()
+        uploads.sweep()
         # Upload/parse jobs outlive the request that started them, so a restart can leave one claiming to
         # be running forever. Reconcile AFTER the case is restored: jobs whose sources came back complete
         # resolve normally, the rest are marked interrupted. See app/jobs.py.

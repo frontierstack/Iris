@@ -2,28 +2,27 @@
 from __future__ import annotations
 
 import asyncio
-import io
-import re
-import uuid
-
 import os
-import threading
+import tarfile
+import zipfile
+import zlib
 from collections import Counter
+from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from ..parsers import archives
-from .. import config
+from .. import config, lineindex, uploads
 from ..ai.mapping import suggest_mapping
 from ..jobs import REGISTRY
 from ..models import Source
 from ..store import STORE
-from .jobs import resolve_job
-from .library import _spool, stage_files
+from .library import each_upload, invalidate_library_cache, stage_files
 
 router = APIRouter(prefix="/sources", tags=["sources"])
 
@@ -33,9 +32,8 @@ class Mapping(BaseModel):
     delimiter: Optional[str] = None
 
 
-@router.post("", response_model=list[Source])
-async def upload_sources(response: Response, files: list[UploadFile] = File(...),
-                         jobIds: str = Query("")) -> list[Source]:
+@router.post("", response_model=list[Source], openapi_extra=uploads.OPENAPI)
+async def upload_sources(request: Request, response: Response, jobIds: str = Query("")) -> list[Source]:
     """Ingest uploads into the ACTIVE case — or, with no case, into the case-less library pool.
 
     With NO active case (`STORE.pending` — nothing on disk, `/api/cases` is `[]`) the bytes are STAGED IN
@@ -49,50 +47,35 @@ async def upload_sources(response: Response, files: list[UploadFile] = File(...)
     still get jobs — resolve_job creates one per file.
     """
     ids = [j.strip() for j in (jobIds or "").split(",") if j.strip()]
+    files = await uploads.receive(request, ids)
     if STORE.pending:
         staged = await stage_files(files, job_ids=ids)
         response.headers["X-Iris-Staged-To-Library"] = str(len(staged))
         with STORE.lock:
             by_id = {s.id: s for s in STORE.sources.values()}
         return [by_id[f.sourceId] for f in staged if f.sourceId in by_id]
-    out: list[Source] = []
-    for i, f in enumerate(files):
-        name = f.filename or "upload.log"
-        jid = resolve_job(ids[i] if i < len(ids) else None, name, 0, "case", STORE.case_id)
-        # Land the bytes on disk first, in chunks, and hand the store a PATH. `await f.read()` here was
-        # a full copy of the upload in memory for the whole ingest — see routers/library._spool.
-        staged = STORE.upload_dir / f"{uuid.uuid4().hex[:8]}_{re.sub(r'[^A-Za-z0-9._-]', '_', Path(name).name)}"
+    try:
+        return await each_upload(files, ids, "case", STORE.case_id, _into_case)
+    finally:
+        # a case upload writes new bytes under cases/<id>/uploads — a new row in the library listing
+        invalidate_library_cache()
+
+
+def _into_case(f: uploads.Incoming, jid: str) -> list[Source]:
+    staged = f.move_to(STORE.upload_dir)
+    REGISTRY.begin_parse(jid, f.size)
+    try:
+        # Archives expand here; a container Iris refuses to open (encrypted, bombed, unsupported) comes
+        # back as an ERROR source carrying the reason. See Store.ingest_upload_path.
+        added = STORE.ingest_upload_path(f.name, staged)
+    except Exception:
         try:
-            await asyncio.to_thread(STORE.upload_dir.mkdir, parents=True, exist_ok=True)
-            size = await _spool(f, staged)
-        except OSError as exc:
             staged.unlink(missing_ok=True)
-            REGISTRY.fail(jid, f"could not write the file ({config.safe_os_error(exc)})")
-            raise HTTPException(500, f"could not store {name}: {config.safe_os_error(exc)}")
-        REGISTRY.begin_parse(jid, size)
-        try:
-            # Archives expand here; a container Iris refuses to open (encrypted, bombed, unsupported) comes
-            # back as an ERROR source carrying the reason. See Store.ingest_upload_path.
-            # It parses inline under SYNC_LIMIT — off the event loop, or every other request
-            # in the process waits for it (see routers/library.stage_files)
-            added = await asyncio.to_thread(STORE.ingest_upload_path, name, staged)
-        except Exception as exc:
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:
-                pass
-            reason = _ingest_reason(exc)
-            REGISTRY.fail(jid, reason)
-            # The client gets the SAME sentence the job carries. A bare re-raise answered
-            # "500 Internal Server Error", which is what the tab then showed for the file.
-            print(f"[iris] ingest of {name!r} failed: {reason}", flush=True)
-            raise HTTPException(500, f"{name}: {reason}")
-        _report(jid, added)
-        out.extend(added)
-    # a case upload writes new bytes under cases/<id>/uploads — a new row in the library listing
-    from .library import invalidate_library_cache
-    invalidate_library_cache()
-    return out
+        except OSError:
+            pass
+        raise
+    _report(jid, added)
+    return added
 
 
 def _ingest_reason(exc: BaseException) -> str:
@@ -361,11 +344,6 @@ _BINARY_EXT = {".evtx", ".dmp", ".bin", ".sqlite", ".sqlite3", ".db", ".mem", ".
 _BINARY_HINT = ("This file is not line-addressable (binary or structured container). Iris parsed it into events — "
                 "search those, or download the original bytes.")
 
-# Line count per upload, keyed by (path, size, mtime): counting is a full read, and every page of a large
-# file would otherwise pay it again. Bounded by the number of uploads; entries die with the file.
-_line_counts: dict[tuple[str, int, int], int] = {}
-_line_counts_lock = threading.Lock()
-
 
 def _source_path(sid: str) -> tuple[Source, Path]:
     src = STORE.sources.get(sid)
@@ -388,44 +366,9 @@ def _member_of(sid: str) -> str:
     return STORE.source_member.get(sid, "")
 
 
-def _member_bytes(sid: str, src: Source) -> bytes:
-    """One member, held for one request. Bounded by archives.MAX_MEMBER_BYTES; its container is not."""
-    try:
-        return STORE.source_bytes(sid)
-    except (OSError, KeyError, ValueError) as exc:
-        raise HTTPException(404, f"{src.file} could not be read back out of its archive "
-                                 f"({type(exc).__name__})") from exc
-
-
-def _looks_binary(path: Path, name: str) -> bool:
-    if Path(name).suffix.lower() in _BINARY_EXT or path.suffix.lower() in _BINARY_EXT:
-        return True
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(8192)
-    except OSError:
-        return True
-    return b"\x00" in head
-
-
-def _lines_of(blob: bytes):
-    """`_read_lines` over bytes already in hand — the archive-member form of the same walk."""
-    for n, line in enumerate(blob.decode("utf-8-sig", "replace").splitlines(), 1):
-        yield n, line
-
-
-def _read_lines(path: Path, stream=None):
-    """Yield (n, text) for every line — universal newlines, utf-8 with replacement, no trailing newline.
-
-    `stream` is an already-open BINARY reader to walk instead of `path` — the decompressing reader of
-    a single .gz/.bz2/.xz payload (`archives.open_member_stream`), so a 2.7 GB member is paged a line
-    at a time rather than decompressed, decoded and split whole for every page of the viewer."""
-    raw = stream if stream is not None else open(path, "rb")
-    with io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace", newline=None) as fh:
-        for n, line in enumerate(fh, 1):
-            if line.endswith("\n"):
-                line = line[:-1]
-            yield n, line
+def _is_binary_name(path: Path, file: str, member: str) -> bool:
+    names = [file.split("!")[-1]] if member else [file, path.name]
+    return any(Path(n).suffix.lower() in _BINARY_EXT for n in names)
 
 
 @router.get("/{sid}/raw")
@@ -440,68 +383,30 @@ def source_raw(sid: str, offset: int = Query(0, ge=0), limit: int = Query(500, g
     """
     src, path = _source_path(sid)
     member = _member_of(sid)
-    binary = {"file": src.file, "size": src.size, "totalLines": 0, "matches": 0, "offset": offset,
-              "limit": limit, "q": q, "lines": [], "truncatedLine": False, "binary": True,
-              "hint": _BINARY_HINT}
-    stream = archives.open_member_stream(path, member) if member else None
-    if stream is not None:
-        with stream as probe:
-            head = probe.read(8192)
-        if Path(src.file.split("!")[-1]).suffix.lower() in _BINARY_EXT or b"\x00" in head:
-            return binary
-        st = path.stat()
-        rows = _read_lines(path, archives.open_member_stream(path, member))
-        key = (f"{path}!{member}", st.st_size, int(st.st_mtime_ns))
-    elif member:
-        blob = _member_bytes(sid, src)
-        if Path(src.file.split("!")[-1]).suffix.lower() in _BINARY_EXT or b"\x00" in blob[:8192]:
-            return binary
-        rows, key = _lines_of(blob), (f"{path}!{member}", len(blob), 0)
-    else:
-        if _looks_binary(path, src.file):
-            return binary
-        st = path.stat()
-        rows, key = _read_lines(path), (str(path), st.st_size, int(st.st_mtime_ns))
-    with _line_counts_lock:
-        known_total = _line_counts.get(key)
+    page = {"file": src.file, "size": src.size, "totalLines": 0, "matches": 0, "offset": offset,
+            "limit": limit, "q": q, "lines": [], "truncatedLine": False, "binary": False, "hint": None}
+    with _reading(src):
+        log = lineindex.log_for(path, member)
+        if _is_binary_name(path, src.file, member) or b"\x00" in log.head():
+            return {**page, "binary": True, "hint": _BINARY_HINT}
+        # four bytes a character at most, and a little over so that a cut line is known to be longer
+        total, matches, got = log.page(offset, limit, 4 * _RAW_LINE_MAX + 4, q)
+    texts = [(n, raw.decode("utf-8", "replace")) for n, raw in got]
+    return {**page, "totalLines": total, "matches": matches,
+            "lines": [{"n": n, "text": text[:_RAW_LINE_MAX]} for n, text in texts],
+            "truncatedLine": any(len(text) > _RAW_LINE_MAX for _, text in texts)}
 
-    needle = q.lower() if q else ""
-    lines: list[dict] = []
-    truncated = False
-    matches = 0
-    total = 0
-    walked_all = True
+
+@contextmanager
+def _reading(src: Source):
+    """A file that will not read is an answer that names it, not a stack trace."""
     try:
-        for n, text in rows:
-            total = n
-            if needle:
-                if needle not in text.lower():
-                    continue
-                matches += 1
-                idx = matches - 1
-            else:
-                idx = n - 1
-            if idx < offset:
-                continue
-            if len(lines) < limit:
-                if len(text) > _RAW_LINE_MAX:
-                    text = text[:_RAW_LINE_MAX]
-                    truncated = True
-                lines.append({"n": n, "text": text})
-            elif not needle and known_total is not None:
-                # page is full and the file's length is already known — no need to walk to the end
-                total = known_total
-                walked_all = False
-                break
+        yield
     except OSError as exc:
-        raise HTTPException(500, f"could not read the file ({config.safe_os_error(exc)})")
-
-    if walked_all:
-        with _line_counts_lock:
-            _line_counts[key] = total
-    return {"file": src.file, "size": src.size, "totalLines": total, "matches": matches if needle else total,
-            "offset": offset, "limit": limit, "q": q, "lines": lines, "truncatedLine": truncated,
-            "binary": False, "hint": None}
+        raise HTTPException(500, f"could not read {src.file} ({config.safe_os_error(exc)})") from exc
+    except (KeyError, ValueError, EOFError, zlib.error, zipfile.BadZipFile, tarfile.TarError) as exc:
+        raise HTTPException(404, f"{src.file} could not be read back out of its archive "
+                                 f"({type(exc).__name__})") from exc
 
 
 @router.get("/{sid}/download")
@@ -512,8 +417,14 @@ def source_download(sid: str):
     and handing over the 3 GB zip under that name would be a different file than the one asked for.
     """
     src, path = _source_path(sid)
+    member = _member_of(sid)
     name = os.path.basename(src.file.split("!")[-1]) or "upload.bin"
-    if _member_of(sid):
-        return Response(content=_member_bytes(sid, src), media_type="application/octet-stream",
-                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
-    return FileResponse(str(path), media_type="application/octet-stream", filename=name)
+    if not member or member.split("!")[-1].startswith("#"):     # `#…`: a log read through a text codec
+        return FileResponse(str(path), media_type="application/octet-stream", filename=name)
+    with _reading(src):
+        chunks = lineindex.source_for(path, member).chunks(0)
+        first = next(chunks, b"")       # a member that will not open is an error, not an empty file
+    quoted = quote(name)
+    how = f'filename="{name}"' if quoted == name else f"filename*=utf-8''{quoted}"
+    return StreamingResponse(chain((first,), chunks), media_type="application/octet-stream",
+                             headers={"Content-Disposition": f"attachment; {how}"})

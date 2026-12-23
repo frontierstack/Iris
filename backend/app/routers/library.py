@@ -8,6 +8,7 @@ deleting one never strands another.
 from __future__ import annotations
 
 import asyncio
+import filecmp
 import json
 import os
 import re
@@ -19,13 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import cases, config, enrich, pool_store
+from .. import cases, config, enrich, pool_store, uploads
 from ..jobs import PROBE_BYTES, REGISTRY, probe_upload
 from ..models import Source
 from ..store import STORE, pool_headroom_bytes
+from ..uploads import Incoming, discard
 
 router = APIRouter(prefix="/library", tags=["library"])
 
@@ -663,34 +665,34 @@ def _probe_file(path: Path, display: str, size: int) -> dict:
     return probe_upload(display, head, total_size=size)
 
 
-# How much of an upload is moved at a time. The bytes are already on disk by the time a handler runs
-# (Starlette spools the multipart body), so this copy is disk-to-disk — but `await f.read()` turned it
-# into a full RAM copy on top, and a 3.35 GB capture bundle is 3.6 GB of allocation on a VM that
-# segfaults under exactly that pressure.
-UPLOAD_CHUNK = 4 * 1024 * 1024
+async def each_upload(files: list[Incoming], ids: list[str], target: str, case_id: str, one) -> list:
+    """Run `one(file, job id)` for every file. One that fails is reported, on its job and in the answer,
+    after the others are in: its neighbours arrived whole and are evidence too."""
+    from .jobs import resolve_job  # local import: routers.jobs imports the store, this module is imported by it
+    from .sources import _ingest_reason
+    out: list = []
+    failed: list[str] = []
+    try:
+        for i, f in enumerate(files):
+            jid = resolve_job(ids[i] if i < len(ids) else None, f.name, 0, target, case_id)
+            try:
+                out.extend(await asyncio.to_thread(one, f, jid))
+            except Exception as exc:  # noqa: BLE001
+                reason = _ingest_reason(exc)
+                REGISTRY.fail(jid, reason)
+                print(f"[iris] ingest of {f.name!r} failed: {reason}", flush=True)
+                failed.append(f"{f.name}: {reason}")
+    finally:
+        await asyncio.to_thread(discard, files)
+    if failed:
+        kept = len(files) - len(failed)
+        rest = f" (the {kept} other file{'s' if kept > 1 else ''} of this upload went in)" if kept else ""
+        raise HTTPException(500, "; ".join(failed) + rest)
+    return out
 
 
-async def _spool(f: UploadFile, dest: Path) -> int:
-    """Copy an upload to `dest` a chunk at a time. Returns the bytes written.
-
-    Both halves go off the event loop: the write is a bind-mount write on Windows (measured in seconds,
-    not milliseconds) and `UploadFile.read` on a spooled file is a blocking disk read behind an async
-    signature. An `async def` route that does either inline stalls every other request in the process —
-    that is the whole lesson of `tests/test_upload_does_not_block.py`.
-    """
-    total = 0
-    with open(dest, "wb") as out:
-        while True:
-            chunk = await f.read(UPLOAD_CHUNK)
-            if not chunk:
-                break
-            await asyncio.to_thread(out.write, chunk)
-            total += len(chunk)
-    return total
-
-
-async def stage_files(files: list[UploadFile], job_ids: list[str] | None = None) -> list[LibraryFile]:
-    """Write uploads into LIBRARY_DIR, register them in the library index, and PARSE them into the pool.
+async def stage_files(files: list[Incoming], job_ids: list[str] | None = None) -> list[LibraryFile]:
+    """Move uploads into LIBRARY_DIR, register them in the library index, and PARSE them into the pool.
 
     Shared with POST /api/sources, which stages when there is no active case: an upload must never invent
     one. It writes only to LIBRARY_DIR + its index and never to cases/ — no case directory is created and
@@ -700,91 +702,94 @@ async def stage_files(files: list[UploadFile], job_ids: list[str] | None = None)
     `job_ids` (positional against `files`) ties each file to a job registered with POST /api/jobs so the
     upload is visible from any tab; missing ids are created here.
     """
-    if not files:
-        raise HTTPException(400, "no files uploaded")
-    from .jobs import resolve_job  # local import: routers.jobs imports the store, this module is imported by it
+    return await each_upload(files, list(job_ids or []), "library", UNATTACHED, _stage_one)
 
-    config.LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    ids = list(job_ids or [])
-    out: list[LibraryFile] = []
-    for i, f in enumerate(files):
-        original = f.filename or "upload.log"
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(original).name) or "upload.log"
-        name = f"{uuid.uuid4().hex[:8]}_{safe}"
-        dest = config.LIBRARY_DIR / name
-        jid = resolve_job(ids[i] if i < len(ids) else None, original, 0, "library", UNATTACHED)
-        # EVERYTHING below is blocking work — a write through the Docker bind mount, a sniff, and then
-        # the PARSE, which for anything under SYNC_LIMIT (50 MB) runs inline. This handler is
-        # `async def`, so doing that here ran it ON THE EVENT LOOP: every other request in the process,
-        # `/api/health` included, froze until the parse finished. Measured: 17.6 s on one 44 MB file.
-        # That was "the whole app locks up when ingesting". A thread is the whole fix.
+
+def _stage_one(f: Incoming, jid: str) -> list[LibraryFile]:
+    from .sources import _report  # local import: sources imports this module
+    known = _already_staged(f)
+    if known:
+        name, meta, srcs = known
+        job = REGISTRY.get(jid)
+        if job is not None:
+            job.note = "already in the workspace: the same name and the same content, so it was not added twice"
+        REGISTRY.begin_parse(jid, f.size)
+        _report(jid, srcs)
+        return [_staged_row(name, f, meta, srcs)]
+    dest = f.move_to(config.LIBRARY_DIR)
+    name = dest.name
+    REGISTRY.begin_parse(jid, f.size)
+    try:
+        probe = _probe_file(dest, f.name, f.size)
+    except Exception as exc:  # noqa: BLE001 — a sniff must never cost the upload
+        print(f"[iris] probe of {f.name!r} failed: {type(exc).__name__}: {exc}", flush=True)
+        probe = {}
+    # Indexed NOW, before the parse, on the copy of the index that is on disk at this moment: other
+    # lanes are writing theirs, and GET /api/library sniffs any staged file that has no entry. A failed
+    # index write is logged, never a failed upload: the listing falls back to the name on disk.
+    entry = {"file": f.name, "size": f.size,
+             "uploadedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **probe}
+    try:
+        _update_library_index(lambda idx: idx.__setitem__(name, entry) or True)
+    except OSError as exc:
+        print(f"[iris] library index not updated for {f.name}: {config.safe_os_error(exc)}", flush=True)
+    try:
+        # never materialises a case; the store streams the bytes from disk
+        srcs = STORE.add_library_file(name, f.name)
+    except Exception:
         try:
-            size = await _spool(f, dest)
-        except OSError as exc:
-            dest.unlink(missing_ok=True)
-            REGISTRY.fail(jid, f"could not write the file ({config.safe_os_error(exc)})")
-            raise HTTPException(500, f"could not store {original}: {config.safe_os_error(exc)}")
-        REGISTRY.begin_parse(jid, size)
-        # Sniff from DISK and from a bounded prefix. `probe_upload` only ever looks at the first
-        # PROBE_BYTES anyway; handing it the whole file was the last place a gigabyte was materialised
-        # just to read its first two megabytes.
-        try:
-            probe = await asyncio.to_thread(_probe_file, dest, original, size)
-        except Exception as exc:  # noqa: BLE001 — a sniff must never cost the upload
-            print(f"[iris] probe of {original!r} failed: {type(exc).__name__}: {exc}", flush=True)
-            probe = {}
-        # Index it NOW, under the index lock, on the copy that is on disk at this moment. It used to
-        # be written at the end of the request from an `idx` read at the start: with four lanes in
-        # flight the last one to finish overwrote everyone else's entries, and GET /api/library —
-        # seeing a staged file with no entry — sniffed it again and raced the same file. A failed
-        # index write is logged, never a failed upload: the bytes are staged and the parse below
-        # still happens; the listing falls back to the name on disk.
-        entry = {"file": original, "size": size, "uploadedAt": now, **probe}
-        try:
-            await asyncio.to_thread(_update_library_index, lambda idx: idx.__setitem__(name, entry) or True)
-        except OSError as exc:
-            print(f"[iris] library index not updated for {original}: {config.safe_os_error(exc)}", flush=True)
-        # Parse it into the workspace pool. This is the one thing staging must do WITHOUT touching a
-        # case: add_library_file never calls _materialise(), so nothing is written under cases/.
-        # No bytes are passed: they are on disk, and the store streams them from there.
-        from .sources import _ingest_reason, _report  # local import: sources imports this module
-        try:
-            srcs = await asyncio.to_thread(STORE.add_library_file, name, original)
-        except Exception as exc:  # noqa: BLE001
-            # The job carries the file's name and the reason, and the response carries the SAME
-            # sentence. Before this the exception escaped as a bare 500: the registry never heard,
-            # so the row sat at "parsing" forever and the tab was told "500 Internal Server Error".
-            reason = _ingest_reason(exc)
-            REGISTRY.fail(jid, reason)
-            print(f"[iris] ingest of {original!r} failed: {reason}", flush=True)
             _update_library_index(lambda idx: idx.pop(name, None) is not None)
             dest.unlink(missing_ok=True)
-            raise HTTPException(500, f"{original}: {reason}")
-        if srcs:
-            _report(jid, srcs)            # a >50 MB file is still PARSING in a thread — jobs.sync() finishes it
-        else:
-            # a container Iris refuses to expand is staged unparsed; the sniff is all we can report
-            REGISTRY.finish(jid, parser=str(probe.get("parser") or ""), events=0,
-                            confidence=float(probe.get("confidence") or 0.0))
-        out.append(LibraryFile(caseId=UNATTACHED, fileName=name, displayName=original, size=size,
-                               attached=False, inActiveCase=False, uploadedAt=now,
-                               parser=str(probe.get("parser") or ""), confidence=float(probe.get("confidence") or 0.0),
-                               state=str(probe.get("state") or ""), lines=int(probe.get("lines") or 0),
-                               linesEstimated=bool(probe.get("linesEstimated")), sample=str(probe.get("sample") or ""),
-                               sourceId=srcs[0].id if srcs else "", events=sum(s.events for s in srcs)))
-    return out
+        except OSError as exc:
+            print(f"[iris] {f.name} not removed from the library: {config.safe_os_error(exc)}", flush=True)
+        raise
+    if srcs:
+        _report(jid, srcs)            # a big file is still PARSING in a thread — jobs.sync() finishes it
+    else:
+        # a container Iris refuses to expand is staged unparsed; the sniff is all we can report
+        REGISTRY.finish(jid, parser=str(probe.get("parser") or ""), events=0,
+                        confidence=float(probe.get("confidence") or 0.0))
+    return [_staged_row(name, f, entry, srcs)]
 
 
-@router.post("/upload", response_model=list[LibraryFile])
-async def upload_unattached(files: list[UploadFile] = File(...), jobIds: str = "") -> list[LibraryFile]:
-    """Stage logs that belong to no case yet.
+def _staged_row(name: str, f: Incoming, meta: dict, srcs: list) -> LibraryFile:
+    return LibraryFile(caseId=UNATTACHED, fileName=name, displayName=f.name, size=f.size,
+                       attached=False, inActiveCase=any(s.origin == "case" for s in srcs),
+                       uploadedAt=str(meta.get("uploadedAt") or ""),
+                       parser=str(meta.get("parser") or ""), confidence=float(meta.get("confidence") or 0.0),
+                       state=str(meta.get("state") or ""), lines=int(meta.get("lines") or 0),
+                       linesEstimated=bool(meta.get("linesEstimated")), sample=str(meta.get("sample") or ""),
+                       sourceId=srcs[0].id if srcs else "", events=sum(s.events for s in srcs))
 
-    Deliberately does NOT touch STORE: it never ingests, never parses and never materialises a pending
-    case, so it works with no case at all. Attach them to a case later with POST /api/library/attach,
-    which is where parsing happens. The bytes live outside CASES_DIR, so deleting cases never removes them.
+
+def _already_staged(f: Incoming) -> tuple[str, dict, list] | None:
+    """The staged file this upload repeats, when its events are in the pool: a second copy would double
+    every count and push threshold rules over their limit. Same name, same size, same bytes."""
+    for name, meta in _library_index().items():
+        if str(meta.get("file") or "") != f.name:
+            continue
+        with STORE.lock:
+            srcs = [STORE.sources[s] for s in STORE.source_order
+                    if STORE.source_library.get(s) == name and s in STORE.sources]
+        if not srcs or any(s.state == "ERROR" for s in srcs):       # dropping it again is a retry
+            continue
+        try:
+            path = config.LIBRARY_DIR / name
+            if path.stat().st_size == f.size and filecmp.cmp(path, f.path, shallow=False):
+                return name, meta, srcs
+        except OSError:
+            continue
+    return None
+
+
+@router.post("/upload", response_model=list[LibraryFile], openapi_extra=uploads.OPENAPI)
+async def upload_unattached(request: Request, jobIds: str = "") -> list[LibraryFile]:
+    """Upload logs that belong to no case. They are parsed into the workspace and searchable at once;
+    POST /api/library/attach files them into a case later. The bytes live outside CASES_DIR, so deleting
+    a case never removes them.
     """
-    return await stage_files(files, job_ids=[j.strip() for j in (jobIds or "").split(",") if j.strip()])
+    ids = [j.strip() for j in (jobIds or "").split(",") if j.strip()]
+    return await stage_files(await uploads.receive(request, ids), job_ids=ids)
 
 
 @router.delete("/unattached/{file_name}")
