@@ -242,6 +242,7 @@ def startup() -> str:
             # restore() and restore_library() both APPEND, so the store must be empty first — otherwise
             # calling startup() a second time (re-init, or a data-dir switch) doubles every event. This is
             # the ONE place that clears the library pool as well (keep_library defaults to False).
+            STORE._switching = True     # as in activate(): a save now would write an empty case over it
             STORE._clear_memory(delete_files=False)
             STORE.case_id = active
             STORE.pending = False
@@ -251,6 +252,10 @@ def startup() -> str:
         except Exception:  # noqa: BLE001 - a case that will not load must not take the rest of the pool with it
             log.exception("case %s could not be loaded; starting with no case open", active)
             _go_pending(next_id())      # half-loaded, its next save would overwrite case.json
+        finally:
+            with STORE.lock:
+                STORE._switching = False
+        STORE.save_meta()               # restore()'s own save was held back; a no-op while pending
         with STORE._detect_lock:
             STORE._run_detections()
         STORE.bump()

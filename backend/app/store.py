@@ -988,9 +988,15 @@ class Store:
             return  # nothing has been put in this case yet — do not create it on disk
         if self._switching:
             return  # a half-loaded store must never be allowed to overwrite the record on disk
+        case_id = self.case_id
         try:
             snap = self.snapshot().model_dump()
             with self.lock:
+                # Again, now that the state cannot move: a switch that began during the snapshot has
+                # cleared memory and set the NEW case's id, and this would write an empty case over it.
+                # The switch saves both cases itself.
+                if self.pending or self._switching or self.case_id != case_id:
+                    return
                 # stamped while the state it describes is still locked — see _meta_seq in __init__
                 self._meta_seq += 1
                 seq = self._meta_seq
