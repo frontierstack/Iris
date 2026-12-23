@@ -11,7 +11,10 @@ enrichment" for as long as it took.
 The unit is the staged file's MEMBER SOURCE, and the layout is a manifest plus one file per member:
 
     cache/pool/<hash(name)>.manifest      {format, sig, sids, unparsed}
-    cache/pool/<hash(name)>.<sid>.pkl     {format, sig, source, errors, events}
+    cache/pool/<hash(name)>.<sid>.pkl     {format, sig, source, errors, chunks} + the events
+
+Both are a run of FRAMES, each pickled, compressed (`blockcodec`) and tagged on its own, so a file is
+read once: a frame is checked, then unpacked, and nothing is unpickled before its bytes are proven ours.
 
 Two reasons for that shape, both about not paying for the cache twice:
 * a member is saved with the event list the caller ALREADY HAS (the enrichment result, the parse
@@ -50,25 +53,25 @@ What makes it safe rather than merely fast:
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
 import os
 import pickle
+import struct
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-from . import config, sealed
+from . import blockcodec, config, sealed
 from .models import Event, Source
 
-POOL_FORMAT = 2               # bump when Event slots / parsers / normalization change what a file yields
-#                             # 2: header + framed event chunks (1 was one pickled blob per member).
-#                             # The LAYOUT is part of this number too — a layout change without a bump
-#                             # let a v1 entry be read by the v2 reader, which found no frames, fell
-#                             # back to the header's inline `events` list and would have put raw
-#                             # TUPLES into the event pool. Seen live as
-#                             # "unhashable type: 'list'" / "NEWOBJ class argument must be a type".
-_MAGIC = b"IRISPOOL"
+# Bump when what is stored, or how, changes. The file magic carries the layout too: a reader must never
+# take one layout for another (a v1 entry read as v2 once put raw tuples into the pool).
+POOL_FORMAT = 3
+_MAGIC = b"IRISPOL3"
+_FRAME = struct.Struct("<QQ32s")   # compressed bytes, pickled bytes, tag
 FINISHED = ("enriched", "skipped")
 
 
@@ -204,8 +207,7 @@ def _unpack_events(rows: list) -> list[Event]:
     return out
 
 
-CHUNK = 50_000            # events per pickle frame; bounds peak memory during save AND load
-_VERIFY_BLOCK = 8 << 20   # bytes per HMAC pass read
+CHUNK = 50_000            # events per frame; bounds peak memory during save AND load
 
 
 def _write(path: Path, payload: dict) -> bool:
@@ -213,84 +215,56 @@ def _write(path: Path, payload: dict) -> bool:
     return _write_frames(path, payload, None)
 
 
+def _tag(nonce: bytes, index: int, size: int, block: bytes) -> bytes:
+    """What proves a frame is ours AND in its place: the file's nonce and the frame's number are in it,
+    so a frame cannot be moved, repeated or taken from another entry."""
+    mac = hmac.new(sealed.key(), nonce + struct.pack("<QQ", index, size), hashlib.sha256)
+    mac.update(block)
+    return mac.digest()
+
+
 def _write_frames(path: Path, header: dict, events: Optional[list],
                   progress: Optional[Callable[[int, int], None]] = None) -> bool:
-    """Write header + the events as SEPARATE pickle frames, HMAC-tagged, without ever holding the
-    whole serialised blob in memory.
-
-    `pickle.dumps` of a million packed events is gigabytes of transient bytes on top of the pool
-    itself. On the analyst's machine — 11.4 M events, a WSL2 VM that already segfaults under memory
-    pressure — that is not a slow path, it is the thing that kills the process. Frames of `CHUNK`
-    events keep the peak at one chunk, and the tag is written back into the reserved slot at the end
-    so a reader can still verify BEFORE unpickling anything.
-    """
+    """The header, then the events `CHUNK` at a time. One frame is held at a time: a million packed
+    events in one pickle is gigabytes on top of the pool."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
     try:
         _dir().mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        mac = hmac.new(sealed.key(), digestmod=hashlib.sha256)
-
-        class _Tap:
-            """File-like: everything written is tagged as it goes."""
-            __slots__ = ("fh",)
-
-            def __init__(self, fh):
-                self.fh = fh
-
-            def write(self, b) -> int:
-                mac.update(b)
-                return self.fh.write(b)
-
+        n = len(events) if events is not None else 0
+        nonce = os.urandom(16)
         with open(tmp, "wb") as fh:
-            fh.write(_MAGIC)
-            fh.write(bytes(32))              # the tag lands here once the payload is known
-            tap = _Tap(fh)
-            n = len(events) if events is not None else 0
-            # A FRESH Pickler per frame, deliberately. One Pickler with `clear_memo()` between dumps
-            # writes memo indices the reader cannot follow — a single Unpickler reading the stream
-            # back gets "NEWOBJ class argument must be a type, not str" or "unhashable type: dict" on
-            # the FIRST frame after the header. That is not a corrupt disk: it is the two memos going
-            # out of step, and it made every entry with more than one frame — i.e. every source over
-            # CHUNK events, i.e. exactly the big files — unreadable, so they were re-parsed on every
-            # single restart. A pickle is self-delimiting, so consecutive independent streams in one
-            # file are read back with one `Unpickler(fh).load()` per frame.
-            pickle.Pickler(tap, protocol=pickle.HIGHEST_PROTOCOL).dump(
-                {**header, "chunks": (n + CHUNK - 1) // CHUNK if events is not None else 0})
-            if events is not None:
-                for i in range(0, n, CHUNK):
-                    pickle.Pickler(tap, protocol=pickle.HIGHEST_PROTOCOL).dump(
-                        [_pack_event(e) for e in events[i:i + CHUNK]])
-                    if progress is not None:
-                        progress(min(n, i + CHUNK), n)     # a 2 M-event cache write is minutes; say so
-            fh.flush()
-            fh.seek(len(_MAGIC))
-            fh.write(mac.digest())
+            def put(index: int, obj: Any) -> None:
+                blob = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+                block = blockcodec.compress(blob)
+                fh.write(_FRAME.pack(len(block), len(blob), _tag(nonce, index, len(blob), block)))
+                fh.write(block)
+
+            fh.write(_MAGIC + nonce)
+            put(0, {**header, "chunks": (n + CHUNK - 1) // CHUNK})
+            for k, i in enumerate(range(0, n, CHUNK), 1):
+                put(k, [_pack_event(e) for e in events[i:i + CHUNK]])
+                if progress is not None:
+                    progress(min(n, i + CHUNK), n)     # a 2 M-event cache write is minutes; say so
         os.replace(tmp, path)
         return True
     except Exception as exc:                      # noqa: BLE001 — a cache never breaks its caller
         _log(f"write failed for {path.name} ({type(exc).__name__}: {exc})")
         try:
-            path.with_suffix(path.suffix + ".tmp").unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
         except OSError:
             pass
         return False
 
 
-def _verify(path: Path) -> bool:
-    """Check the tag by streaming the file. Nothing is unpickled until this passes."""
-    try:
-        mac = hmac.new(sealed.key(), digestmod=hashlib.sha256)
-        with open(path, "rb") as fh:
-            if fh.read(len(_MAGIC)) != _MAGIC:
-                return False
-            tag = fh.read(32)
-            while True:
-                block = fh.read(_VERIFY_BLOCK)
-                if not block:
-                    break
-                mac.update(block)
-        return hmac.compare_digest(tag, mac.digest())
-    except OSError:
-        return False
+def _frame(fh, nonce: bytes, index: int, end: int) -> bytes:
+    """The pickled bytes of the next frame, proven ours. Raises on anything else."""
+    size, raw, tag = _FRAME.unpack(fh.read(_FRAME.size))
+    if size > end - fh.tell():
+        raise ValueError(f"frame {index} is cut short")
+    block = fh.read(size)
+    if not hmac.compare_digest(tag, _tag(nonce, index, raw, block)):
+        raise ValueError(f"frame {index} was not written by this install")
+    return blockcodec.decompress(block, raw)
 
 
 def _read(path: Path, sig: str) -> Optional[dict]:
@@ -301,34 +275,40 @@ def _read(path: Path, sig: str) -> Optional[dict]:
 def _read_frames(path: Path, sig: str, with_events: bool) -> Optional[dict]:
     if not path.is_file():
         return None
-    if not _verify(path):
-        _log(f"{path.name} is unsigned or was not written by this install; re-parsing")
-        return None
     try:
+        end = path.stat().st_size
         with open(path, "rb") as fh:
-            fh.seek(len(_MAGIC) + 32)
-            header = pickle.Unpickler(fh).load()
+            if fh.read(len(_MAGIC)) != _MAGIC:
+                return None                       # an older layout; `prune` removes it
+            nonce = fh.read(16)
+            header = pickle.loads(_frame(fh, nonce, 0, end))
             if (not isinstance(header, dict) or header.get("format") != POOL_FORMAT
                     or header.get("sig") != sig):
                 return None
             if not with_events:
                 return header
             events: list[Event] = []
-            for _ in range(int(header.get("chunks") or 0)):
-                # one Unpickler per frame, matching the writer — see `_write_frames`
-                events.extend(_unpack_events(pickle.Unpickler(fh).load()))
-            if "events" in header:
-                # A v1 entry: its events live INSIDE the header as packed tuples. It must never be
-                # served — the caller expects Event objects and would pool the tuples silently. The
-                # format number now separates them, and this is the belt to that braces.
-                _log(f"{path.name} is an older cache layout; re-parsing")
-                return None
-            header = dict(header)
-            header["events"] = events
-            return header
+            with _no_gc():
+                for k in range(1, int(header.get("chunks") or 0) + 1):
+                    events.extend(_unpack_events(pickle.loads(_frame(fh, nonce, k, end))))
+            return {**header, "events": events}
     except Exception as exc:                      # noqa: BLE001 — corrupt cache = miss, never a crash
         _log(f"{path.name} unreadable ({type(exc).__name__}: {exc}); re-parsing")
         return None
+
+
+@contextmanager
+def _no_gc():
+    """Millions of new objects and no garbage among them: the collector would walk the growing pool again
+    and again. Measured, that was 60 % of a load. Two loads at once cannot leave it off: the first one in
+    is the only one that saw it on, and it turns it back on."""
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was:
+            gc.enable()
 
 
 # --------------------------------------------------------------------------- save
@@ -671,11 +651,22 @@ def prune() -> int:
     # was how the skip was protected; a set, because the next one added is otherwise deleted on the
     # first prune and the symptom is a decision that quietly stops sticking.
     reserved = {_skips_path().name, _requests_path().name}
+    old = [0, 0]
     for f in list(d.glob("*")):
         if f.name in reserved:
             continue
         stem = f.name.split(".", 1)[0]
         if stem in live:
+            if f.suffix in (".pkl", ".manifest"):
+                try:
+                    with open(f, "rb") as fh:
+                        ours = fh.read(len(_MAGIC)) == _MAGIC
+                    if not ours:
+                        size = f.stat().st_size
+                        f.unlink()
+                        old = [old[0] + 1, old[1] + size]
+                except OSError:
+                    pass
             continue
         try:
             size = f.stat().st_size
@@ -684,6 +675,8 @@ def prune() -> int:
             _log(f"dropped {f.name} ({size >> 20} MB): its staged file is gone")
         except OSError:
             pass
+    if old[0]:
+        _log(f"removed {old[0]} file(s) an older version wrote ({old[1] >> 20} MB); they are parsed again once")
     return removed
 
 
