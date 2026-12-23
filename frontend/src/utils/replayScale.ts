@@ -169,5 +169,16 @@ export function ticks(s: Scale, v0: number, v1: number, widthPx: number, minPx =
       out.push({ u: toU(s, t), t, label: tickLabel(t, step) });
     }
   }
+  // The quiet gaps write their length on the same line. A time that would be printed over one, or over
+  // the time before it, keeps its mark and loses its text.
+  const half = 27;                                       // half a printed time, in px
+  const gaps = s.segs.filter((g) => g.gap && g.u1 >= v0 && g.u0 <= v1)
+    .map((g) => ({ mid: ((g.u0 + g.u1) / 2) * pxPerMs, room: Math.min(((g.u1 - g.u0) / 2) * pxPerMs, half) }));
+  let last = -Infinity;
+  for (const tk of out) {
+    const x = tk.u * pxPerMs;
+    if (x - last < 2 * half || gaps.some((g) => Math.abs(x - g.mid) < half + g.room)) tk.label = '';
+    else last = x;
+  }
   return { step, ticks: out };
 }
