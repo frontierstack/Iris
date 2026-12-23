@@ -255,13 +255,17 @@ class _In:
         return Text(bufs, offs, rows)
 
 
+def saved(sid: str) -> bool:
+    return enabled() and _path(sid).is_file()
+
+
 def load(sid: str, n: int) -> Optional[Segment]:
     """The saved segment of a source with `n` events, its row checksums on `sums`, or None. Never raises.
 
     The caller still has to compare those checksums with the events it has.
     """
     path = _path(sid)
-    if not enabled() or not path.is_file():
+    if not saved(sid):
         return None
     try:
         with open(path, "rb") as fh, _pool() as pool:

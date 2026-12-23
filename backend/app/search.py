@@ -989,15 +989,17 @@ def _segment(sid: str, events: Sequence[Event], save: bool, tick: Callable[[int]
     # that lands while the source is being packed is then packed again next time.
     changed, _written[sid] = _written.get(sid), {}
     most = max(_PATCH_FREE, int(len(events) * _PATCH_MAX_SHARE))
-    if live is None:
-        seg = index_store.load(sid, len(events)) if save else None
+    if live is None and save and index_store.saved(sid):
+        with _lock:
+            _status["note"] = "restoring the saved index"
+        seg = index_store.load(sid, len(events))
         if seg is not None:
-            with _lock:
-                _status["note"] = "restoring the saved index"
             off = np.flatnonzero(checksums(events) != seg.sums)
             if off.shape[0] <= most:
                 live = _Live(seg, ident, _witnesses(events))
                 changed = {int(addr[r]): events[r] for r in off.tolist()}
+        with _lock:
+            _status["note"] = ""
     if live is not None and changed:
         rows = np.flatnonzero(np.isin(addr, np.fromiter(changed, dtype=np.int64, count=len(changed))))
         patched = dict(live.patched)
