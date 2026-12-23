@@ -42,6 +42,19 @@ export function ErrorState({ title = 'Something went wrong', error, onRetry, inl
     </div>
   );
 }
+/** A text filter with its own icon and clear control. */
+export function FilterInput({ value, onChange, placeholder, label }: {
+  value: string; onChange: (v: string) => void; placeholder: string; label: string;
+}) {
+  return (
+    <div className="anom__search">
+      <Icon.Search className="anom__search-icon" aria-hidden />
+      <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
+        aria-label={label} spellCheck={false} />
+      {value && <button className="anom__search-x" onClick={() => onChange('')} aria-label="Clear filter">×</button>}
+    </div>
+  );
+}
 export function EmptyState({ title, body, actions, inline, icon }: { title: string; body?: ReactNode; actions?: ReactNode; inline?: boolean; icon?: ReactNode }) {
   return (
     <div className={cx('state', inline && 'state--inline')}>

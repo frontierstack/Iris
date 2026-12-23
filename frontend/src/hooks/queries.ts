@@ -214,6 +214,7 @@ function useInvalidateCaseSet() {
     void qc.invalidateQueries({ queryKey: ['event'] });
     void qc.invalidateQueries({ queryKey: qk.cases });
     // scope='case' results are now stale
+    void qc.invalidateQueries({ queryKey: ['events-histogram'] });
     void qc.invalidateQueries({ queryKey: qk.timeline });
     void qc.invalidateQueries({ queryKey: qk.graph });
     void qc.invalidateQueries({ queryKey: ['iocs'] });

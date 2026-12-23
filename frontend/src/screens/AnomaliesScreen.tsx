@@ -5,7 +5,7 @@ import { api } from '../api/client';
 import { SEVERITIES, type Anomaly, type Event, type Exclusion, type ExclusionInput, type ExclusionSuggestion, type GraphFinding, type Rule, type RuleCondition, type RuleField, type RuleInput, type RuleOp, type RuleParamKind, type RuleSuggestResult, type RuleTestResult, type Severity } from '../api/types';
 import { DerivedPauseActions } from '../components/Enrichment';
 import { Icon } from '../components/icons';
-import { BuildingState, ConfirmDialog, Drawer, EmptyState, ErrorState, Fig, SectionHead, SevTag, SkeletonRows, Toggle } from '../components/ui';
+import { BuildingState, ConfirmDialog, Drawer, EmptyState, ErrorState, Fig, FilterInput, SectionHead, SevTag, SkeletonRows, Toggle } from '../components/ui';
 import { qk, useAnomalies, useInvalidateCaseData, useRules, useSettings } from '../hooks/queries';
 import { useSectionOpen as useSharedSectionOpen } from '../hooks/useSectionOpen';
 import { useDebounce } from '../hooks/useDebounce';
@@ -63,19 +63,6 @@ function SevSegs({ counts, on, onToggle }: {
   );
 }
 
-/** A text filter with its own icon and clear control, sized to the segment bar beside it. */
-function FilterInput({ value, onChange, placeholder, label }: {
-  value: string; onChange: (v: string) => void; placeholder: string; label: string;
-}) {
-  return (
-    <div className="anom__search">
-      <Icon.Search className="anom__search-icon" aria-hidden />
-      <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
-        aria-label={label} spellCheck={false} />
-      {value && <button className="anom__search-x" onClick={() => onChange('')} aria-label="Clear filter">×</button>}
-    </div>
-  );
-}
 
 /** A stamp reads as a date FIRST and a time second; splitting them lets the eye run down the times,
  *  which is the column an analyst actually scans. One string, two weights — not two fields. */
