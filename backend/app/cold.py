@@ -159,6 +159,7 @@ def _numbers(nums: list) -> Sequence[int]:
 
 
 _NOTHING = (None, None)
+_ROWS = list(range(_BLOCK_ROWS[1]))
 
 
 # ------------------------------------------------------------------------------------------- events
@@ -501,71 +502,85 @@ def load(data: bytes) -> list:
 
 
 # ------------------------------------------------------------------------------------------- reading
-def _runs(events: Sequence[Any]) -> Iterable[tuple[Any, list, Optional[list]]]:
-    """(block, neighbours in it, their rows) - block None: not compressed; rows None: the whole block."""
-    at = 0
-    for blk, run in groupby(map(_BLK, events)):
-        k = len(list(run))
-        some = events[at:at + k]
-        at += k
-        rows = None
+def _runs(events: Sequence[Any]) -> Iterable[tuple[Any, int, int, Optional[list]]]:
+    """(block, first, last + 1, their rows in it) of neighbours in `events` - block None: not compressed; rows
+    None: the whole block."""
+    blks, ats, n = list(map(_BLK, events)), list(map(_AT, events)), len(events)
+    a = 0
+    while a < n:
+        blk = blks[a]
         if blk is not None:
-            rows = list(map(_AT, some))
-            if k == blk.raw.n and rows == list(range(k)):
-                rows = None
-        yield blk, some, rows
+            z = a + blk.raw.n
+            if ats[a:z] == _ROWS[:z - a] and blks[a:z].count(blk) == z - a:
+                yield blk, a, z, None
+                a = z
+                continue
+        z = a + 1
+        while z < n and blks[z] is blk:
+            z += 1
+        yield blk, a, z, None if blk is None else ats[a:z]
+        a = z
 
 
 def lines(events: Sequence[Any]) -> list[str]:
     """Every event's raw line, a block at a time."""
+    if set(map(type, events)) == {Event}:
+        return list(map(_RAW, events))
     out: list[str] = []
-    for blk, some, rows in _runs(events):
+    for blk, a, z, rows in _runs(events):
         if blk is None:
-            out.extend(map(_RAW, some))
+            out.extend(map(_RAW, events[a:z]))
         else:
             got = blk.raw.open or blk.raw.read(keep=rows is not None)
             out.extend(got if rows is None else [got[i] for i in rows])
     return out
 
 
-def columns(events: Sequence[Any]) -> list[list]:
-    """[raw, _msg, host, user, source, file, id, fields, entities], one list each, a block at a time."""
-    out: list[list] = [[] for _ in range(9)]
-    raws, msgs, hosts, users, sources, files, ids, fields, ents = out
-    for blk, some, rows in _runs(events):
-        if blk is None:
-            # one flat list: a tuple per event that outlives the read would count towards a full garbage
-            # collection, which walks every event in the pool
-            flat = list(chain.from_iterable(map(_HOT, some)))
-            for i, col in enumerate(out):
-                col.extend(flat[i::9])
-            continue
-        k, cls = len(some), type(some[0])
-        keep = rows is not None            # a block read whole has served this walk
-        got = [blk.raw.open or blk.raw.read(keep), *((blk.rest.open or blk.rest.read(keep)) if blk.rest else _NOTHING)]
-        names = blk.ids()
+def columns(events: Sequence[Any], raw: bool = True, rest: bool = True, ids: bool = True) -> list[list]:
+    """[raw, _msg, host, user, source, file, id, fields, entities], one list each, a block at a time. What is
+    not wanted (`rest`: _msg and entities) may come back empty."""
+    # flat lists: a tuple per event that outlives the read would count towards a full garbage collection, which
+    # walks every event in the pool
+    kinds = set(map(type, events))
+    if len(kinds) != 1 or Event in kinds:
+        if kinds != {Event}:                 # rare: one kind at a time, put back in order
+            return _mixed(events, raw, rest, ids)
+        flat = list(chain.from_iterable(map(_HOT, events)))
+        return [flat[i::9] for i in range(9)]
+    n, cls = len(events), kinds.pop()
+    raws: list = []
+    msgs: list = []
+    ents: list = []
+    names: list = []
+    for blk, a, z, rows in _runs(events):
+        keep = rows is not None              # a block read whole has served this walk
+        got = [(blk.raw.open or blk.raw.read(keep)) if raw else (),
+               *((blk.rest.open or blk.rest.read(keep)) if rest and blk.rest else _NOTHING),
+               blk.ids() if ids else ()]
         if rows is not None:
             got = [g and [g[i] for i in rows] for g in got]
-            names = [names[i] for i in rows]
-        raws.extend(got[0])
-        msgs.extend(got[1] or repeat(None, k))
-        ents.extend(got[2] or repeat(EMPTY_LIST, k))
-        sources.extend(repeat(cls.source, k))
-        files.extend(repeat(cls.file, k))
-        ids.extend(names)
-        if issubclass(cls, ColdRecord):
-            flat = list(chain.from_iterable(map(_WHO, some)))
-            hosts.extend(flat[0::3])
-            users.extend(flat[1::3])
-            fields.extend(flat[2::3])
-        else:
-            hosts.extend(repeat("", k))
-            users.extend(repeat("", k))
-            fields.extend(repeat(EMPTY_FIELDS, k))
-        if any(map(_OWN, some)):
-            for i, e in enumerate(some, len(msgs) - k):
-                if e._own is not None:
-                    msgs[i], fields[i] = e._msg, e.fields
+        raws += got[0]
+        msgs += got[1] or [None] * (z - a)
+        ents += got[2] or [EMPTY_LIST] * (z - a)
+        names += got[3]
+    if issubclass(cls, ColdRecord):
+        flat = list(chain.from_iterable(map(_WHO, events)))
+        who = [flat[i::3] for i in range(3)]
+    else:
+        who = [[""] * n, [""] * n, [EMPTY_FIELDS] * n]
+    own = list(map(_OWN, events))
+    if own.count(None) < n:
+        for i, e in enumerate(events):
+            if own[i] is not None:
+                msgs[i], who[2][i] = e._msg, e.fields
+    return [raws, msgs, *who[:2], [cls.source] * n, [cls.file] * n, names, who[2], ents]
+
+
+def _mixed(events: Sequence[Any], raw: bool, rest: bool, ids: bool) -> list[list]:
+    out: list[list] = [[] for _ in range(9)]
+    for _kind, run in groupby(events, type):
+        for col, more in zip(out, columns(list(run), raw, rest, ids)):
+            col.extend(more)
     return out
 
 
@@ -573,7 +588,7 @@ def numbers(events: Sequence[Any]) -> Optional[tuple[str, np.ndarray]]:
     """The events' ids as (prefix, numbers), when that is how all of them are kept."""
     out: list[int] = []
     prefix = ""
-    for blk, _some, rows in _runs(events):
+    for blk, _a, _z, rows in _runs(events):
         if blk is None or not blk.prefix or (prefix and blk.prefix != prefix):
             return None
         prefix = blk.prefix

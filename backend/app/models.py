@@ -92,7 +92,7 @@ class EventBase:
     labels: list = EMPTY_LIST
 
     # where cold.py keeps the text of a compressed event
-    _blk = _own = None
+    _blk = _at = _own = None
 
     # ------------------------------------------------------------ msg
     @property
