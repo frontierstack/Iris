@@ -22,12 +22,12 @@ import threading
 import time
 from typing import Any, Optional
 
-from .graph_rules import GraphFinding, counts, evaluate
+from .graph_rules import GraphFinding, counts, evaluate, rule_ids
 
 _LOCK = threading.Lock()
-_KEY: str = ""
-_VALUE: list[GraphFinding] = []
-_MS: int = 0
+# scope -> (key, findings, build ms). One slot per scope: with a single slot, opening the case-scoped
+# graph threw away the workspace roll-up that /api/rules counts from.
+_MEMO: dict[str, tuple[str, list[GraphFinding], int]] = {}
 
 
 def _key(scope: str) -> str:
@@ -73,14 +73,20 @@ def _evaluate(scope: str, key: str, builder: Any) -> tuple[list[GraphFinding], i
     The rows are still returned to the caller that paid for them: they are what the graph said when the
     request started, which is what this request could ever have answered.
     """
-    global _KEY, _VALUE, _MS
     t0 = time.perf_counter()
     rows = evaluate(builder)
     ms = int((time.perf_counter() - t0) * 1000)
     if _key(scope) == key:              # nothing moved under us — this result is the current one
         with _LOCK:
-            _KEY, _VALUE, _MS = key, rows, ms
+            _MEMO[scope] = (key, rows, ms)
     return rows, ms
+
+
+def _memo(scope: str, key: str) -> Optional[tuple[list[GraphFinding], int]]:
+    """(findings, build ms) when the memo for `scope` was computed under exactly `key`."""
+    with _LOCK:
+        hit = _MEMO.get(scope)
+    return (hit[1], hit[2]) if hit is not None and hit[0] == key else None
 
 
 def ready(scope: str = "all") -> tuple[Optional[list[GraphFinding]], dict[str, Any]]:
@@ -93,16 +99,15 @@ def ready(scope: str = "all") -> tuple[Optional[list[GraphFinding]], dict[str, A
     from .store import STORE
 
     key = _key(scope)
-    with _LOCK:
-        if key == _KEY:
-            return list(_VALUE), {"state": "ready", "buildMs": _MS}
+    hit = _memo(scope, key)
+    if hit is not None:
+        return list(hit[0]), {"state": "ready", "buildMs": hit[1]}
     builder = STORE.graph_v2_ready(scope)
     if builder is None:
         from .graph import GRAPH_CACHE
         return None, GRAPH_CACHE.status(scope, STORE._derived_key(scope))
     rows, ms = _evaluate(scope, key, builder)
-    # `ms` is THIS evaluation's, not `_MS` re-read: the publish above may have been declined, and
-    # another scope's or another thread's build time is not an answer to this request.
+    # `ms` is THIS evaluation's, not the memo's re-read: the publish above may have been declined.
     return list(rows), {"state": "ready", "buildMs": ms}
 
 
@@ -111,9 +116,9 @@ def get(scope: str = "all") -> list[GraphFinding]:
     from .store import STORE
 
     key = _key(scope)
-    with _LOCK:
-        if key == _KEY:
-            return list(_VALUE)
+    hit = _memo(scope, key)
+    if hit is not None:
+        return list(hit[0])
     # Same discipline as `ready`: the key was captured BEFORE the build, and `_evaluate` publishes only
     # if it is still current afterwards. `graph_v2` BLOCKS on the build, so on a busy pool that check
     # will often decline — which is the right answer, not a missed optimisation: a pool that moved
@@ -122,18 +127,24 @@ def get(scope: str = "all") -> list[GraphFinding]:
 
 
 def peek_counts() -> dict[str, Optional[int]]:
-    """Findings per rule id from the memo ONLY. Never builds, never starts a build.
+    """Findings per rule id over the whole workspace, from the memo ONLY. Never builds anything.
 
-    Returns {} when nothing has been evaluated, so `/api/rules` reports a graph rule's hits as unknown
-    rather than as zero.
+    A rule missing from the answer is "not evaluated", and /api/rules prints it as such. That covers
+    everything when the memo is for another graph, catalogue or exclusion list: the counts of a rule
+    that has since been switched off, or of evidence that has since been cleared, are not hits. A rule
+    that ran and found nothing is a real 0.
     """
-    with _LOCK:
-        if not _KEY:
-            return {}
-        return dict(counts(_VALUE))
+    from .rules import RULES_STORE
+
+    hit = _memo("all", _key("all"))
+    if hit is None:
+        return {}
+    off = RULES_STORE.detection_disabled()
+    out: dict[str, Optional[int]] = {rid: 0 for rid in rule_ids() if rid not in off}
+    out.update(counts(hit[0]))
+    return out
 
 
 def invalidate() -> None:
-    global _KEY, _VALUE
     with _LOCK:
-        _KEY, _VALUE = "", []
+        _MEMO.clear()
