@@ -49,6 +49,7 @@ import { ApiError, api } from '../api/client';
 import type { AiAction, AiInvestigateRequest, AiRun, AiRunEvent, AiTranscriptEntry } from '../api/types';
 import { qk, useSettings } from '../hooks/queries';
 import { useEscape } from '../hooks/useEscape';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useToast } from '../hooks/useToast';
 import { cx, errMsg } from '../utils/format';
 import { renderMarkdown } from '../utils/markdown';
@@ -509,7 +510,7 @@ const LiveTail = memo(function LiveTail({ prefix, className, onPaint, where = 'b
     return (
       <li className="nlog__step nlog__step--now nlog__step--typing">
         <span className="nlog__n" aria-hidden>…</span>
-        <div className="nlog__body"><Narration text={text} /></div>
+        <div className="nlog__body"><Narration text={text} typing /></div>
       </li>
     );
   }
@@ -858,9 +859,21 @@ function CopyMicro({ text, what }: { text: string; what: string }) {
 // ...and so is a NEW SENTENCE that opens with an intention ("… no detections. Now I'll read …"):
 // models write the two halves as two sentences at least as often as they use the dash.
 const NARR_SEP = /\s+[\u2014\u2013]\s+|(?<!\d)\s+-\s+(?!\d)|;\s+|(?<=[.!?])\s+(?=(?:Now|Next|Then|So|Let me|I'll|I will|I need|I'm going)\b)/;
+/** where a second half may begin, and what is enough of it to judge: two whole words, or a sentence */
+const NARR_BREAK = /\s+[\u2014\u2013-](?:\s+|$)|;(?:\s+|$)|(?<=[.!?])\s+/g;
+const NARR_SETTLED = /^\s*\S+\s+\S+\s.*\S|[.!?]\s*$/s;
 const NARR_INTENT = /^(?:now|next|then|so|first|before|let me|i'll|i will|i'm|i need|i want|going to|to see|to check)\b|^(?!(?:nothing|something|anything|everything|thing|string|during|morning|evening)\b)[a-z]+ing\b/i;
 
-export function splitNarration(text: string): { found: string; next: string } {
+/** `typing`: the line is still being written, so words that could turn out to open the "Next" half wait
+ *  until there are enough of them to tell. Drawn at once, "Startin" was a finding and "Starting" was not,
+ *  and " - ask" was typed on the first row and then jumped to the second. */
+export function splitNarration(text: string, typing = false): { found: string; next: string } {
+  if (typing) {
+    const from = [...text.matchAll(NARR_BREAK)].pop();
+    const at = from ? from.index! + from[0].length : 0;
+    const rest = text.slice(at);
+    if (!NARR_SETTLED.test(rest)) text = from ? text.slice(0, from.index! + (/^\s/.test(from[0]) ? 0 : 1)) : '';
+  }
   const t = text.replace(/\s+/g, ' ').trim();
   // "Profiling X first - one call gives me..." is an intention with its reason, not a finding:
   // labelling its first half "Found" would claim a result the run has not had yet.
@@ -878,8 +891,8 @@ export function splitNarration(text: string): { found: string; next: string } {
   return { found: t, next: '' };
 }
 
-const Narration = memo(function Narration({ text, className }: { text: string; className?: string }) {
-  const { found, next } = splitNarration(text);
+const Narration = memo(function Narration({ text, className, typing }: { text: string; className?: string; typing?: boolean }) {
+  const { found, next } = splitNarration(text, typing);
   if (!found && !next) return null;
   return (
     <div className={cx('tnarr', className)}>
@@ -1828,7 +1841,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
 
   const loadHistory = useCallback(async () => {
     try {
-      const r = await api.aiRuns(30);
+      const r = await api.aiRuns(100);
       setRuns(r.runs);
       return r.runs;
     } catch {
@@ -2281,6 +2294,8 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
   // underneath, and closing on it would throw away a half-written objective. `FloatingWindow` is told
   // the same thing (closeOnEscape), so neither handler can close it.
   useEscape(!detached, onClose);
+  const dockRef = useRef<HTMLElement>(null);
+  useFocusTrap(dockRef, !detached);
 
   /* ── is there room for the template's side canvas? ───────────────────────────
    * Measured, not guessed at with a media query: the panel is a slide-over in one shell and a window
@@ -2621,7 +2636,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
   return (
     <>
       <div className="overlay" onClick={onClose} />
-      <aside className="ai-panel aic" role="dialog" aria-modal="true" aria-label="AI assistant">
+      <aside ref={dockRef} tabIndex={-1} className="ai-panel aic" role="dialog" aria-modal="true" aria-label="AI assistant">
         {header}
         {body}
       </aside>

@@ -1186,6 +1186,7 @@ button.header__ctx:hover {
   animation: fadeIn var(--t-med);
   backdrop-filter: blur(1px);
 }
+.drawer:focus, .modal:focus, .ai-panel:focus { outline: none; }
 .drawer {
   position: fixed;
   top: 0;

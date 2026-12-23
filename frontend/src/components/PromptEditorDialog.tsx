@@ -8,10 +8,11 @@
  * `aiDeleteSystemPrompt`) and the same query key, so the two never disagree about what is saved.
  */
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { SystemPrompt } from '../api/types';
 import { qk } from '../hooks/queries';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useToast } from '../hooks/useToast';
 import { cx } from '../utils/format';
 
@@ -31,7 +32,12 @@ export function PromptEditorDialog({ target, onClose, onSaved, onDeleted }: Prom
   const isNew = target === 'new';
   const [name, setName] = useState(isNew ? '' : target.name);
   const [text, setText] = useState(isNew ? '' : target.text);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  /** the question asked inside the dialog, if any */
+  const [asking, setAsking] = useState<'delete' | 'discard' | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  useFocusTrap(box, true);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const keep = () => { setAsking(null); field.current?.focus(); };
   const invalidate = () => { void qc.invalidateQueries({ queryKey: qk.aiSystemPrompts }); };
 
   const save = useMutation({
@@ -57,20 +63,20 @@ export function PromptEditorDialog({ target, onClose, onSaved, onDeleted }: Prom
   const dirty = isNew ? (!!name.trim() || !!text.trim()) : (name !== target.name || text !== target.text);
   const canSave = !!name.trim() && !!text.trim() && dirty && !busy;
 
-  // Escape closes (the picker's own Escape handler is gone by now — the menu closed to open this),
-  // Ctrl/Cmd+Enter saves: a prompt editor is a text box first, so Enter alone must insert a newline.
+  // Escape closes, but asks first when there is unsaved text: it is one stray key away from a long
+  // prompt. Ctrl/Cmd+Enter saves, because Enter alone must insert a newline.
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.stopPropagation(); if (confirmDelete) setConfirmDelete(false); else onClose(); }
+      if (e.key === 'Escape') { e.stopPropagation(); if (busy) return; if (asking) keep(); else if (dirty) setAsking('discard'); else onClose(); }
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && canSave) { e.preventDefault(); save.mutate(); }
     };
     window.addEventListener('keydown', on, true);
     return () => window.removeEventListener('keydown', on, true);
-  }, [onClose, canSave, save, confirmDelete]);
+  }, [onClose, canSave, save, asking, busy, dirty]);
 
   return (
-    <div className="modal" role="dialog" aria-modal="true" aria-label={isNew ? 'New prompt' : `Edit prompt ${target.name}`}>
-      {/* with something typed only Cancel or Escape discards it, not a click that missed the box */}
+    <div className="modal" ref={box} tabIndex={-1} role="dialog" aria-modal="true" aria-label={isNew ? 'New prompt' : `Edit prompt ${target.name}`}>
+      {/* with something typed only Cancel, or Escape and a yes, discards it, not a click that missed the box */}
       <div className="overlay" onClick={busy || dirty ? undefined : onClose} />
       <div className="modal__box modal__box--wide pedit">
         <div className="modal__body">
@@ -83,22 +89,29 @@ export function PromptEditorDialog({ target, onClose, onSaved, onDeleted }: Prom
             </div>
             <div className="field">
               <label className="field__label" htmlFor="pedit-text">Instructions</label>
-              <textarea id="pedit-text" className="pedit__text" value={text} onChange={(e) => setText(e.target.value)} rows={10} spellCheck={false} autoFocus={!isNew}
+              <textarea ref={field} id="pedit-text" className="pedit__text" value={text} onChange={(e) => setText(e.target.value)} rows={10} spellCheck={false} autoFocus={!isNew}
                 placeholder='e.g. "For a phishing case always establish the sender, the first click, and whether credentials were used afterwards. Every note ends with a confidence rating."' />
               <div className="field__hint">{text.length.toLocaleString()} / 40,000 characters · Ctrl+Enter saves</div>
             </div>
           </div>
-          {confirmDelete && !isNew && (
+          {asking === 'discard' && (
+            <div className="pedit__confirm" role="alert">
+              <span>Close without saving? What you typed will be lost.</span>
+              <button className="btn btn--danger btn--sm" onClick={onClose}>Discard</button>
+              <button className="btn btn--sm btn--ghost" onClick={keep} autoFocus>Keep editing</button>
+            </div>
+          )}
+          {asking === 'delete' && !isNew && (
             <div className="pedit__confirm" role="alert">
               <span>Delete <b>{target.name}</b>? Conversations already run on it are unaffected.</span>
               <button className="btn btn--danger btn--sm" onClick={() => del.mutate()} disabled={busy}>{del.isPending && <span className="btn__spinner" />}Delete</button>
-              <button className="btn btn--sm btn--ghost" onClick={() => setConfirmDelete(false)} disabled={busy}>Keep</button>
+              <button className="btn btn--sm btn--ghost" onClick={keep} disabled={busy}>Keep</button>
             </div>
           )}
         </div>
         <div className={cx('modal__foot', 'pedit__foot')}>
-          {!isNew && !confirmDelete && (
-            <button className="btn btn--ghost pedit__delete" onClick={() => setConfirmDelete(true)} disabled={busy}>Delete…</button>
+          {!isNew && asking !== 'delete' && (
+            <button className="btn btn--ghost pedit__delete" onClick={() => setAsking('delete')} disabled={busy}>Delete…</button>
           )}
           <span className="pedit__spacer" />
           <button className="btn" onClick={onClose} disabled={busy}>Cancel</button>
