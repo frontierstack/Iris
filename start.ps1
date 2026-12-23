@@ -24,7 +24,7 @@ param(
   [switch]$Build,
   [switch]$NoBrowser,
   [switch]$SkipWslCheck,
-  [int]$Port = 8000
+  [int]$Port = 0
 )
 $ErrorActionPreference = 'Continue'
 Set-Location $PSScriptRoot
@@ -34,8 +34,27 @@ Set-Location $PSScriptRoot
 # http://localhost:8000/api/health = 2,084 ms, http://127.0.0.1:8000/api/health = 5 ms. Every health
 # poll below paid it (which is why "waiting for the API" always reported ~2.1 s however fast the
 # container came up), and so did the browser we open. Always address the app by its literal.
-$BindHost = if ($env:IRIS_BIND_HOST) { $env:IRIS_BIND_HOST } else { '127.0.0.1' }
-if ($BindHost -in @('0.0.0.0', '::', '*')) { $BindHost = '127.0.0.1' }
+#
+# Get-Setting: what compose will read for a name - the environment, then .env. Local mode never reads
+# .env: taking an open bind address from it without the IRIS_AUTH_TOKEN beside it would expose the evidence.
+function Get-Setting([string]$Name) {
+  $v = [Environment]::GetEnvironmentVariable($Name)
+  if (-not $v -and $Mode -ne 'local' -and (Test-Path .env)) {
+    $line = Get-Content .env | Where-Object { $_.StartsWith("$Name=") } | Select-Object -Last 1
+    if ($line) { $v = $line.Substring($Name.Length + 1).Trim(' ', '"', "'") }
+  }
+  return $v
+}
+# Looking at the container, or restarting it, is about the port it is on now.
+if (-not $Port -and $Mode -in @('status', 'restart') -and (Get-Command docker -ErrorAction SilentlyContinue)) {
+  $at = docker inspect iris --format '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}}{{end}}{{end}}' 2>$null
+  if ("$at" -match '^\d+$') { $Port = [int]"$at" }
+}
+if (-not $Port) { $Port = [int]"0$(Get-Setting 'IRIS_PORT')" }
+if (-not $Port) { $Port = 8000 }
+$env:IRIS_PORT = "$Port"        # compose publishes this port
+$BindHost = Get-Setting 'IRIS_BIND_HOST'
+if (-not $BindHost -or $BindHost -in @('0.0.0.0', '::', '*')) { $BindHost = '127.0.0.1' }
 if ($BindHost.Contains(':') -and -not $BindHost.StartsWith('[')) { $BindHost = "[$BindHost]" }
 $Url = "http://${BindHost}:$Port"
 $script:StepNo = 0

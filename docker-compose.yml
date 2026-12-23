@@ -22,7 +22,9 @@ services:
       # malicious web page. A browser on this machine reaches http://localhost:8000 whatever the bind
       # address is. That attack is closed by the CORS allowlist and the cross-site guard in
       # backend/app/security.py, not by this line.
-      - "${IRIS_BIND_HOST:-127.0.0.1}:8000:8000"
+      #
+      # IRIS_PORT is the port on the HOST (`start.* --port` sets it); inside the container it is always 8000.
+      - "${IRIS_BIND_HOST:-127.0.0.1}:${IRIS_PORT:-8000}:8000"
     # A container log is a file on disk that only ever grows, and this machine has already lost tens
     # of GB to Docker artefacts. Capped so it cannot become one of them.
     logging:

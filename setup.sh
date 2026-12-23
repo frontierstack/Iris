@@ -638,7 +638,7 @@ export WEB_REBUILD="$(date +%s)"
 # fall back to the CUDA 12 defaults after this script went and read the driver to avoid exactly that.
 # `sudo VAR=value cmd` passes them through explicitly.
 compose_run() {
-  local names=(WEB_REBUILD IRIS_GPU_BASE_IMAGE IRIS_GPU_REQUIREMENTS IRIS_GPU_TORCH_INDEX)
+  local names=(WEB_REBUILD IRIS_PORT IRIS_GPU_BASE_IMAGE IRIS_GPU_REQUIREMENTS IRIS_GPU_TORCH_INDEX)
   local assign=() n
   for n in "${names[@]}"; do [[ -n "${!n:-}" ]] && assign+=("$n=${!n}"); done
   if [[ "$COMPOSE" == sudo\ * ]]; then
@@ -652,6 +652,7 @@ compose_run() {
 compose_run "${FILES[@]}" up -d --build --force-recreate || die "compose up failed"
 # NOT `localhost`: it resolves to ::1 first, nothing is published there, and the connection hangs
 # until it times out rather than being refused - measured 2,084 ms against 5 ms for 127.0.0.1.
-log "Iris is up -> http://127.0.0.1:8000   (Settings > Compute shows the active backend)"
+PORT="${IRIS_PORT:-$(sed -n 's/^IRIS_PORT=//p' .env | tail -n 1 | tr -d "\r\"' ")}"
+log "Iris is up -> http://127.0.0.1:${PORT:-8000}   (Settings > Compute shows the active backend)"
 [[ "$ENV_KIND" == "wsl" ]] && log "The same URL works from Windows browsers."
 exit 0

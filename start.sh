@@ -22,7 +22,7 @@ cd "$(dirname "$0")"
 MODE=docker
 BUILD=0
 OPEN=1
-PORT="${IRIS_PORT:-8000}"
+PORT=""
 
 for arg in "$@"; do
   case "$arg" in
@@ -39,7 +39,24 @@ done
 # IRIS_BIND_HOST, 127.0.0.1 by default), and the connection is not REFUSED — it hangs until it times
 # out, so every caller waits for the IPv6 attempt to lose. Measured, the same request: localhost
 # 2,084 ms vs 127.0.0.1 5 ms. Every health poll below paid it, and so did the browser we open.
-BIND_HOST="${IRIS_BIND_HOST:-127.0.0.1}"
+#
+# setting NAME: what compose will read for it - the environment, then .env. Local mode never reads .env:
+# taking an open bind address from it without the IRIS_AUTH_TOKEN beside it would expose the evidence.
+setting() {
+  local v="${!1:-}"
+  if [ -z "$v" ] && [ "$MODE" != "local" ] && [ -f .env ]; then
+    v="$(sed -n "s/^$1=//p" .env | tail -n 1 | tr -d "\r\"' ")"
+  fi
+  printf '%s' "$v"
+}
+# Looking at the container, or restarting it, is about the port it is on now.
+case "$MODE" in
+  status|restart) [ -n "$PORT" ] || PORT="$(docker inspect iris --format '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}}{{end}}{{end}}' 2>/dev/null || true)" ;;
+esac
+[ -n "$PORT" ] || PORT="$(setting IRIS_PORT)"
+PORT="${PORT:-8000}"
+export IRIS_PORT="$PORT"        # compose publishes this port
+BIND_HOST="$(setting IRIS_BIND_HOST)"
 case "$BIND_HOST" in 0.0.0.0|::|"*"|"") BIND_HOST="127.0.0.1" ;; esac
 case "$BIND_HOST" in *:*) [ "${BIND_HOST#\[}" = "$BIND_HOST" ] && BIND_HOST="[$BIND_HOST]" ;; esac
 URL="http://${BIND_HOST}:${PORT}"
