@@ -204,9 +204,9 @@ def fold(s: str) -> str:
 
     The same accented letter can be written two ways — `é` as one code point, or `e` plus a combining
     accent (NFD, which macOS writes into every file name). They look identical and compared unequal,
-    so `renée` typed into the search box never found a log that wrote it decomposed. search._doc packs
-    the index through this same function, and every comparison below goes through it — the index and
-    the predicate that confirms it must agree, or confirmed matches are silently dropped.
+    so `renée` typed into the search box never found a log that wrote it decomposed. The index is packed
+    through this same function, and every comparison below goes through it — the index and the predicate
+    that confirms it must agree, or confirmed matches are silently dropped.
     """
     s = s.lower()
     return s if s.isascii() else unicodedata.normalize("NFC", s)
@@ -215,16 +215,15 @@ def fold(s: str) -> str:
 def _atom_pred(t: _Tok) -> Predicate:
     text = t.text
     if not t.quoted:
-        parts = split_field(text)
+        parts = field_atom(t)
         if parts:
-            field, value = parts
-            field = FIELD_ALIASES.get(unescape(field).lower(), unescape(field))
-            return _field_pred(field, unescape(value).strip('"'))
+            return _field_pred(*parts)
     # quoted text was already unescaped by the tokenizer; only bare words still carry escapes
     needle = fold(text if t.quoted else unescape(text))
 
     def free(e: Event) -> bool:
-        # NOTE: keep in sync with search._doc() — the vectorized index treats free-text as exact over these parts
+        # NOTE: keep in sync with segment.pack() and search._Engine: the index answers free text over
+        # exactly these parts, each on its own, without asking this function again
         if needle in fold(e.msg) or needle in fold(e.raw):
             return True
         if needle in fold(e.host) or needle in fold(e.user) or needle in fold(e.source):
@@ -245,16 +244,54 @@ def _atom_pred(t: _Tok) -> Predicate:
     return free
 
 
+def field_atom(t: _Tok) -> Optional[tuple[str, str]]:
+    """(field, value) of a `field:value` term - alias resolved, spelling kept - or None for free text."""
+    parts = None if t.quoted else split_field(t.text)
+    if not parts:
+        return None
+    name = unescape(parts[0])
+    return FIELD_ALIASES.get(name.lower(), name), unescape(parts[1]).strip('"')
+
+
+# The DSL's own names: each reads attributes or several keys, not one `Event.fields` entry.
+SPECIAL_FIELDS = frozenset({"sev", "source", "host", "user", "file", "id", "msg", "raw", "_ip", "_entity",
+                            "detection", "rule", "sigma", "ts"})
+# The parsed fields three of them read as well, by exact spelling.
+HOST_KEYS = ("host", "Computer")
+USER_KEYS = ("user", "user.name", "TargetUserName", "SubjectUserName", "actor", "userIdentity.userName")
+IP_KEYS = ("src_ip", "src", "dst", "sourceIPAddress", "IpAddress")
+_SUBSTRING_MIN = 3        # `field:ab` means equals; from three characters it means contains
+
+
+def value_regex(v: str) -> Optional["re.Pattern[str]"]:
+    if "*" not in v:
+        return None
+    return re.compile("^" + ".*".join(re.escape(p) for p in v.split("*")) + "$", re.I)
+
+
+def match_folded(value: str) -> Callable[[list[str]], list[bool]]:
+    """The comparison `_field_pred` makes, over a whole list of already folded strings at once.
+
+    The search index asks it about each DISTINCT value of a column instead of about every event.
+    """
+    v = fold(value)
+    rx = value_regex(v)
+    if rx is not None:
+        return lambda xs: [rx.match(x) is not None for x in xs]
+    if len(v) >= _SUBSTRING_MIN:
+        return lambda xs: [v in x for x in xs]
+    return lambda xs: [x == v for x in xs]
+
+
 def _field_pred(field: str, value: str) -> Predicate:
     v = fold(value)
-    wildcard = "*" in v
-    rx = re.compile("^" + ".*".join(re.escape(p) for p in v.split("*")) + "$", re.I) if wildcard else None
+    rx = value_regex(v)
 
     def match(s: str) -> bool:
         s = fold(s)
         if rx:
             return bool(rx.match(s))
-        return s == v or (len(v) >= 3 and v in s and field not in ("sev", "id"))
+        return s == v or (len(v) >= _SUBSTRING_MIN and v in s)
 
     f = field.lower()
     if f == "sev":
@@ -263,9 +300,9 @@ def _field_pred(field: str, value: str) -> Predicate:
     if f == "source":
         return lambda e: match(e.source) or match(e.file) or match(e.sourceId)
     if f == "host":
-        return lambda e: match(e.host) or match(e.fields.get("host", "")) or match(e.fields.get("Computer", ""))
+        return lambda e: match(e.host) or any(match(e.fields.get(k, "")) for k in HOST_KEYS)
     if f == "user":
-        return lambda e: match(e.user) or any(match(e.fields.get(k, "")) for k in ("user", "user.name", "TargetUserName", "SubjectUserName", "actor", "userIdentity.userName"))
+        return lambda e: match(e.user) or any(match(e.fields.get(k, "")) for k in USER_KEYS)
     if f == "file":
         return lambda e: match(e.file)
     if f == "id":
@@ -275,7 +312,7 @@ def _field_pred(field: str, value: str) -> Predicate:
     if f == "raw":
         return lambda e: v in fold(e.raw)
     if f == "_ip":
-        return lambda e: any(match(x) for x in e.entities) or any(match(e.fields.get(k, "")) for k in ("src_ip", "src", "dst", "sourceIPAddress", "IpAddress"))
+        return lambda e: any(match(x) for x in e.entities) or any(match(e.fields.get(k, "")) for k in IP_KEYS)
     if f == "_entity":
         # EXACT, unlike every other field. An entity is an extracted token, and the graph's notion of
         # "this node's events" is exactly "events whose extracted entities contain this value" — with the
@@ -310,16 +347,8 @@ def compile_query(q: str) -> Predicate:
 
 
 def atom_parts(t: _Tok) -> tuple[Optional[str], str]:
-    """(field or None, value) for an atom token — shared with search.py's mask lowering.
-
-    MUST stay in step with _atom_pred: the vector path uses this to build masks and the predicate
-    confirms them, so a disagreement about where `field:value` splits would drop real matches.
-    """
-    text = t.text
-    if not t.quoted:
-        parts = split_field(text)
-        if parts:
-            field, value = parts
-            f = unescape(field).lower()
-            return FIELD_ALIASES.get(f, f).lower(), fold(unescape(value).strip('"'))
-    return None, fold(text if t.quoted else unescape(text))
+    """(lower-cased field or None, folded value) for an atom token."""
+    parts = field_atom(t)
+    if parts:
+        return parts[0].lower(), fold(parts[1])
+    return None, fold(t.text if t.quoted else unescape(t.text))
