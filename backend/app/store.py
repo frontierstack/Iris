@@ -1012,6 +1012,12 @@ class Store:
             config.upload_dir(self.case_id).mkdir(parents=True, exist_ok=True)
 
     def save_meta(self) -> None:
+    def when_open(self) -> None:
+        """Return once no case is being opened. Opening gives a case's own logs the event ids they had; a file
+        added before that is done takes numbers from under them, and quoted ids then name other lines."""
+        while self._switching:
+            time.sleep(0.05)
+
         """Persist case metadata + source list so a restart (e.g. container recreate) can restore the case.
 
         REFUSES while a case switch is in flight. `activate` clears the in-memory case and then reads
@@ -1149,6 +1155,19 @@ class Store:
             except (KeyError, ValueError):
                 pass
         restored = False
+            # All of the curation before any log: reading the logs back can take minutes, and what is added
+            # to the case meanwhile belongs beside this and may not be replaced by it afterwards.
+            #
+            # An entry is kept even when its event is not (yet) in the pool: it is the analyst's record, not
+            # a view of the pool. Dropping it here and saving below deleted timelines for good.
+            self.case_set = OrderedDict()
+            for raw in meta.get("case_set") or []:
+                try:
+                    entry = CaseSetEntry.model_validate(raw)
+                except Exception:
+                    continue
+                self.case_set[entry.eventId] = entry
+            self.case_set_rev += 1
         # ONE detection pass and ONE index warm for the whole case, not one per file
         opened: dict[str, Any] = {}
         # In the order they took their ids, which is not the order they are listed in when uploads ran side
@@ -1200,22 +1219,6 @@ class Store:
             self.source_order = ([s for s in self.source_order if s not in here]
                                  + [s for s in order if s in self.sources])
             self._event_seq = max(self._event_seq, _whole(meta.get("eventSeq")))
-            self.case_set = OrderedDict()
-            for raw in meta.get("case_set") or []:
-                try:
-                    entry = CaseSetEntry.model_validate(raw)
-                except Exception:
-                    continue
-                # KEEP IT even when the event is not (yet) in the pool. This line used to be
-                # `if entry.eventId in self.event_index`, and `save_meta()` runs a few lines below — so a
-                # reload in which the ids came out different silently deleted the analyst's timeline AND
-                # WROTE THAT BACK, permanently. Reported as "when viewing a case, and leaving, the
-                # timeline events disappear and do not show up again", and the same for the graph.
-                # A curated entry is the ANALYST'S record, not a view of the pool: it survives a source
-                # being removed, a re-parse, a restart. The screens already render an entry whose event
-                # cannot be resolved as "event not in the pool", which is the honest answer; deleting it
-                # is not.
-                self.case_set[entry.eventId] = entry
             # migrate the pre-case-set format: a bare list of pinned event ids
             for eid in meta.get("pinned") or []:
                 if isinstance(eid, str) and eid in self.event_index and eid not in self.case_set:

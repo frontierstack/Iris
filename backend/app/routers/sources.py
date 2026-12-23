@@ -62,6 +62,7 @@ async def upload_sources(request: Request, response: Response, jobIds: str = Que
 
 
 def _into_case(f: uploads.Incoming, jid: str) -> list[Source]:
+    STORE.when_open()
     staged = f.move_to(STORE.upload_dir)
     REGISTRY.begin_parse(jid, f.size)
     try:
