@@ -45,7 +45,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
          useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import type { AiAction, AiInvestigateRequest, AiRun, AiRunEvent, AiTranscriptEntry } from '../api/types';
 import { qk, useSettings } from '../hooks/queries';
 import { useEscape } from '../hooks/useEscape';
@@ -1685,6 +1685,9 @@ function Turn({ run, entries, live, latest = true, undoing, onUndo, onRetry, onC
 }
 
 
+/** The question being typed, kept while the panel is closed: Escape is one key away from half a page. */
+let draft = '';
+
 export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => void }) {
   const settings = useSettings();
   const qc = useQueryClient();
@@ -1693,7 +1696,8 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
 
   const [view, setView] = useState<'chat' | 'history'>('history');
   const [histFilter, setHistFilter] = useState<'all' | 'changed'>('all');
-  const [prompt, setPrompt] = useState('');
+  const [prompt, setPrompt] = useState(() => draft);
+  useEffect(() => { draft = prompt; }, [prompt]);
   // Which SAVED SYSTEM PROMPT the next run uses (Settings → System prompts). `null` = whatever the
   // settings default is, '' = the built-in prompt alone, an id = that prompt. Remembered per browser,
   // because an analyst who picked a prompt for a case is going to want it on the next question too.
@@ -1915,8 +1919,12 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
           player.event(() => setRun((prev) => (prev && prev.id === id ? snap : prev)));
           void player.end().then(() => { refreshWorkspace(); void loadHistory(); });
         }
-      } catch {
-        if (!stop) timer = window.setTimeout(tick, POLL_MS * 3);
+      } catch (e) {
+        if (stop) return;
+        if (e instanceof ApiError && e.status === 404) {
+          // deleted from another tab, or the history was cleared
+          setRun((prev) => (prev && prev.id === id ? { ...prev, state: 'error', error: 'This conversation is no longer on the server.' } : prev));
+        } else timer = window.setTimeout(tick, POLL_MS * 3);
       }
     };
     timer = window.setTimeout(tick, POLL_LIVE_MS);
@@ -1967,7 +1975,8 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     if (continueFrom) body.continueFrom = continueFrom;
     // A remembered choice that names a prompt since deleted is dropped here rather than sent: the
     // server would warn and run on the built-in prompt, but the picker should not keep offering it.
-    const spKnown = spChoice === null || spChoice === '' || !!systemPrompts.data?.prompts.some((p) => p.id === spChoice);
+    // Until the list has loaded the choice is sent as it is.
+    const spKnown = !spChoice || !systemPrompts.data || systemPrompts.data.prompts.some((p) => p.id === spChoice);
     if (spChoice !== null && spKnown) body.systemPromptId = spChoice;
 
     // Prose arrives one TOKEN at a time, in bursts, interleaved with tool calls and status lines. All
@@ -1997,6 +2006,8 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     };
 
     let liveId = rid;                                 // the server's id for this run, once it says so
+    let started = false;
+    const was = previous && { run: previous, entries: entriesRef.current };
     api
       .aiInvestigate(body, (ev: AiRunEvent) => {
         if (ac.signal.aborted) return;
@@ -2028,7 +2039,15 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
             setEntries(r.transcript);
             setRun((prev) => (prev && (prev.id === rid || prev.id === r.id) ? { ...r, transcript: [] } : prev));
           })
-          .catch(() => { /* offline: keep what the stream already showed */ })
+          .catch(() => {
+            if (started) return;       // offline: keep what the stream already showed
+            // The question never reached the server. Give it back and step off a turn that does not
+            // exist: left "running" it waited for ever, and a follow-up to it had no conversation.
+            setRun((prev) => (prev?.id === rid ? was?.run ?? null : prev));
+            if (was) setThread((prev) => prev.filter((r) => r.id !== was.run.id));
+            setEntries(was?.entries ?? []);
+            setPrompt((p) => p || text);
+          })
           .finally(() => { setStreamingId((cur) => (cur === rid || cur === liveId ? null : cur)); void loadHistory(); });
       });
 
@@ -2040,6 +2059,7 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
             threadId: ev.threadId ?? r.threadId, parentId: ev.parentId ?? r.parentId,
           } : r));
           liveId = ev.runId;
+          started = true;
           setStreamingId(ev.runId);
           break;
         case 'status':
