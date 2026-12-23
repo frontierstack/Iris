@@ -213,11 +213,17 @@ class Fingerprint:
     demoted: list[Demotion] = dc_field(default_factory=list)
 
 
+def _one_line_document(lines: list[str]) -> bool:
+    """Is the line the sample cuts off the whole file? CloudTrail writes {"Records":[...]} on one line, and
+    Event Viewer every event on the line after the XML declaration: dropping it leaves nothing to judge."""
+    return len(lines) < 5 and all(l.lstrip("\ufeff \t")[:1] in ("", "<") for l in lines[:-1])
+
+
 def sample_lines(data: bytes, n: int = 200) -> list[str]:
     head = data[: 256 * 1024]
     text = head.decode("utf-8-sig", errors="replace")   # a byte-order mark is not part of line 1
     lines = text.splitlines()
-    if len(data) > len(head) and lines:
+    if len(data) > len(head) and lines and not _one_line_document(lines):
         lines = lines[:-1]  # drop possibly-truncated last line
     return lines[:n]
 
@@ -234,7 +240,7 @@ def trial_error_ratio(parser: BaseParser, lines: list[str]) -> Optional[float]:
     """
     try:
         probe = type(parser)()
-        if isinstance(probe, (JsonlParser, CloudTrailParser)):
+        if isinstance(probe, (JsonlParser, CloudTrailParser, EvtxParser)):
             # a document the sample cuts off is not a document the parser failed on
             lines = lines[:len(lines) - probe.unfinished(lines)]
     except Exception:
