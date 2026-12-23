@@ -28,11 +28,11 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Collection, Iterable, Mapping, Optional
 
 import numpy as np
 
-from . import config, enrich, metrics, pool, pool_store, resources
+from . import cold, config, enrich, metrics, pool, pool_store, resources
 from .detect import RULES, run_rules
 from .exclusions import EXCLUSIONS
 from .rules import RULES_STORE
@@ -81,22 +81,11 @@ BULK_FLUSH_EVENTS = 250_000
 # parsing it there kept /api/health from ever answering. Anything above this loads in a background thread
 # and the API comes up immediately; `Case.poolLoading` / `poolPending` say it is still filling.
 LIBRARY_SYNC_LIMIT = 8 * 1024 * 1024
-# A LAST-RESORT default, used only when the workspace is empty and there is nothing to measure.
-#
-# The old value, 50, was quoted at the analyst about every file regardless of what was in it, and it
-# lied by 2.3x on the one that mattered: "1149 MB needs 57.5 GB". The cost is not a property of Iris,
-# it is a property of the LOG. Measured on this machine after the slotted-Event work, on the analyst's
-# own DNS_Logs.csv (a 67 MB slice, 582,530 rows, process RSS delta):
-#
-#     raw (phase 1 — in the pool and searchable at once)   462 B/event    4.0x source bytes
-#     enriched (phase 2 — 10 parsed columns per row)     ~1513 B/event   ~9-13x source bytes
-#
-# and on a 124-byte synthetic DNS line with no parsed fields, 409 B/event / 3.1x. That spread IS the
-# point: `Store.pool_bytes_per_source_byte()` measures the live pool rather than guessing, and says
-# whether the number it returns was measured. This constant only fills in for an empty workspace, and
-# sits at the top of the observed range because over-quoting an empty workspace is a warning while
-# under-quoting it is an OOM kill.
-POOL_BYTES_PER_SOURCE_BYTE = 16
+# Used only while the workspace is empty and there is nothing to measure. The cost is a property of the LOG:
+# measured with its index, 2.4 bytes of memory per byte of log for lines nothing has interpreted and 5 to 9
+# for interpreted ones (16 where the text is not held compressed). The top of the range, because
+# over-quoting is a warning and under-quoting is an OOM kill.
+POOL_BYTES_PER_SOURCE_BYTE = 9 if cold.min_events() else 16
 
 
 def _obj_bytes(x: object) -> int:
@@ -104,51 +93,41 @@ def _obj_bytes(x: object) -> int:
     return (sys.getsizeof(x) + 15) & ~15
 
 
-def _str_bytes(s: str) -> int:
-    """A string's cost, PER EVENT. Empty and single-character strings are CPython singletons (the
-    latin-1 cache), so a column full of `-` costs nothing per row — counting it was most of why the
-    first version of this estimator overshot the real RSS by half on a 10-column DNS CSV."""
-    return _obj_bytes(s) if len(s) > 1 else 0
+def _share_bytes(strings: "Collection[str]", also: int = 0) -> float:
+    """What these strings cost their holder. One that a thousand events point at costs each of them a
+    thousandth. `also`: references to each that are not holders."""
+    refs = map(sys.getrefcount, strings)            # counts the reference `map` itself has
+    return sum((sys.getsizeof(s) + 15 & ~15) / max(1, r - 1 - also) for r, s in zip(refs, strings))
 
 
-# The fixed per-event cost of being IN THE POOL, not just of existing: the slotted object with shared
-# empty containers, its slot in `Store.events`, its `event_index` entry (dict table ~27 B + the int
-# value ~32 B) and its slot in the float64 `Store.ts` array.
-_EVENT_BASE_BYTES = _obj_bytes(Event(id="x", raw="y")) + 8 + 27 + 32 + 8
+# Being IN the pool: a slot in `Store.events`, one in the float64 `Store.ts`, one in the id index.
+_POOL_SLOT_BYTES = 8 + 8 + 4
 # A models.Detection is a small pydantic model; events carrying one are a minority, so a flat figure is
 # enough and avoids walking pydantic internals per event.
 _DETECTION_BYTES = 400
 
 
 def event_bytes(e: Event) -> int:
-    """Bytes of RAM one pooled `Event` retains — counted, not assumed.
+    """Bytes of RAM one pooled event retains - counted, not assumed.
 
-    Only what the event OWNS is counted, because only that scales with the event count:
-
-      * `source` / `file` / `sourceId` are ONE string per source, shared by every one of its events;
-      * `msg` is the same object as `raw` wherever it was derived from it (see models.Event);
-      * `fields` KEYS are the parser's header — one set of strings per source, not per row. The caller
-        (`Store.pool_bytes_per_source_byte`) adds them once, which is why they are skipped here;
-      * empty and one-character values are interpreter singletons (`_str_bytes`).
-
-    Validated against process RSS on the analyst's own DNS_Logs.csv (67 MB, 582,530 rows): 454 B/event
-    calculated vs 459 measured raw, and 1,435 vs 1,514 once enriched with 10 parsed columns.
+    `source`, `file` and `sourceId` are one string per source. So are the field NAMES, which the caller adds
+    once. Checked against the allocator in `tests/test_cold_events.py`.
     """
-    n = _EVENT_BASE_BYTES + _str_bytes(e.raw) + _str_bytes(e.id)
-    m = e._msg
-    if m is not None and m is not e.raw:
-        n += _str_bytes(m)
-    n += _str_bytes(e.ts) + _str_bytes(e.host) + _str_bytes(e.user)
+    n = _obj_bytes(e) + _POOL_SLOT_BYTES
+    if e._blk is None:
+        own = _share_bytes((e.raw, e.id, e._msg or "", e.ts, e.host, e.user), also=1)
+        ents = e.entities
+        if ents:
+            own += _obj_bytes(ents) + _share_bytes(ents)
+    else:
+        own = cold.text_bytes(e) + _share_bytes((e.ts, e.host, e.user), also=1)
     f = e.fields
     if f:
-        n += _obj_bytes(f) + sum(_str_bytes(v) for v in f.values())
-    ents = e.entities
-    if ents:
-        n += _obj_bytes(ents) + sum(_str_bytes(x) for x in ents)
+        own += _obj_bytes(f) + _share_bytes(f.values())
     dets = e.detections
     if dets:
         n += _obj_bytes(dets) + _DETECTION_BYTES * len(dets)
-    return n
+    return n + round(own)
 
 
 # How many events a ratio measurement walks. Strided across the whole pool so it is not a picture of
@@ -611,15 +590,9 @@ class Store:
     def pool_bytes_per_source_byte(self) -> tuple[float, bool]:
         """`(bytes of RAM per byte of source log, measured?)` for THIS workspace.
 
-        `POOL_BYTES_PER_SOURCE_BYTE = 50` was a single number quoted at the analyst about every file, and
-        it lied by 2.3x on the one that mattered ("1149 MB needs 57.5 GB"). The cost is not a property of
-        Iris, it is a property of the LOG: a DNS row with ten parsed columns costs four times a plain
-        syslog line of the same length. So measure it, on the events already in the pool, and say when
-        the answer is a fallback rather than a measurement.
-
-        Both halves of the pool's real cost are counted: the `Event` objects (`event_bytes`, strided
-        sample) and the packed search index, whose size the search module reports exactly. Cached per
-        store version — the walk is ~20 k events, not the pool.
+        The cost is a property of the log: a DNS row with ten parsed columns costs several times a plain line
+        of the same length. So it is measured on the events in the pool (a strided sample) plus the search
+        index, and the caller is told when there was nothing to measure. Cached per store version.
         """
         with self.lock:
             version = self.version
@@ -783,10 +756,14 @@ class Store:
             return events, index
         events = list(events)
         top = 0
+        mine = []
         for i in rows:
             n = int(events[i].id[1:], 16) - base
-            events[i] = events[i].model_copy(update={"id": f"{prefix}{n:x}"})
+            mine.append(events[i].model_copy(update={"id": f"{prefix}{n:x}"}))
             top = max(top, n)
+        cold.freeze(mine)               # a copy holds its text itself
+        for i, e in zip(rows, mine):
+            events[i] = e
         self._id_top[sid] = top
         return events, pool.IdIndex.build(events)
 
@@ -1635,8 +1612,8 @@ class Store:
         close and finds none.
 
         So name the pool's own share and the lever that moves it. INTERPRETING a source is what costs
-        the memory — a raw line is roughly 3-4 bytes of RAM per byte of log, a parsed many-column row
-        is 9-13 — so leaving a big export raw, or skipping one, frees several times its size. That is a
+        the memory — a raw line is roughly 2-3 bytes of RAM per byte of log, a parsed many-column row
+        is 5-9 — so leaving a big export raw, or skipping one, frees several times its size. That is a
         decision only the analyst can make (it decides what the timeline, the graph and the field rules
         can see), which is exactly why it belongs in the message rather than in a policy.
         """
@@ -3122,6 +3099,8 @@ class Store:
         lost: dict[str, list[str]] = {sid: [] for sid in sids}
         if not sids:
             return lost
+        for evs in by_source.values():
+            cold.freeze(evs)
         incoming: list[Event] = [e for evs in by_source.values() for e in evs]
         enrich.MERGE.start(len(sids), len(self.events), keep_clock=True)
         # A source's raw events may still be sitting in the BULK BUFFER when phase 2 lands: the raw
@@ -3578,6 +3557,7 @@ class Store:
         """
         if not events:
             return
+        cold.freeze(events)
         if self._bulk:
             with self._pending_lock:
                 self._pending.extend(events)

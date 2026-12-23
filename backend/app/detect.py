@@ -9,6 +9,7 @@ from typing import Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
+from . import cold
 from .linescan import LineScan, blocks
 from .models import EMPTY_LIST, Detection, Event, max_sev
 from .normalize import is_public_ip
@@ -2089,7 +2090,7 @@ def _scan_raw(events: list[Event], patterns: dict[str, dict[str, "re.Pattern[str
         lines: dict[int, str] = {}
         whole: Optional[LineScan] = None
         if everywhere:
-            lines = {i: raw for i in part if (raw := events[i].raw)}
+            lines = {i: raw for i, raw in zip(part, cold.lines(events[part.start:part.stop])) if raw}
             whole = LineScan(list(lines.values()))
             at = list(lines)
             for name, rx in everywhere.items():

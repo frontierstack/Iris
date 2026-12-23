@@ -20,19 +20,10 @@ class Detection(BaseModel):
 
 
 # --------------------------------------------------------------- the pooled event
-# `Event` is NOT a pydantic model, and that is the single largest memory decision in the app: the pool
-# holds ONE of these per log line, so the per-instance cost IS the ceiling on how much evidence Iris can
-# hold. Measured on this machine, 200 k events of a 124-byte DNS line, each owning a distinct string
-# (sharing one string object hides the text cost, which is the trap the first measurement fell into):
-#
-#     pydantic BaseModel (before) ..... 1,827 B/event   = 13.7x the source bytes  -> 14.7 GB for a 1.07 GB log
-#     __slots__, same 16 attributes ...   664 B/event   =  5.0x                   ->  5.3 GB
-#     THIS CLASS ......................   419 B/event   =  3.1x                   ->  3.4 GB
-#
-# ~173 B of that last figure is the log text itself — evidence, not overhead, and the floor of this
-# work. A `BaseModel` instance carries a `__dict__`, a `__pydantic_fields_set__` set and (with
-# `Field(default_factory=...)`) three freshly allocated empty containers per event; none of that is
-# the analyst's data. On the analyst's real DNS_Logs.csv the raw phase measures 4.0x source bytes.
+# `Event` is NOT a pydantic model: the pool holds one of these per log line, so what an instance costs is the
+# ceiling on how much evidence Iris can hold. A `BaseModel` was 1,827 bytes for a 124-byte DNS line, this
+# class is 377, and in a source of a few thousand lines or more the same event with its text compressed
+# (cold.py) is 130. Everything that reads the pool works on either: use `EventBase` for `isinstance`.
 #
 # Three rules hold this together. Break any one of them and the saving is gone or, worse, silent:
 #
@@ -81,26 +72,15 @@ EMPTY_FIELDS: dict[str, str] = _FrozenDict()
 EMPTY_LIST: list = _FrozenList()
 
 
-def on_content_write(event: "Event") -> None:
+def on_content_write(event: "EventBase") -> None:
     """Called when an event's text changes after it was made (a detection pass writes burst counts and
     messages). `search` replaces it, to pack those rows again instead of their whole source."""
 
 
-class Event:
-    """One normalized log record, as held in the workspace pool. See the note above before changing it."""
+class EventBase:
+    """What a pooled event can do, whether it holds its text (`Event`) or not (cold.py)."""
 
-    # `_base_sev` is the 14th slot and the one that had to be justified: 8 bytes on every pooled
-    # event, ~2% of this class and ~0.2% of the 3.4 kB an event really costs. It buys the ability to
-    # UNDO a severity escalation. `sev` is stored, not derived — the packed search index has a sev
-    # column, `sev:` filters on it, the timeline and the anomaly roll-up read it — so a detection
-    # raising it has to be reversible, and it was not: `_tag` did `ev.sev = max_sev(ev.sev, lvl)` and
-    # nothing ever put it back, so DISABLING a rule (or tightening one so it stops matching) left its
-    # events reading `critical` for ever, in search, in the filters and on the timeline. There is no
-    # re-deriving it instead: `normalize.infer_severity` reads `ev.sev` first, so on a pooled event it
-    # would just hand back the escalated value. It is None until something actually raises the
-    # severity, which is a small fraction of any pool.
-    __slots__ = ("id", "ts", "source", "sourceId", "file", "host", "user", "_msg", "sev", "raw",
-                 "fields", "entities", "detections", "_base_sev")
+    __slots__ = ()
 
     # NOT slots — three attributes the POOL never holds. `baseline` is computed by the analyzer on the
     # detail endpoint, `inCase`/`labels` are case-set membership stamped on read (Store.stamp_membership).
@@ -111,25 +91,8 @@ class Event:
     inCase: bool = False
     labels: list = EMPTY_LIST
 
-    def __init__(self, id: str = "", ts: str = "", source: str = "", sourceId: str = "", file: str = "",
-                 host: str = "", user: str = "", msg: str = "", sev: str = "info", raw: str = "",
-                 fields: Optional[dict] = None, entities: Optional[list] = None,
-                 detections: Optional[list] = None) -> None:
-        self.id = id
-        self.ts = ts
-        self.source = source
-        self.sourceId = sourceId
-        self.file = file
-        self.host = host
-        self.user = user
-        self.sev = sev
-        self._base_sev: Optional[str] = None   # see __slots__: set only while a detection raises sev
-        self.raw = raw
-        # store msg only where it says something raw[:200] does not (see rule 2 above)
-        self._msg = None if msg == raw[:_MSG_DERIVE_LEN] else msg
-        self.fields = fields if fields else EMPTY_FIELDS
-        self.entities = entities if entities else EMPTY_LIST
-        self.detections = detections if detections else EMPTY_LIST
+    # where cold.py keeps the text of a compressed event
+    _blk = _at = _own = None
 
     # ------------------------------------------------------------ msg
     @property
@@ -196,13 +159,6 @@ class Event:
                 self._msg, self.sev, self.raw, self.fields, self.entities, self.detections,
                 self._base_sev)
 
-    def __setstate__(self, s: tuple) -> None:
-        (self.id, self.ts, self.source, self.sourceId, self.file, self.host, self.user,
-         self._msg, self.sev, self.raw, self.fields, self.entities, self.detections) = s[:13]
-        # tolerate a 13-tuple: a slots class raises AttributeError on an unset slot, and "the pickle
-        # was written by a build without this field" must not become a crash on read
-        self._base_sev = s[13] if len(s) > 13 else None
-
     def raise_sev(self, level: str) -> None:
         """Escalate for a detection, remembering what the severity was before the first one.
 
@@ -239,6 +195,50 @@ class Event:
 
     def __repr__(self) -> str:
         return f"Event(id={self.id!r}, ts={self.ts!r}, source={self.source!r}, msg={self.msg[:60]!r})"
+
+
+class Event(EventBase):
+    """One normalized log record, as held in the workspace pool. See the note above before changing it."""
+
+    # `_base_sev` is the 14th slot and the one that had to be justified: 8 bytes on every pooled
+    # event, ~2% of this class and ~0.2% of the 3.4 kB an event really costs. It buys the ability to
+    # UNDO a severity escalation. `sev` is stored, not derived — the packed search index has a sev
+    # column, `sev:` filters on it, the timeline and the anomaly roll-up read it — so a detection
+    # raising it has to be reversible, and it was not: `_tag` did `ev.sev = max_sev(ev.sev, lvl)` and
+    # nothing ever put it back, so DISABLING a rule (or tightening one so it stops matching) left its
+    # events reading `critical` for ever, in search, in the filters and on the timeline. There is no
+    # re-deriving it instead: `normalize.infer_severity` reads `ev.sev` first, so on a pooled event it
+    # would just hand back the escalated value. It is None until something actually raises the
+    # severity, which is a small fraction of any pool.
+    __slots__ = ("id", "ts", "source", "sourceId", "file", "host", "user", "_msg", "sev", "raw",
+                 "fields", "entities", "detections", "_base_sev")
+
+    def __init__(self, id: str = "", ts: str = "", source: str = "", sourceId: str = "", file: str = "",
+                 host: str = "", user: str = "", msg: str = "", sev: str = "info", raw: str = "",
+                 fields: Optional[dict] = None, entities: Optional[list] = None,
+                 detections: Optional[list] = None) -> None:
+        self.id = id
+        self.ts = ts
+        self.source = source
+        self.sourceId = sourceId
+        self.file = file
+        self.host = host
+        self.user = user
+        self.sev = sev
+        self._base_sev: Optional[str] = None   # see __slots__: set only while a detection raises sev
+        self.raw = raw
+        # store msg only where it says something raw[:200] does not (see rule 2 above)
+        self._msg = None if msg == raw[:_MSG_DERIVE_LEN] else msg
+        self.fields = fields if fields else EMPTY_FIELDS
+        self.entities = entities if entities else EMPTY_LIST
+        self.detections = detections if detections else EMPTY_LIST
+
+    def __setstate__(self, s: tuple) -> None:
+        (self.id, self.ts, self.source, self.sourceId, self.file, self.host, self.user,
+         self._msg, self.sev, self.raw, self.fields, self.entities, self.detections) = s[:13]
+        # tolerate a 13-tuple: a slots class raises AttributeError on an unset slot, and "the pickle
+        # was written by a build without this field" must not become a crash on read
+        self._base_sev = s[13] if len(s) > 13 else None
 
 
 class Correlation(BaseModel):

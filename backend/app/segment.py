@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import operator
 import threading
+import unicodedata
 import zlib
 from collections import defaultdict
 from itertools import chain, compress, count, islice, repeat
@@ -25,6 +26,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
+from . import cold
 from .models import _MSG_DERIVE_LEN
 from .query import fold
 
@@ -44,7 +46,6 @@ _KNOWN_MAX = 1_000_000          # values a column may remember at all while it i
 _MOSTLY_NEW = 0.5               # a column whose first cells are mostly distinct is not coded
 
 ATTRS = ("source", "file", "host", "user", "msg")
-_READ = operator.attrgetter("raw", "_msg", "host", "user", "source", "file", "id", "fields", "entities")
 _AT = {"raw": 0, "msg": 1, "host": 2, "user": 3, "source": 4, "file": 5, "id": 6, "fields": 7, "entities": 8}
 
 
@@ -387,15 +388,9 @@ def _checksums(raws: Sequence[str], fields: Sequence[dict], ents: Sequence[list]
 
 
 def _chunks(events: Sequence[Any], n: int) -> Iterable[tuple[int, int, list[list]]]:
-    """(first row, rows, one list per `_READ` attribute), cut smaller where the lines are huge.
-
-    The attributes go through one flat list: a tuple per event that outlives the read counts towards a
-    full garbage collection, which walks every event in the pool.
-    """
-    width = len(_AT)
+    """(first row, rows, one list per name in `_AT`), cut smaller where the lines are huge."""
     for at in range(0, n, CHUNK_ROWS):
-        flat = list(chain.from_iterable(map(_READ, events[at:min(n, at + CHUNK_ROWS)])))
-        got = [flat[i::width] for i in range(width)]
+        got = cold.columns(events[at:min(n, at + CHUNK_ROWS)])
         k = len(got[0])
         if sum(map(len, got[0])) <= _CHUNK_BYTES:
             yield at, k, got
@@ -542,7 +537,11 @@ def pack(events: Sequence[Any], sid: str, tick: Optional[Callable[[int], None]] 
         total = np.zeros(n + 1, dtype=np.int64)
         np.cumsum(counts, out=total[1:])
         seg.ent_off = total.astype(np.uint32) if total[-1] < 1 << 32 else total
-    seg.id_prefix, seg.id_num = _ids(ids, sid)
+    known = cold.numbers(events)
+    if known is not None and int(known[1].max()) < 1 << 32:
+        seg.id_prefix, seg.id_num = known[0], known[1].astype(np.uint32)
+    else:
+        seg.id_prefix, seg.id_num = _ids(ids, sid)
     if n and seg.id_num is None:
         spill["id"] = []
     if odd and not own.all():
@@ -569,52 +568,84 @@ def _side_by_side(lines: Sequence[str], fields: Sequence[dict]) -> bool:
     return False
 
 
+def _folded(texts: Sequence[str]) -> list[str]:
+    """`fold` of each."""
+    low = list(map(str.lower, texts))
+    if "".join(low).isascii():
+        return low
+    return [s if s.isascii() else unicodedata.normalize("NFC", s) for s in low]
+
+
 def _extra(seg: Segment, events: Sequence[Any], spill: dict[Any, list[int]]) -> Optional[Text]:
     """The text of the cells `spill` names (column -> the chunks to look at), one entry per row."""
     todo = {at for chunks in spill.values() for at in chunks}
     everywhere = "id" in spill
-    kids = [k for k in spill if isinstance(k, int)]
-    named = [_AT[k] for k in spill if k in ATTRS]
+    kids = {k for k in spill if isinstance(k, int)}
+    named = [_AT[k] for k in ("source", "file", "host", "user", "msg") if k in spill]
     bufs: list[np.ndarray] = []
     offs: list[np.ndarray] = []
     rows: list[int] = []
     slots = {}                       # schema -> where the wanted fields sit in it
-    for s, ks in enumerate(seg.schemas if kids else ()):
+    for ks in seg.schemas if kids else ():
         slots[tuple(seg.keys[k] for k in ks)] = [i for i, k in enumerate(ks) if k in kids]
-    for at, _k, got in _chunks(events, len(events)):
+    for at, folded, off in zip(seg.raw.first, seg.raw.bufs, seg.raw.offs):
         if not everywhere and at not in todo:
             continue
-        texts: list[str] = []
-        for r, g in enumerate(zip(*got), at):
-            line = g[0]
-            plain = line.isascii()
-            vals = [g[j] for j in named if g[j]]
-            if kids:
-                want = slots[tuple(g[7])]
-                if want:
-                    have = list(g[7].values())
-                    vals += [have[i] for i in want]
-            if "entities" in spill:
-                vals += g[8]
-            if "derived" in spill and g[1] is None and not plain:
-                vals.append(line[:_MSG_DERIVE_LEN])       # what `Event.msg` answers: the cut can change the fold
-            out: list[str] = []
-            low = None
-            for v in vals:
-                if plain and v in line:
-                    continue
-                if low is None:
-                    low = fold(line)
-                f = fold(v)
-                if f not in low and f not in out:
-                    out.append(f)
-            if everywhere:
-                out.append(fold(g[6]))
-            if out:
-                texts.append("\x1e".join(out))
-                rows.append(r)
-        if texts:
-            b, o = _fold_block(texts)
+        k = int(off.shape[0]) - 1
+        lines = folded.tobytes().decode("utf-8", _ENC).split("\x00")
+        lines.pop()
+        whole = len(lines) == k                                # else a line has a NUL in it
+        got = cold.columns(events[at:at + k], raw="derived" in spill or not whole, ids=everywhere,
+                           rest=not spill.keys().isdisjoint(("msg", "entities", "derived")))
+        if not whole:
+            lines = _folded(got[0])
+        out: dict[int, Any] = {}                               # row -> its text, or a list of them
+
+        def missing(where: Sequence[int], vals: list[str]) -> tuple[list[int], list[str]]:
+            held = lines if type(where) is range else map(lines.__getitem__, where)
+            gone = [not x for x in map(operator.contains, held, vals)]
+            return list(compress(where, gone)), list(compress(vals, gone))
+
+        def add(where: Sequence[int], vals: list[str]) -> None:
+            each = type(where) is range
+            where, vals = missing(where, vals)                 # what a folded line holds is folded itself
+            where, vals = missing(where, _folded(vals))
+            if each and not out:
+                out.update(zip(where, vals))
+                return
+            for i, v in zip(where, vals):
+                have = out.get(i)
+                if have is None:
+                    out[i] = v
+                elif type(have) is str:
+                    if v != have:
+                        out[i] = [have, v]
+                elif v not in have:
+                    have.append(v)
+
+        for j in named:
+            add(range(k), [v or "" for v in got[j]])
+        if kids:
+            want = list(map(slots.__getitem__, map(tuple, got[7])))
+            where, vals = [], []
+            for i, w, f in zip(count(), want, got[7]):
+                if w:
+                    where += [i] * len(w)
+                    vals += map(list(f.values()).__getitem__, w)
+            add(where, vals)
+        if "entities" in spill:
+            add(list(chain.from_iterable(map(repeat, range(k), map(len, got[8])))), list(chain.from_iterable(got[8])))
+        if "derived" in spill:                       # what `Event.msg` answers: the cut can change the fold
+            some = [i for i, m, line in zip(count(), got[1], got[0]) if m is None and not line.isascii()]
+            add(some, [got[0][i][:_MSG_DERIVE_LEN] for i in some])
+        if everywhere:
+            for i, eid in enumerate(_folded(got[6])):
+                have = out.get(i)
+                out[i] = eid if have is None else [have, eid] if type(have) is str else [*have, eid]
+        if out:
+            has = sorted(out)
+            rows.extend(at + i for i in has)
+            b, o = _fold_block([v if type(v) is str else "\x1e".join(v) for v in map(out.__getitem__, has)])
             bufs.append(b)
             offs.append(o)
     if not rows:

@@ -10,13 +10,15 @@ import pickle
 from contextlib import contextmanager
 from typing import Iterator, Optional, Sequence
 
-from . import blockcodec
+from . import blockcodec, cold
 from .models import Event
 
 
 def pack(events: Sequence[Event]) -> tuple[bytes, int]:
     """(the compressed block, its size unpacked). Plain tuples: pickling the objects costs twice as much."""
-    rows = pickle.dumps([e.__getstate__() for e in events], protocol=pickle.HIGHEST_PROTOCOL)
+    events = list(events)
+    cold.freeze(events, piece=True)
+    rows = cold.dump(events) or pickle.dumps([e.__getstate__() for e in events], protocol=pickle.HIGHEST_PROTOCOL)
     return blockcodec.compress(rows), len(rows)
 
 
@@ -39,6 +41,8 @@ def is_line(e: Event) -> bool:
 def unpack(rows: bytes) -> list[Event]:
     """The events of a DECOMPRESSED block, every attribute exactly as it was packed (`Event.__init__`
     would derive some of them again)."""
+    if rows[:len(cold.MAGIC)] == cold.MAGIC:
+        return cold.load(rows)
     cls, restore, out = Event, Event.__setstate__, []
     packed = pickle.loads(rows)
     if type(packed) is tuple:
