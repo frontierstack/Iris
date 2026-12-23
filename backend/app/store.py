@@ -2599,11 +2599,18 @@ class Store:
         # RECORD order, NOT pool order - see _raw_ids_in_record_order. `self.events` is sorted by
         # TIMESTAMP, and these ids are about to be handed back to the parser's output one for one.
         old_ids = self._raw_ids_in_record_order(sid)
+        spool = self._spool(sid)
         try:
             # `batches` already parsed in a worker process (EnrichQueue._parse_small_parallel) skips
             # straight to the commit — the parent never read the file.
             if batches is None:
-                batches = self._parse_batches(sid, src, parser, data)
+                batches = self._parse_batches(sid, src, parser, data, spool)
+            else:
+                for b in batches:
+                    b.unpack()
+                    if spool is not None:
+                        spool.add(b)
+                    b.block = b""
             PARSE_PROGRESS.advance(sid, done=len(data) if data else src.size, phase="finishing", stage_pct=0)
             events, skew, unmapped = self._finish_batches(sid, batches, assign_ids=False)
             self._tail(sid, "finishing", 100)
@@ -2642,6 +2649,10 @@ class Store:
                 for e in self._events_of([sid]):
                     if e.raw in by_raw:
                         remap[e.id] = by_raw[e.raw]
+            if spool is not None and spool.count != len(events):      # parsed in this process: nothing spooled
+                spool.drop()
+                spool = None
+            in_file_order = events if spool is not None else None
             events = _sort_events(events)
             with self.lock:
                 gone = sid not in self.sources
@@ -2651,7 +2662,8 @@ class Store:
                 # ids nothing references — abandon the result instead. The raw lines went with the delete.
                 PARSE_PROGRESS.finish(sid)
                 return enrich.EnrichResult(sid=sid, ok=False, error="source removed during enrichment")
-            deferred = self._defer_swap(sid, events, remap, skew, unmapped, len(old_ids), t0)
+            deferred = self._defer_swap(sid, events, remap, skew, unmapped, len(old_ids), t0,
+                                        spool, in_file_order)
             if deferred is not None:
                 return deferred          # committed with the rest of the batch, see `enrich_batch`
             self._stamp_detections(events, sid)
@@ -2686,7 +2698,7 @@ class Store:
         # swap); the windowed correction lands later and is re-derived at startup regardless, because
         # the startup pass exists precisely to re-stamp what the rules say. It uses `events`, which
         # this method already holds, so the cache never costs a scan of the pool.
-        self._cache_library_source(sid, events)
+        self._cache_library_source(sid, events, spool=spool, in_file_order=in_file_order)
         # ONLY a case-origin source belongs in case.json — a library source persists nothing here
         # (save_meta lists case sources only), so the write is pure risk on a background worker.
         # save_meta itself refuses to recreate a deleted case directory; this is the cheaper half.
@@ -2697,8 +2709,19 @@ class Store:
                                    one_to_one=one_to_one, remap=remap, lost_citations=lost,
                                    took_ms=int((time.perf_counter() - t0) * 1000))
 
-    def _cache_library_source(self, sid: str, events: list[Event], report: bool = True) -> bool:
+    def _spool(self, sid: str) -> Optional[pool_store.Spool]:
+        """The cache entry of a library source about to be parsed, or None when it will not have one."""
+        with self.lock:
+            name = self.source_library.get(sid, "")
+            origin = self.source_origin.get(sid, "case")
+        return pool_store.Spool(name, sid) if name and origin == "library" and pool_store.enabled() else None
+
+    def _cache_library_source(self, sid: str, events: list[Event], report: bool = True,
+                              spool: Optional[pool_store.Spool] = None,
+                              in_file_order: Optional[list[Event]] = None) -> bool:
         """Persist one finished LIBRARY source's parsed events (see app/pool_store.py). Never raises.
+
+        With `spool` most of the entry is on disk already and `in_file_order` completes it.
 
         Case-origin sources are deliberately not cached: their bytes live under `cases/<id>/uploads/`,
         they are restored from case.json with ids allocated by that file's order, and a case can be
@@ -2715,6 +2738,8 @@ class Store:
             tick = (lambda done, n: self._tail(sid, "caching", 100.0 * done / max(1, n))) if report else None
             if not name or src is None or origin != "library":
                 return False
+            if spool is not None and spool.finish(src, in_file_order or [], errors, member):
+                return True
             return bool(pool_store.save_member(name, src, events, errors, member, progress=tick))
         except Exception as exc:  # noqa: BLE001 — a cache write may never fail an ingest
             print(f"[iris] pool cache: could not cache {sid} ({type(exc).__name__}: {exc})")
@@ -2813,7 +2838,8 @@ class Store:
             return len(self._enrich_batch or [])
 
     def _defer_swap(self, sid: str, events: list[Event], remap: dict[str, str], skew, unmapped: int,
-                    raw_events: int, t0: float):
+                    raw_events: int, t0: float, spool: Optional[pool_store.Spool] = None,
+                    in_file_order: Optional[list[Event]] = None):
         """Stash a finished parse for the batch commit, or return None when there is no batch open."""
         import time as _time
 
@@ -2821,7 +2847,8 @@ class Store:
             if self._enrich_batch is None:
                 return None
             self._enrich_batch.append({"sid": sid, "events": events, "remap": remap, "skew": skew,
-                                       "unmapped": unmapped, "raw": raw_events, "t0": t0})
+                                       "unmapped": unmapped, "raw": raw_events, "t0": t0,
+                                       "spool": spool, "in_file_order": in_file_order})
         from .jobs import PARSE_PROGRESS
 
         PARSE_PROGRESS.finish(sid)
@@ -2878,7 +2905,7 @@ class Store:
         self.bump()
         self._refresh_detections_async()    # the windowed rules, over the whole pool, off this thread
         for b in live:                      # the cache wants the events, which the batch still holds
-            self._cache_library_source(b["sid"], b["events"])
+            self._cache_library_source(b["sid"], b["events"], spool=b["spool"], in_file_order=b["in_file_order"])
         if any(self.source_origin.get(b["sid"], "case") == "case" for b in live):
             self.save_meta()
         for b in live:
@@ -3159,8 +3186,10 @@ class Store:
         self._cache_library_source(sid, events_for_cache)
         PARSE_PROGRESS.finish(sid)
 
-    def _parse_batches(self, sid: str, src: Source, parser: BaseParser, data: "bytes | LogFile") -> list:
-        """Tokenize + normalize one file into ordered chunks, in parallel when that pays.
+    def _parse_batches(self, sid: str, src: Source, parser: BaseParser, data: "bytes | LogFile",
+                       spool: Optional[pool_store.Spool] = None) -> list:
+        """Tokenize + normalize one file into ordered chunks, in parallel when that pays. Then `spool`
+        gets every chunk on the way.
 
         The parallel path (parsers.parallel) hands pieces of the file to worker PROCESSES — plain threads
         cannot help, the work is pure-Python and CPU bound behind the GIL. It degrades to the single
@@ -3179,9 +3208,12 @@ class Store:
         if parser.chunkable:
             raw = data
             log = raw if isinstance(raw, LogFile) else LogFile(lambda: io.BytesIO(raw), len(raw))
-            chunks = par.run_parallel(parser, log, sid, src.file, parser.family, progress=tick)
+            chunks = par.run_parallel(parser, log, sid, src.file, parser.family, progress=tick,
+                                      keep=spool.add if spool is not None else None)
             if chunks is not None:
                 return chunks
+            if spool is not None:
+                spool.drop()              # whatever the pieces that did work left in it
             if ticked:
                 PARSE_PROGRESS.start(sid, src.file, len(data))
             records = parser.parse(enrich._iter_lines(log.blocks()))
