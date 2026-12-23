@@ -272,16 +272,25 @@ class XlsxParser(BaseParser):
                 return xlrd.error_text_from_code.get(cell.value, "#ERROR")
             return _number(str(cell.value)) if cell.ctype == xlrd.XL_CELL_NUMBER else str(cell.value).strip()
 
-        for i, name in enumerate(book.sheet_names()):
-            about = {"sheet": name}
+        damage: list[str] = []
+
+        def rows(i: int, about: dict[str, str]) -> Rows:
+            # Ends at the damage instead of raising: the reader has rows in hand that it has not passed on
             try:
                 sheet = book.sheet_by_index(i)
                 if sheet.visibility:
                     about["sheet_state"] = "hidden" if sheet.visibility == 1 else "veryHidden"
-                yield from self._sheet(((r + 1, [text(c) for c in sheet.row(r)], {}) for r in range(sheet.nrows)), about)
+                for r in range(sheet.nrows):
+                    yield r + 1, [text(c) for c in sheet.row(r)], {}
                 book.unload_sheet(i)
             except Exception as exc:  # noqa: BLE001 - the other sheets are still evidence
-                note = f"Sheet {name} could not be read in full: {exc}"
+                damage.append(f"Sheet {about['sheet']} could not be read in full: {exc}")
+
+        for i, name in enumerate(book.sheet_names()):
+            about = {"sheet": name}
+            yield from self._sheet(rows(i, about), about)
+            while damage:
+                note = damage.pop()
                 yield ParsedEvent(raw=note, msg=note, undated=True, fields={**about, "parse_error": "incomplete"})
 
     def _sheet(self, rows: Rows, about: dict[str, str]) -> Iterator[ParsedEvent]:
