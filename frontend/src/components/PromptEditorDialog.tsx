@@ -70,7 +70,8 @@ export function PromptEditorDialog({ target, onClose, onSaved, onDeleted }: Prom
 
   return (
     <div className="modal" role="dialog" aria-modal="true" aria-label={isNew ? 'New prompt' : `Edit prompt ${target.name}`}>
-      <div className="overlay" onClick={busy ? undefined : onClose} />
+      {/* with something typed only Cancel or Escape discards it, not a click that missed the box */}
+      <div className="overlay" onClick={busy || dirty ? undefined : onClose} />
       <div className="modal__box modal__box--wide pedit">
         <div className="modal__body">
           <div className="modal__title">{isNew ? 'New prompt' : 'Edit prompt'}</div>
