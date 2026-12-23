@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -523,6 +523,10 @@ class Store:
         self._pending: list[Event] = []
         # open batch of finished phase-2 parses waiting for one shared merge (enrich_batch)
         self._enrich_batch: Optional[list[dict]] = None
+        # raw library sources waiting to be written to the parsed-pool cache (_cache_raw_later)
+        self._raw_cache_lock = threading.Lock()
+        self._raw_cache_queue: deque[tuple[Source, list[Event], str]] = deque()
+        self._raw_cache_thread: Optional[threading.Thread] = None
         self._pending_lock = threading.Lock()
         # bulk loads running on any thread. Phase 2 waits for them: a source still in `_pending` has no
         # ids in the pool to hand back, so it would be given new ones and every citation would move.
@@ -1575,7 +1579,7 @@ class Store:
         """Put a staged file's members straight into the pool from the cache. None = no usable entry.
 
         This is the whole point of `pool_store`: no read of the file, no parse, no normalization, and
-        — because the cached sources come back `enriched`/`skipped` — no phase-2 queue either. The
+        no phase-2 queue for a source that was interpreted. The
         registrations below mirror `add_file` exactly; anything it sets and this does not is a source
         that behaves subtly differently from a parsed one, which is the failure mode to watch for.
         """
@@ -1617,6 +1621,10 @@ class Store:
                 out.append(src)
                 continue
             parser = parser_by_name(src.parser)
+            if isinstance(parser, DelimitedParser):
+                parser = DelimitedParser(family=self._family_for_delimited(src.file))
+            if src.enrich == "skipped":
+                src.enrich = "raw"            # `_settle_raw` below asks whether it still is
             with self.lock:
                 if src.id in self.sources:
                     continue
@@ -1640,6 +1648,9 @@ class Store:
             return None
         if events:
             self._append_events(events)
+        for src in out:
+            if src.enrich == "raw":
+                self._settle_raw(src.id)
         return out
 
     def restore_library(self, entries: Optional[list[tuple[str, str]]] = None) -> int:
@@ -1703,8 +1714,13 @@ class Store:
                 # The parsed pool from last time, if this exact file was cached by this build. It is
                 # checked BEFORE the bytes are read: on a hit the file is never opened at all, which
                 # is most of the win on a 1.76 GB library. See app/pool_store.py.
+                big = size >= _MEMORY_CHECK_MIN         # what fitted yesterday can kill the process today
+                if big:
+                    guard_begin(name)
                 cached = self._install_cached_library_file(name, display, path)
                 if cached is not None:
+                    if big:
+                        guard_end(name)
                     added += len(cached)
                     from_cache += len(cached)
                     files_cached += 1
@@ -1732,7 +1748,8 @@ class Store:
                         self.pool_pending = max(0, self.pool_pending - 1)
                         self._plan_state(name, "error")
                     continue
-                guard_begin(name)
+                if not big:                 # it counts the starts that died, so once per start
+                    guard_begin(name)
                 sids = self._add_library_members(name, display, None, background_ok=False)
                 self._settle_guard(name)
                 added += len(sids)
@@ -1807,8 +1824,11 @@ class Store:
         with self.lock:
             self._library_loading = False
             again, self._library_again = self._library_again, False
+            waiting = {sid for sid, s in self.sources.items() if s.enrich in ("queued", "enriching")}
         if again:
             self.load_library()
+        else:
+            pool_store.reconcile_requests(waiting)
 
     def _load_library(self, background_ok: bool) -> bool:
         rows = self._library_todo()
@@ -2318,15 +2338,11 @@ class Store:
         if self._raw_first_ok(parser):
             # Phase 1: the lines land in the pool and the index NOW; the parse and the normalization that
             # cost 85% of ingest are queued behind it. See app/enrich.py for the measurements.
-            self._raw_source(sid, data, fp.state, fp.confidence, path=path if streamed else None, size=size,
-                             codec=stream_codec)
-            if origin == "library" and pool_store.was_skipped(sid):
-                # The analyst declined phase 2 for this file before the restart. Re-asking would undo
-                # the decision, and on a big workspace it is the decision that unblocked their screen.
-                with self.lock:
-                    self.sources[sid].enrich = "skipped"  # type: ignore[assignment]
-            elif settings_auto_enrich():
-                self.queue_enrichment(sid)
+            sig = pool_store.signature(library_name) if origin == "library" and pool_store.enabled() else ""
+            events = self._raw_source(sid, data, fp.state, fp.confidence, path=path if streamed else None,
+                                      size=size, codec=stream_codec)
+            if not self._settle_raw(sid) and sig:
+                self._cache_raw_later(sid, events, sig)
             return self.sources[sid]
         # `data=None` reaches _parse_source, which loads the bytes itself — on the PARSE thread for a
         # big file, so the request that started the ingest never holds them.
@@ -2335,6 +2351,62 @@ class Store:
         else:
             self._parse_source(sid, data, fp.state, fp.confidence)
         return self.sources[sid]
+
+    def _settle_raw(self, sid: str) -> bool:
+        """What happens to a source whose raw lines have just arrived. True when it was queued."""
+        library = self.source_origin.get(sid) == "library"
+        if library and pool_store.was_skipped(sid):
+            # The analyst declined phase 2 for this file before the restart. Re-asking would undo
+            # the decision, and on a big workspace it is the decision that unblocked their screen.
+            with self.lock:
+                self.sources[sid].enrich = "skipped"  # type: ignore[assignment]
+            return False
+        # asked for before the restart: `requeue_unenriched` has run long before a big library is loaded
+        return (settings_auto_enrich() or (library and pool_store.was_requested(sid))) and self.queue_enrichment(sid)
+
+    def _cache_raw_later(self, sid: str, events: list[Event], sig: str) -> None:
+        """Keep a library source's uninterpreted lines for the next start, on a thread: nobody waits for it."""
+        with self.lock:
+            src = self.sources.get(sid)
+            src = src and src.model_copy(update={"enrich": "raw"})
+        if src is None:
+            return
+        with self._raw_cache_lock:
+            self._raw_cache_queue.append((src, events, sig))
+            if self._raw_cache_thread is None:
+                self._raw_cache_thread = threading.Thread(target=self._cache_raw_worker, daemon=True,
+                                                          name="iris-raw-cache")
+                self._raw_cache_thread.start()
+
+    def _cache_raw_worker(self) -> None:
+        while True:
+            with self._raw_cache_lock:
+                if not self._raw_cache_queue:
+                    self._raw_cache_thread = None
+                    return
+                src, events, sig = self._raw_cache_queue.popleft()
+            sid = src.id
+            try:
+                with self.lock:
+                    name = self.source_library.get(sid, "")
+                    member = self.source_member.get(sid, "")
+
+                def still() -> bool:            # not interpreted meanwhile, nor deleted, nor filed into a case
+                    with self.lock:
+                        now = self.sources.get(sid)
+                        return (now is not None and now.enrich != "enriched" and now.events == len(events)
+                                and self.source_origin.get(sid) == "library")
+                if still():
+                    pool_store.save_member(name, src, events, 0, member, sig=sig, still=still)
+            except Exception as exc:  # noqa: BLE001 — a cache write may never fail an ingest
+                print(f"[iris] pool cache: could not cache {sid} ({type(exc).__name__}: {exc})")
+
+    def wait_raw_cache(self, timeout: float = 60.0) -> bool:
+        """Block until every raw source is on disk. Tests only."""
+        thread = self._raw_cache_thread
+        if thread is not None:
+            thread.join(timeout)
+        return self._raw_cache_thread is None
 
     @staticmethod
     def _raw_first_ok(parser) -> bool:
@@ -2349,8 +2421,8 @@ class Store:
         return bool(getattr(parser, "chunkable", False)) or getattr(parser, "family", "") in _RAW_FIRST_FAMILIES
 
     def _raw_source(self, sid: str, data: Optional[bytes], state: str, confidence: float,
-                    path: Optional[Path] = None, size: int = 0, codec: str = "") -> None:
-        """Phase 1 of a two-phase ingest: raw lines into the pool, nothing interpreted.
+                    path: Optional[Path] = None, size: int = 0, codec: str = "") -> list[Event]:
+        """Phase 1 of a two-phase ingest: raw lines into the pool, nothing interpreted. Returns them.
 
         `path` (with `data=None`) reads the file a chunk at a time instead of holding it — see
         `enrich.raw_events_from_file`. The events are identical either way; what changes is that a
@@ -2396,7 +2468,7 @@ class Store:
         if gone:
             # deleted while phase 1 was reading it: nothing may put its lines into the pool now
             PARSE_PROGRESS.finish(sid)
-            return
+            return events
         with self.lock:
             src.events = len(events)
             src.state = state  # type: ignore[assignment]
@@ -2405,11 +2477,10 @@ class Store:
             src.enrich = "raw"        # type: ignore[assignment]
             self.source_parse_errors[sid] = 0
         self._append_events(events)
-        n = len(events)
-        del events
         PARSE_PROGRESS.finish(sid)
         self.bump()
-        metrics.finish_progress(sid, n, total)
+        metrics.finish_progress(sid, len(events), total)
+        return events
 
     def queue_enrichment(self, sid: str) -> bool:
         """Mark a source as waiting for phase 2 and hand it to the worker.
@@ -2483,8 +2554,10 @@ class Store:
                 self.sources[sid].enrich = "queued"  # type: ignore[assignment]
         # A request that has been honoured (or that names a staged file which is gone) is dropped
         # here rather than on the worker's completion path: that would be a file read and a write
-        # per source, for a set that is empty on almost every boot.
-        pool_store.reconcile_requests(set(pending))
+        # per source, for a set that is empty on almost every boot. Not while the library is still
+        # loading: a request for a file that is not here yet is not one to forget.
+        if not self._library_loading:
+            pool_store.reconcile_requests(set(pending))
         for sid in pending:
             enrich.QUEUE.submit(sid)
         return len(pending)
@@ -3157,6 +3230,8 @@ class Store:
             src.events = len(events)
             src.state = state  # type: ignore[assignment]
             src.confidence = confidence
+            src.enrich = "enriched"  # type: ignore[assignment]    (a mapping interprets a log that was raw)
+            src.enrichError = None
             if isinstance(parser, DelimitedParser):
                 src.guessedFields = list(parser.guessed) if parser.guessed else src.guessedFields
                 src.delimiter = parser.delimiter
@@ -3176,14 +3251,11 @@ class Store:
         if not self._bulk:  # a bulk load runs the rules ONCE at the end, not once per file
             self._stamp_detections(events, sid)
         self._append_events(events, sid)
-        n_events = len(events)
-        events_for_cache = events if self.sources[sid].enrich == "enriched" else []
-        del events
         self.bump()
         if not self._bulk:
             self._refresh_detections_async()
-        metrics.finish_progress(sid, n_events, len(data))
-        self._cache_library_source(sid, events_for_cache)
+        metrics.finish_progress(sid, len(events), len(data))
+        self._cache_library_source(sid, events)
         PARSE_PROGRESS.finish(sid)
 
     def _parse_batches(self, sid: str, src: Source, parser: BaseParser, data: "bytes | LogFile",

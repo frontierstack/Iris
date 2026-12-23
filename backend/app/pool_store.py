@@ -28,7 +28,7 @@ Two reasons for that shape, both about not paying for the cache twice:
 
 The manifest also carries `unparsed` — the sources that have no events to store and never will, i.e.
 the ERROR source reporting what could not be expanded. They belong there because they can never be
-written as members (`save_member` only takes a FINISHED source), and a manifest naming a source that
+written as members (`save_member` refuses an ERROR source), and a manifest naming a source that
 can never be written is a manifest that can never be satisfied: one refused member made the whole
 container re-parse on every restart, forever. See `save_manifest`.
 
@@ -44,9 +44,10 @@ What makes it safe rather than merely fast:
   that cite them still resolve.
 * **Events are packed into plain tuples**, not pickled as objects (`eventpack`), and come back with
   every attribute exactly as it was.
-* **Only a source that is finished is cached**: `enriched`, `skipped` (the analyst decided that —
-  re-asking every restart is how a decision gets undone) or a source born enriched (EVTX, SQLite,
-  PDF…). A `raw`/`queued`/`enriching` source is mid-flight and caching it would restore a half-state.
+* **A source comes back as what it was**: interpreted, or `raw` lines that say so. An entry of raw
+  lines is written once they are in the pool and replaced by the interpreted one; one being written
+  when that happens is thrown away. `queued`/`enriching` is never stored: whether a raw source is
+  skipped or waiting is the analyst's decision, and is kept apart (`skipped.json`, below).
 * **It is a cache.** A corrupt file, a foreign HMAC tag, a signature miss, a missing member or any
   exception is a MISS that falls back to parsing. `IRIS_POOL_CACHE=0` disables it, `clear-all` wipes
   the tree, and deleting `cache/` by hand is always safe.
@@ -58,13 +59,15 @@ import hmac
 import os
 import pickle
 import struct
+import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import blockcodec, config, eventpack, sealed
 from .models import Event, Source
-from .pool import sort_events
 
 # Bump when what is stored, or how, changes. The file magic carries the layout too: a reader must never
 # take one layout for another (a v1 entry read as v2 once put raw tuples into the pool).
@@ -73,6 +76,7 @@ _MAGIC = b"IRISPOL4"
 _FRAME = struct.Struct("<QQ32s")   # compressed bytes, pickled bytes, tag
 _END = struct.Struct("<Q")         # the file's last bytes: where its header frame starts
 FINISHED = ("enriched", "skipped")
+KEPT = FINISHED + ("raw",)          # raw: phase 1 is all there is so far, and it comes back as just that
 
 
 def enabled() -> bool:
@@ -204,6 +208,7 @@ def _tag(nonce: bytes, index: int, size: int, block: bytes) -> bytes:
 
 
 _WRITING: set[Path] = set()    # half-written files of this process; any other `.tmp` is left from a crash
+_PUBLISH = threading.Lock()    # "is this still what the source is?" and the replace are one step
 
 
 class _Writer:
@@ -226,14 +231,19 @@ class _Writer:
         self.chunks += 1
         self._put(self.chunks, block, size)
 
-    def close(self, header: dict) -> None:
+    def close(self, header: dict, still: Optional[Callable[[], bool]] = None) -> bool:
         at = self._fh.tell()
         blob = pickle.dumps({**header, "chunks": self.chunks}, protocol=pickle.HIGHEST_PROTOCOL)
         self._put(0, blockcodec.compress(blob), len(blob))
         self._fh.write(_END.pack(at))
         self._fh.close()
-        os.replace(self.tmp, self.path)
+        with _PUBLISH:
+            if still is not None and not still():
+                self.drop()
+                return False
+            os.replace(self.tmp, self.path)
         _WRITING.discard(self.tmp)
+        return True
 
     def drop(self) -> None:
         try:
@@ -245,20 +255,37 @@ class _Writer:
 
 
 def _write_frames(path: Path, header: dict, events: Optional[list],
-                  progress: Optional[Callable[[int, int], None]] = None) -> bool:
+                  progress: Optional[Callable[[int, int], None]] = None,
+                  still: Optional[Callable[[], bool]] = None, lines: bool = False) -> bool:
     """The events `CHUNK` at a time, then the header. One frame is held at a time: a million packed
-    events in one pickle is gigabytes on top of the pool."""
+    events in one pickle is gigabytes on top of the pool. `still` is asked just before the entry replaces
+    the one that is there. With `lines` the events are (nearly all) uninterpreted lines, and are kept so
+    if their ids simply count up."""
     out = None
     try:
         out = _Writer(path)
         n = len(events) if events is not None else 0
+        last: Optional[dict] = None
+        if lines and n:
+            events = sorted(events, key=lambda e: (len(e.id), e.id))        # hex numbers: the order of the file
+            run = _id_run(events)
+            more = {k: e.__getstate__() for k, e in enumerate(events) if not eventpack.is_line(e)}
+            if run is not None and len(more) * 4 <= n:
+                last = {"ids": run, "ts": [], "changed": more}
         for i in range(0, n, CHUNK):
+            chunk = events[i:i + CHUNK]
+            block = None
             with eventpack.gc_paused():
-                out.add(*eventpack.pack(events[i:i + CHUNK]))
+                if last is not None:
+                    block = eventpack.pack_lines(chunk)
+                out.add(*(block or eventpack.pack(chunk)))
             if progress is not None:
                 progress(min(n, i + CHUNK), n)     # a 2 M-event cache write is minutes; say so
-        out.close(header)
-        return True
+        if last is not None:
+            blob = pickle.dumps(last, protocol=pickle.HIGHEST_PROTOCOL)
+            out.add(blockcodec.compress(blob), len(blob))
+            header = {**header, "spooled": True}
+        return out.close(header, still)
     except Exception as exc:                      # noqa: BLE001 — a cache never breaks its caller
         _log(f"write failed for {path.name} ({type(exc).__name__}: {exc})")
         if out is not None:
@@ -308,14 +335,29 @@ def _read_frames(path: Path, sig: str, with_events: bool) -> Optional[dict]:
             spooled = bool(header.get("spooled"))
             events: list[Event] = []
             with eventpack.gc_paused():
-                for k in range(1, chunks + 1 - spooled):
-                    events.extend(eventpack.unpack(_frame(fh, nonce, k, end)))
-                if spooled:
-                    events = _finished(events, pickle.loads(_frame(fh, nonce, chunks, end)))
+                for k, rows in enumerate(_ahead(lambda k: _frame(fh, nonce, k, end), chunks), 1):
+                    if spooled and k == chunks:
+                        _finish(events, pickle.loads(rows))
+                    else:
+                        events.extend(eventpack.unpack(rows))
             return {**header, "events": events}
     except Exception as exc:                      # noqa: BLE001 — corrupt cache = miss, never a crash
         _log(f"{path.name} unreadable ({type(exc).__name__}: {exc}); re-parsing")
         return None
+
+
+def _ahead(read: Callable[[int], bytes], n: int) -> Iterator[bytes]:
+    """read(1) ... read(n), each on a thread while the one before is being used: checking and unpacking a
+    frame leaves the interpreter free for the other half of the work."""
+    if n < 3:
+        yield from map(read, range(1, n + 1))
+        return
+    with ThreadPoolExecutor(1) as pool:
+        waiting = deque(pool.submit(read, k) for k in (1, 2))
+        for k in range(3, n + 3):
+            yield waiting.popleft().result()
+            if k <= n:
+                waiting.append(pool.submit(read, k))
 
 
 # --------------------------------------------------------------------------- events written as they are parsed
@@ -391,8 +433,8 @@ def _id_run(events: list[Event]) -> Optional[tuple[str, int]]:
     return (prefix, first) if all(e.id == f"{prefix}{k:x}" for k, e in enumerate(events, first)) else None
 
 
-def _finished(events: list[Event], last: dict) -> list[Event]:
-    """What `Spool.finish` was given, in pool order."""
+def _finish(events: list[Event], last: dict) -> None:
+    """Make them what `Spool.finish` was given."""
     ids = last["ids"]
     if isinstance(ids, tuple):
         prefix, first = ids
@@ -406,7 +448,6 @@ def _finished(events: list[Event], last: dict) -> list[Event]:
             e.ts = ts
     for k, state in last["changed"].items():
         events[k].__setstate__(state)
-    return sort_events(events)
 
 
 # --------------------------------------------------------------------------- save
@@ -441,11 +482,13 @@ def save_manifest(name: str, sids: list[str], unparsed: Optional[list[dict]] = N
 
 
 def save_member(name: str, src: Source, events: list[Event], errors: int, member: str = "",
-                progress: Optional[Callable[[int, int], None]] = None) -> bool:
-    """Cache ONE finished member source, with the event list the caller already holds."""
+                progress: Optional[Callable[[int, int], None]] = None,
+                sig: str = "", still: Optional[Callable[[], bool]] = None) -> bool:
+    """Cache ONE member source, interpreted or not, with the event list the caller already holds.
+    `sig`: the file's signature from before `events` were read out of it."""
     if not enabled() or not name or src is None:
         return False
-    if getattr(src, "enrich", "") not in FINISHED:
+    if getattr(src, "enrich", "") not in KEPT:
         return False
     # The entry must not disagree with its own row. `_parse_source` caches an event list only for an
     # ENRICHED source - a `skipped` one holds raw lines that are not worth megabytes of disk, which
@@ -455,11 +498,11 @@ def save_member(name: str, src: Source, events: list[Event], errors: int, member
     # none. A miss costs one re-parse; this costs the evidence, silently, one restart later.
     if len(events) != int(getattr(src, "events", 0) or 0):
         return False
-    sig = signature(name)
-    if not sig:
+    now = signature(name)
+    if not now or now != (sig or now):
         return False
-    return _write_frames(_dir() / f"{_stem(name)}.{src.id}.pkl", _member_header(sig, src, errors, member),
-                         events, progress=progress)
+    return _write_frames(_dir() / f"{_stem(name)}.{src.id}.pkl", _member_header(now, src, errors, member),
+                         events, progress=progress, still=still, lines=src.enrich != "enriched")
 
 
 def _member_header(sig: str, src: Source, errors: int, member: str) -> dict:
@@ -529,7 +572,7 @@ def load(name: str) -> Optional[list[tuple[Source, list[Event], int, str]]]:
             return None            # a partially cached archive is a miss, never a partial pool
         try:
             src = Source.model_validate(payload["source"])
-            if src.enrich not in FINISHED:
+            if src.enrich not in KEPT:
                 return None
             out.append((src, payload.get("events") or [], int(payload.get("errors") or 0),
                         str(payload.get("member") or "")))
@@ -541,9 +584,9 @@ def load(name: str) -> Optional[list[tuple[Source, list[Event], int, str]]]:
 
 # --------------------------------------------------------------------------- the skip decision
 # "Leave this file raw" is a decision the ANALYST made — the escape hatch on a screen blocked by the
-# derived-build pause is exactly that, in bulk. A skipped source holds only raw lines, so it is not
-# worth caching megabytes of them; what must survive a restart is the DECISION, or the next boot
-# re-queues every source the analyst just declined and the pause they escaped starts again.
+# derived-build pause is exactly that, in bulk. The DECISION must survive a restart whether or not the
+# lines were cached, or the next boot re-queues every source the analyst just declined and the pause
+# they escaped starts again.
 def _skips_path() -> Path:
     return _dir() / "skipped.json"
 
@@ -581,8 +624,8 @@ def was_skipped(sid: str) -> bool:
 
 # --------------------------------------------------------------- the enrich request
 # The mirror image of the skip, and it was missing. `ingest.autoEnrich` ships OFF, so on a raw-first
-# workspace phase 2 runs only because someone ASKED. A restart re-parses the staged files and a
-# re-parsed source comes back `raw` (the pool cache only stores FINISHED sources), so a file sitting
+# workspace phase 2 runs only because someone ASKED. After a restart a source that was not finished
+# comes back `raw`, so a file sitting
 # in the queue when the process stopped came back raw and `requeue_unenriched` left it alone - which
 # is right on its own terms, "a restart is not a request", but the request had been made and nothing
 # on any screen said it had been dropped. The file reads `raw` again, exactly as it did before the
