@@ -1126,9 +1126,13 @@ class Store:
             if case_id:
                 self.case_id = case_id
             case_path = self.case_path
-        try:
-            meta = json.loads(case_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        if not case_path.is_file():
+            return False
+        from .cases import _load_meta_file          # cases.py imports this module
+
+        # Raises when the file is there and cannot be read: a case opened empty is saved over the real one.
+        meta = _load_meta_file(case_path, case_path.parent.name)
+        if not meta:
             return False
         with self.lock:
             self.name = meta.get("name", self.name)
