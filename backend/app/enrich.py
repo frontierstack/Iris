@@ -386,6 +386,10 @@ class EnrichQueue:
                 "enrichment queued for source %s but no enrichment worker is running — it will stay "
                 "raw until EnrichQueue.start() is called (the FastAPI lifespan normally does this)", sid)
 
+    def wake(self) -> None:
+        """What the queue was waiting for may be over: look again now, not at the next timeout."""
+        self._wake.set()
+
     def cancel(self, sid: str) -> bool:
         with self._lock:
             if sid in self._q:
@@ -586,8 +590,8 @@ class EnrichQueue:
                 self._wake.clear()
                 continue
             try:
-                if store.pool_loading:
-                    # The library is still loading; put it back and wait rather than competing with it.
+                if store.pool_loading or getattr(store, "bulk_loads", 0):
+                    # A load is still running; put it back and wait rather than competing with it.
                     # This asks `pool_loading` DIRECTLY and must keep doing so: `derived_builds_paused()`
                     # now also covers this queue, so calling it here would make the worker yield to
                     # itself forever and nothing would ever be enriched.
@@ -642,7 +646,7 @@ class EnrichQueue:
                             self._current = nxt
                         if not nxt:
                             break
-                        if store.pool_loading or self._stop:
+                        if store.pool_loading or getattr(store, "bulk_loads", 0) or self._stop:
                             with self._lock:
                                 self._q.insert(0, nxt)
                                 self._current = ""

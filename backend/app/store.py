@@ -513,6 +513,9 @@ class Store:
         # open batch of finished phase-2 parses waiting for one shared merge (enrich_batch)
         self._enrich_batch: Optional[list[dict]] = None
         self._pending_lock = threading.Lock()
+        # bulk loads running on any thread. Phase 2 waits for them: a source still in `_pending` has no
+        # ids in the pool to hand back, so it would be given new ones and every citation would move.
+        self.bulk_loads = 0
         # Set by `_merge_into_pool` when a merge left the already-indexed positions untouched, and
         # consumed ONCE by `bump()`. None means "invalidate the search index", which is what every
         # other mutation gets by default — see search.note_append for why that default is the safe
@@ -802,12 +805,19 @@ class Store:
         """
         local = self._bulk_local
         local.depth = getattr(local, "depth", 0) + 1
+        with self._pending_lock:
+            self.bulk_loads += 1
         try:
             yield
         finally:
             local.depth = max(0, getattr(local, "depth", 0) - 1)
-            if local.depth == 0:
-                self._flush_pending()      # whatever the last batch left behind lands now
+            try:
+                if local.depth == 0:
+                    self._flush_pending()      # whatever the last batch left behind lands now
+            finally:
+                with self._pending_lock:
+                    self.bulk_loads -= 1
+                enrich.QUEUE.wake()
 
     def _drop_derived(self) -> None:
         """Release the cached graph / analysis / anomaly aggregation. Version keying already makes them
