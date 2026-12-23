@@ -537,6 +537,10 @@ _KEYWORDS_MED = re.compile(_KEYWORDS_MED_SRC, re.I)
 # or from anything outside ASCII. Non-ASCII text keeps the re.I search - the Kelvin sign and the long s
 # fold onto `k` and `s` under re.I and not under `lower()` (see the DOMAIN_RE lesson in CLAUDE.md), and
 # `str.isascii()` is an O(1) flag read. `tests/test_parse_speed.py` fuzzes the two paths against each other.
+#
+# In fact those four letters are the only ones in Unicode that make a difference (the same test walks all
+# of it), so a line without them takes the short way whatever else is in it: a Zeek message has an arrow.
+_FOLDS_TO_ASCII = ("\u0130", "\u0131", "\u017f", "\u212a")
 _KEYWORDS_HIGH_L = re.compile(_KEYWORDS_HIGH_SRC)
 _KEYWORDS_MED_L = re.compile(_KEYWORDS_MED_SRC)
 # One literal per alternative that the alternative cannot match without (`fail` covers failed AND
@@ -582,7 +586,7 @@ def infer_severity(ev: ParsedEvent) -> str:
     if base is not None:
         return base
     text = ev.msg
-    if text.isascii():
+    if text.isascii() or not _any_in(_FOLDS_TO_ASCII, text):
         low = text.lower()
         if _any_in(_KW_HIGH_GATE, low) and _KEYWORDS_HIGH_L.search(low):
             return "medium"
@@ -620,7 +624,11 @@ _IP_FIELDS_SET = frozenset(IP_FIELDS)
 
 IOC_FIELDS = ("url", "email", "domain", "onion", "registry_key")
 
+_IOC_FIELDS_SET = frozenset(IOC_FIELDS)
+
 _ENTITY_STOP = {"", "-", "—", "unknown", "none", "null", "n/a", "root?"}
+_ENTITY_STOP_LEN = max(map(len, _ENTITY_STOP))      # lower() never makes a string shorter
+_NO_IPS = frozenset(("0.0.0.0", "127.0.0.1", "255.255.255.255"))
 _KIND_HINTS = {"kind", "type"}
 _POD_SUFFIX_RE = re.compile(r"(-[a-f0-9]{4,10})?(-[a-z0-9]{5})?$")
 
@@ -659,6 +667,15 @@ def ipv4_findall(text: str) -> list[str]:
     if len(text) < 40 or not text.isascii():
         return IPV4_RE.findall(text)
     return [q for q in _IPV4_FAST_FINDALL(text) if _octets_ok(q)]
+
+
+@lru_cache(maxsize=65536)
+def _field_ips(v: str) -> tuple[str, ...]:
+    """The addresses in the value of an address field. The same few thousand values fill a log."""
+    found = ipv4_findall(v) if "." in v else []
+    if ":" in v:
+        found += IPV6_RE.findall(v)
+    return tuple(found)
 
 
 # Both of these are asked the same few thousand questions over and over — the detection pass alone
@@ -720,30 +737,29 @@ def decodes_field(key: str) -> bool:
 
 def extract_entities(ev: ParsedEvent) -> list[str]:
     """Return an ordered, de-duplicated list of entity names for an event."""
-    found: list[str] = []
-    seen: set[str] = set()      # mirrors `found` so membership is a hash lookup, not a list scan
+    found: dict[str, None] = {}
     fields = ev.fields
     keys = fields.keys()
 
     def add(x: str) -> None:
         x = x.strip()
-        if x and x not in seen and len(x) <= 128 and x.lower() not in _ENTITY_STOP:
-            seen.add(x)
-            found.append(x)
+        if x and len(x) <= 128 and (len(x) > _ENTITY_STOP_LEN or x.lower() not in _ENTITY_STOP):
+            found[x] = None
 
     if not keys.isdisjoint(_IP_FIELDS_SET):
         for f in IP_FIELDS:
             v = fields.get(f)
             if v:
-                for ip in ipv4_findall(v):
-                    add(ip)
-                for ip in IPV6_RE.findall(v):
-                    if not ip.startswith("::"):
-                        add(ip)
+                for ip in (_field_ips(v) if len(v) <= 64 else _field_ips.__wrapped__(v)):
+                    found[ip] = None
     text = ev.raw if len(ev.raw) < 4000 else ev.raw[:4000]
-    for ip in ipv4_findall(text):
-        if ip not in ("0.0.0.0", "127.0.0.1", "255.255.255.255"):
-            add(ip)
+    if len(text) < 40 or not text.isascii():
+        ips = IPV4_RE.findall(text)
+    else:                                   # one that is found already has passed the check
+        ips = [q for q in _IPV4_FAST_FINDALL(text) if q in found or _octets_ok(q)]
+    for ip in ips:
+        if ip not in _NO_IPS:
+            found[ip] = None
     # users and hosts decoded (see pct_decode): an account out of a URL is `name%40domain`
     if ev.user:
         add(pct_decode(ev.user))
@@ -780,12 +796,13 @@ def extract_entities(ev: ParsedEvent) -> list[str]:
     if pid and pid.isdigit() and fields.get("program"):
         add(f"{fields['program']}[{pid}]")
     # IOC-style fields produced by the strings / document parsers (comma-joined lists)
-    for f in IOC_FIELDS:
-        v = fields.get(f)
-        if v:
-            for item in v.split(",")[:5]:
-                add(item)
-    return found
+    if not keys.isdisjoint(_IOC_FIELDS_SET):
+        for f in IOC_FIELDS:
+            v = fields.get(f)
+            if v:
+                for item in v.split(",")[:5]:
+                    add(item)
+    return list(found)
 
 
 def entity_kind(name: str, hint: str = "") -> str:
