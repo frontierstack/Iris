@@ -1,12 +1,13 @@
 """AWS CloudTrail parser (JSON {"Records":[...]} or JSON lines)."""
 from __future__ import annotations
 
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Optional
 
 import orjson
 
 from ..normalize import parse_ts
 from .base import BaseParser, ParsedEvent, flatten
+from .jsonl import json_documents, unfinished
 
 _SENSITIVE = {
     "ConsoleLogin", "CreateAccessKey", "DeleteTrail", "StopLogging", "UpdateTrail", "PutBucketPolicy",
@@ -15,44 +16,27 @@ _SENSITIVE = {
 }
 
 
-def _iter_records(lines: Iterable[str]) -> Iterator[tuple[dict[str, Any], str]]:
-    buf: list[str] = []
-    for line in lines:
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("{") and s.endswith("}") and not buf:
-            try:
-                obj = orjson.loads(s)
-            except orjson.JSONDecodeError:
-                buf.append(line)
-                continue
-            if isinstance(obj, dict) and isinstance(obj.get("Records"), list):
-                for rec in obj["Records"]:
-                    if isinstance(rec, dict):
-                        yield rec, orjson.dumps(rec).decode()
-            elif isinstance(obj, dict):
-                yield obj, s
-            continue
-        buf.append(line)
-    if buf:
-        text = "\n".join(buf)
-        try:
-            obj = orjson.loads(text)
-        except orjson.JSONDecodeError:
-            return
+def _iter_records(lines: Iterable[str]) -> Iterator[tuple[Optional[dict[str, Any]], str]]:
+    for obj, raw in json_documents(lines):
         recs = obj.get("Records") if isinstance(obj, dict) else obj
         if isinstance(recs, list):
             for rec in recs:
-                if isinstance(rec, dict):
-                    yield rec, orjson.dumps(rec).decode()
-        elif isinstance(obj, dict):
-            yield obj, text
+                yield (rec if isinstance(rec, dict) else None), orjson.dumps(rec).decode()
+        else:
+            yield (obj if isinstance(obj, dict) else None), raw
+
+
+def _dict(v: object) -> dict[str, Any]:
+    return v if isinstance(v, dict) else {}
 
 
 class CloudTrailParser(BaseParser):
     name = "AWS CloudTrail"
     family = "aws.cloudtrail"
+
+    @staticmethod
+    def unfinished(lines: list[str]) -> int:
+        return unfinished(lines)
 
     def sniff(self, sample: list[str], filename: str = "", head: bytes = b"") -> float:
         lines = sample[:200]
@@ -79,38 +63,35 @@ class CloudTrailParser(BaseParser):
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         for rec, raw in _iter_records(lines):
+            if rec is None:
+                yield ParsedEvent(raw=raw, msg=raw[:200], fields={"parse_error": "json"})
+                continue
             fields = flatten(rec)
-            name = str(rec.get("eventName", ""))
-            ident = rec.get("userIdentity") or {}
-            user = ""
-            if isinstance(ident, dict):
-                user = str(ident.get("userName") or "")
-                if not user:
-                    sess = ident.get("sessionContext", {}).get("sessionIssuer", {}) if isinstance(ident.get("sessionContext"), dict) else {}
-                    user = str(sess.get("userName") or ident.get("arn", "").split("/")[-1] or ident.get("type") or "")
-                fields["userIdentity.userName"] = user
-            region = str(rec.get("awsRegion", ""))
+            name = str(rec.get("eventName") or "")
+            ident = _dict(rec.get("userIdentity"))
+            sess = _dict(_dict(ident.get("sessionContext")).get("sessionIssuer"))
+            user = str(ident.get("userName") or sess.get("userName") or str(ident.get("arn") or "").split("/")[-1]
+                       or ident.get("type") or "")
+            fields["userIdentity.userName"] = user
+            region = str(rec.get("awsRegion") or "")
             fields["region"] = region
             fields["eventName"] = name
-            ip = str(rec.get("sourceIPAddress", ""))
+            ip = str(rec.get("sourceIPAddress") or "")
             fields["sourceIPAddress"] = ip
             err = rec.get("errorCode")
-            add = rec.get("additionalEventData") or {}
-            resp = rec.get("responseElements") or {}
-            mfa = add.get("MFAUsed") if isinstance(add, dict) else None
+            resp = _dict(rec.get("responseElements"))
+            mfa = _dict(rec.get("additionalEventData")).get("MFAUsed")
             if mfa is not None:
                 fields["MFAUsed"] = str(mfa)
             fields["errorCode"] = str(err or "—")
             sev = None
             msg = name
             if name == "ConsoleLogin":
-                result = resp.get("ConsoleLogin", "Success") if isinstance(resp, dict) else "Success"
+                result = resp.get("ConsoleLogin") or "Success"
                 fields["result"] = str(result)
                 msg = f"ConsoleLogin {result}" + (" — MFA not used" if str(mfa).lower() == "no" else "")
             elif name == "CreateAccessKey":
-                key = ""
-                if isinstance(resp, dict):
-                    key = str((resp.get("accessKey") or {}).get("accessKeyId", ""))
+                key = str(_dict(resp.get("accessKey")).get("accessKeyId") or "")
                 fields["accessKeyId"] = key
                 fields["result"] = "Denied" if err else "Success"
                 target = ""
@@ -132,5 +113,5 @@ class CloudTrailParser(BaseParser):
                         msg = f"{name} {detail}"
             if name in _SENSITIVE and sev is None:
                 sev = "medium"
-            yield ParsedEvent(raw=raw, msg=msg, ts=parse_ts(str(rec.get("eventTime", ""))), ts_text=str(rec.get("eventTime", "")),
+            yield ParsedEvent(raw=raw, msg=msg, ts=parse_ts(str(rec.get("eventTime") or "")), ts_text=str(rec.get("eventTime") or ""),
                               host=region, user=user, sev=sev, fields=fields)

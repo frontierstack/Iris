@@ -1,6 +1,8 @@
 """Generic JSON-lines parser: infers timestamp / level / message / host / user keys."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Iterable, Iterator, Optional
 
 import orjson
@@ -10,7 +12,10 @@ from .base import BaseParser, ParsedEvent, flatten
 
 TS_KEYS = ("ts", "timestamp", "@timestamp", "time", "eventTime", "datetime", "date", "t", "created_at", "logged_at", "asctime",
            "epoch", "epoch_ms", "epochMillis", "epoch_millis", "unix_time", "unixtime", "unixTime", "timestamp_ms", "ts_ms",
-           "time_ms", "_time", "time_t", "event_time")
+           "time_ms", "_time", "time_t", "event_time",
+           # Okta, Entra ID, Sentinel, Microsoft 365, Windows event exports, Azure activity
+           "published", "createdDateTime", "activityDateTime", "TimeGenerated", "CreationTime", "UtcTime", "TimeCreated",
+           "EventTime", "eventTimestamp")
 LEVEL_KEYS = ("level", "severity", "lvl", "loglevel", "log.level", "priority", "sev")
 MSG_KEYS = ("msg", "message", "event", "text", "log", "description", "summary", "action")
 HOST_KEYS = ("host", "hostname", "svc", "service", "app", "application", "server", "node", "container", "source")
@@ -28,49 +33,158 @@ MIN_MATCH_RATIO = 0.5
 
 
 def _unwrap(obj: object) -> list:
-    """A JSON array, or an object holding a top-level list (Records/events/items/logs/data...) -> list of records."""
+    """The records in a JSON value: an array, an object that wraps a list of them, or the object itself.
+
+    The level that carries the time is the event. `{"events": [...]}` is a wrapper, but an object with a
+    timestamp whose list holds things without one (`"target": [{...}]`) is one event, not several.
+    """
     if isinstance(obj, list):
         return obj
-    if isinstance(obj, dict):
-        for k in LIST_KEYS:
-            v = obj.get(k)
-            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:20]):
-                return v
-        # single list-valued key of dicts
-        lists = [v for v in obj.values() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:20])]
-        if len(lists) == 1:
-            return lists[0]
+    if not isinstance(obj, dict):
+        return []
+    lists = {k: v for k, v in obj.items() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:20])}
+    if not lists:
         return [obj]
-    return []
+    named = next((k for k in LIST_KEYS if k in lists), None)
+    if named is None and len(lists) > 1:
+        return [obj]
+    recs = lists[named or next(iter(lists))]
+    if any(k in recs[0] for k in TS_KEYS):
+        return recs
+    if any(k in obj for k in TS_KEYS) or (named is None and len(obj) > 3):
+        return [obj]
+    return recs
 
 
-def _iter_json_documents(lines: Iterable[str]) -> Iterator[tuple[object, str]]:
-    """Yield (parsed, raw) for JSON lines; consecutive non-JSON lines are buffered as one pretty-printed document."""
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+_CONTAINER = re.compile(r'\s*\[|\{[^\[]{0,2000}?"(?:' + "|".join(LIST_KEYS) + r')"\s*:\s*\[')
+_FIRST_KEY = re.compile(r'\{\s*"[^"]*"')
+_JSON = json.JSONDecoder()
+
+
+def _depth(s: str) -> int:
+    t = _STRING.sub("", s)
+    return t.count("{") + t.count("[") - t.count("}") - t.count("]")
+
+
+def _lone(s: str) -> object:
+    """The object a line holds when it is one complete JSON object, else None."""
+    if s[:1] == "{" and s[-1:] == "}":
+        try:
+            return orjson.loads(s)
+        except orjson.JSONDecodeError:
+            pass
+    return None
+
+
+def _salvage(lines: list[str]) -> Iterator[tuple[object, str]]:
+    """What can still be read of a document that does not parse: the whole records of a list that is cut
+    short or damaged, else its lines one by one. What cannot be read comes out as (None, text)."""
+    text = "\n".join(lines)
+    m = _CONTAINER.match(text)
+    if m and not any(f'"{k}"' in m.group() for k in TS_KEYS):
+        i, n, found = m.end(), len(text), []
+        while True:
+            while i < n and text[i] in " \t\r\n,":
+                i += 1
+            if i >= n or text[i] in "]}":
+                break
+            try:
+                rec, end = _JSON.raw_decode(text, i)
+            except ValueError:
+                # on to the next record that begins like this one
+                key = _FIRST_KEY.match(text, i)
+                end = text.find(key.group(), key.end()) if key else -1
+                rec, end = None, (end if end > 0 else n)
+            raw = text[i:end].rstrip(" \t\r\n,")
+            found.append((rec, raw if rec is None or "\n" not in raw else orjson.dumps(rec).decode()))
+            i = end
+        if any(isinstance(rec, dict) for rec, _ in found):
+            yield from found
+            return
+    for line in lines:
+        s = line.strip()
+        if s:
+            yield _lone(s), s
+
+
+def json_documents(lines: Iterable[str]) -> Iterator[tuple[object, str]]:
+    """(value, raw) of every JSON document in `lines`: one per line, or spread over several. A part that
+    is not JSON comes out as (None, raw).
+
+    A line that opens a document it does not finish may be a damaged log line, so reading resumes at the
+    first proof that it was one: two complete objects in a row with no comma between them, which no
+    document contains.
+    """
     buf: list[str] = []
+    depth = 0
+    before: object = None                  # the object the last buffered line held, if it was complete
     for line in lines:
         s = line.strip()
         if not s:
             continue
-        if not buf and s[0] in "{[" and s[-1] in "}]":
+        if not buf:
+            if s[0] not in "{[":
+                yield None, s
+                continue
             try:
                 yield orjson.loads(s), s
                 continue
             except orjson.JSONDecodeError:
                 pass
+            depth, before = 0, None
+        else:
+            obj = _lone(s)
+            if obj is not None and before is not None:
+                last = buf.pop()
+                yield from _salvage(buf)
+                yield before, last.strip()
+                yield obj, s
+                buf = []
+                continue
+            before = obj
         buf.append(line)
+        depth += _depth(s)
+        if depth <= 0:
+            yield from _finish(buf)
+            buf = []
     if buf:
-        text = "\n".join(buf)
-        try:
-            yield orjson.loads(text), text
-        except orjson.JSONDecodeError:
-            for l in buf:
-                if l.strip():
-                    yield None, l.strip()
+        yield from _finish(buf)
+
+
+def _finish(buf: list[str]) -> Iterator[tuple[object, str]]:
+    text = "\n".join(buf)
+    try:
+        doc = orjson.loads(text.rstrip().rstrip(","))
+    except orjson.JSONDecodeError:
+        yield from _salvage(buf)
+        return
+    yield doc, text
+
+
+def unfinished(lines: list[str]) -> int:
+    """How many lines at the end of `lines` to read together with what follows, so that a file may be read
+    in pieces: all of them after the last two complete objects in a row (see `json_documents`)."""
+    run = 0
+    for i in range(len(lines) - 1, -1, -1):
+        s = lines[i].strip()
+        if not s:
+            continue
+        run = run + 1 if _lone(s) is not None else 0
+        if run == 1:
+            end = i + 1
+        elif run == 2:
+            return len(lines) - end
+    return len(lines)
 
 
 class JsonlParser(BaseParser):
     name = "JSON lines (inferred)"
     family = "app.jsonl"
+
+    @staticmethod
+    def unfinished(lines: list[str]) -> int:
+        return unfinished(lines)
 
     def sniff(self, sample: list[str], filename: str = "", head: bytes = b"") -> float:
         lines = [l for l in sample if l.strip()][:200]
@@ -126,7 +240,7 @@ class JsonlParser(BaseParser):
         return None, ""
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
-        for doc, raw in _iter_json_documents(lines):
+        for doc, raw in json_documents(lines):
             if doc is None:
                 yield ParsedEvent(raw=raw, msg=raw[:200], fields={"parse_error": "json"})
                 continue

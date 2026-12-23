@@ -19,6 +19,7 @@ MIN_MATCH_RATIO = 0.5
 class K8sAuditParser(BaseParser):
     name = "k8s audit v1"
     family = "k8s.audit"
+    chunkable = True
 
     def sniff(self, sample: list[str], filename: str = "", head: bytes = b"") -> float:
         lines = [l for l in sample if l.strip()][:200]
@@ -50,6 +51,7 @@ class K8sAuditParser(BaseParser):
                 yield ParsedEvent(raw=s, msg=s[:200], fields={"parse_error": "json"})
                 continue
             if not isinstance(obj, dict):
+                yield ParsedEvent(raw=s, msg=s[:200])
                 continue
             fields = flatten(obj)
             ref = obj.get("objectRef") or {}

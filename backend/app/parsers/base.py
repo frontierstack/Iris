@@ -39,12 +39,8 @@ class BaseParser:
     name = "base"
     family = "generic"
     binary = False  # True if parse_bytes must be used (EVTX)
-    # True only when parse() is stateless once it has warmed up on the head of the file: every record
-    # depends on its own line(s) and on the delimiter/header resolved from the first ~200 lines, never on
-    # a record arbitrarily far back. That is exactly the condition parsers.parallel needs to hand a
-    # byte-range chunk to another process (prefixed with the head) and get the same events out.
-    # Leave it False for anything that accumulates across the file (jsonl's multi-line documents, eml,
-    # and every binary/container parser).
+    # True when the file may be read in pieces by several processes: once `parse` has warmed up on the head,
+    # a record depends on its own lines only, and `unfinished` can say where a piece may end.
     chunkable = False
     # The format quotes fields, so a record may legally span newlines. Chunk boundaries then also have to
     # land where the running count of double quotes is even.
@@ -69,6 +65,11 @@ class BaseParser:
     def resume(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         """Parse a later piece of the file whose head `parse` has already read on this instance."""
         return self.parse(lines)
+
+    @staticmethod
+    def unfinished(lines: list[str]) -> int:
+        """How many lines at the end of a piece of the file belong with what follows it."""
+        return 0
 
     def advance(self, chunk: bytes) -> None:
         """See a piece another process will parse, for whatever it changes about the pieces after it."""

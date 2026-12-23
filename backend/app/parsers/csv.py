@@ -206,6 +206,9 @@ class CsvParser(BaseParser):
         # ONE pass over the warm-up lines AND the rest of the file: a quoted cell may straddle the seam
         yield from self.resume(itertools.chain(buffer[start:], it))
 
+    def unfinished(self, lines: list[str]) -> int:
+        return open_record(lines, self.delimiter, len(self.header))
+
     def resume(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         event = self.roles.event
         for raw, cells in records(lines, self.delimiter, len(self.header)):
