@@ -4356,7 +4356,8 @@ def _rule_input(args: dict[str, Any], base: Optional[Any] = None, created_by: st
             sev=sev,  # type: ignore[arg-type]
             enabled=bool(args.get("enabled", b.enabled if b else True)),
             kind="conditions" if conds else "regex",
-            pattern=(_s(args.get("pattern"), 2000) if args.get("pattern") is not None
+            # never cut: a shortened pattern usually still compiles, and matches something else
+            pattern=(str(args.get("pattern")) if args.get("pattern") is not None
                      else (b.pattern if b else "")),
             field=_s(args.get("field"), 60).strip() or (b.field if b else "any") or "any",
             flags=RuleFlags(**flags) if isinstance(flags, dict) else None,
@@ -4541,7 +4542,7 @@ def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                         "switch the whole catalogue off")
     try:
         conds = [RuleCondition(field=_s(c.get("field"), 120), op=_s(c.get("op"), 30) or "contains",
-                               value=_s(c.get("value"), 2000)) for c in rows if isinstance(c, dict)]
+                               value=str(c.get("value") or "")) for c in rows if isinstance(c, dict)]
     except Exception as exc:  # noqa: BLE001
         raise ToolError(f"those conditions are not valid: {exc}")
     body = ExclusionInput(name=_s(args.get("name"), 120), conditions=conds,
