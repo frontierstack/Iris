@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
-import type { DeepPartial, GraphQuery, Scope, Settings, Severity } from '../api/types';
+import type { DeepPartial, Event, GraphQuery, Scope, Settings, Severity } from '../api/types';
 import type { FieldFacetsQuery } from '../api/types';
 
 export const qk = {
@@ -202,19 +202,32 @@ export function useSaveSettings() {
   });
 }
 
+/** One event's case state, written into the pages of results already on screen. */
+interface CaseMark { id: string; inCase: boolean; labels: string[] }
+type EventRows = { rows?: Event[]; pages?: { rows: Event[] }[] };
+function markRows(d: EventRows | undefined, m: CaseMark): EventRows | undefined {
+  const mark = (rows: Event[]) => (rows.some((e) => e.id === m.id) ? rows.map((e) => (e.id === m.id ? { ...e, inCase: m.inCase, labels: m.labels } : e)) : rows);
+  if (Array.isArray(d?.pages)) return { ...d, pages: d.pages.map((p) => { const rows = mark(p.rows); return rows === p.rows ? p : { ...p, rows }; }) };
+  if (Array.isArray(d?.rows)) return { ...d, rows: mark(d.rows) };
+  return d;
+}
+
 /** Everything that changes when case-set membership changes (it now drives scoped analysis too). */
 function useInvalidateCaseSet() {
   const qc = useQueryClient();
-  return () => {
+  return (one?: CaseMark) => {
+    if (one) {
+      // One event changed: mark it in place. Re-reading every loaded page of a wide log was 27 MB a click.
+      qc.setQueriesData<EventRows>({ queryKey: ['events'] }, (d) => markRows(d, one));
+      void qc.invalidateQueries({ queryKey: ['events'], refetchType: 'none' });
+    } else void qc.invalidateQueries({ queryKey: ['events'] });
     void qc.invalidateQueries({ queryKey: qk.caseSet });
     void qc.invalidateQueries({ queryKey: qk.case });
     void qc.invalidateQueries({ queryKey: ['case-detail'] });
     void qc.invalidateQueries({ queryKey: qk.report });
-    void qc.invalidateQueries({ queryKey: ['events'] });
     void qc.invalidateQueries({ queryKey: ['event'] });
     void qc.invalidateQueries({ queryKey: qk.cases });
     // scope='case' results are now stale
-    void qc.invalidateQueries({ queryKey: ['events-histogram'] });
     void qc.invalidateQueries({ queryKey: qk.timeline });
     void qc.invalidateQueries({ queryKey: qk.graph });
     void qc.invalidateQueries({ queryKey: ['iocs'] });
@@ -225,7 +238,7 @@ export function useAddToCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[]; note?: string }) => api.addToCase(v.id, { labels: v.labels, note: v.note }),
-    onSuccess: invalidate,
+    onSuccess: (en) => invalidate({ id: en.eventId, inCase: true, labels: en.labels }),
   });
 }
 
@@ -233,7 +246,7 @@ export function useUpdateCaseEntry() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[]; note?: string }) => api.updateCaseEntry(v.id, { labels: v.labels, note: v.note }),
-    onSuccess: invalidate,
+    onSuccess: (en) => invalidate({ id: en.eventId, inCase: true, labels: en.labels }),
   });
 }
 
@@ -241,20 +254,20 @@ export function useAddSourceToCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[] }) => api.addSourceToCase(v.id, v.labels),
-    onSuccess: invalidate,
+    onSuccess: () => invalidate(),
   });
 }
 
 export function useRemoveSourceFromCase() {
   const invalidate = useInvalidateCaseSet();
-  return useMutation({ mutationFn: (id: string) => api.removeSourceFromCase(id), onSuccess: invalidate });
+  return useMutation({ mutationFn: (id: string) => api.removeSourceFromCase(id), onSuccess: () => invalidate() });
 }
 
 export function useRemoveFromCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (id: string) => api.removeFromCase(id),
-    onSuccess: invalidate,
+    onSuccess: (_r, id) => invalidate({ id, inCase: false, labels: [] }),
   });
 }
 

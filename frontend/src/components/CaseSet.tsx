@@ -52,12 +52,12 @@ export function AddToCaseButton({ event, compact }: { event: Pick<Event, 'id' | 
   const onClick = () => {
     if (inCase) {
       remove.mutate(event.id, {
-        onSuccess: () => toast.info('Removed from case', event.msg),
+        onSuccess: () => toast.info('Removed from case', event.msg.slice(0, 120)),
         onError: (e) => toast.error('Could not remove from case', e),
       });
     } else {
       add.mutate({ id: event.id }, {
-        onSuccess: () => { toast.success('Added to case', event.msg); if (!compact) setEditing(true); },
+        onSuccess: () => { toast.success('Added to case', event.msg.slice(0, 120)); if (!compact) setEditing(true); },
         onError: (e) => toast.error('Could not add to case', e),
       });
     }
