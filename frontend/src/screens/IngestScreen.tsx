@@ -632,6 +632,7 @@ function JobRow({ job, pct, localError }: { job: UploadJob; pct?: number; localE
       {noDetail ? <span className="upload-item__detail">no progress reported yet</span>
         : <Bar pct={shown} color={failed ? 'var(--bad)' : job.state === 'ready' ? 'var(--ok)' : 'var(--accent)'} />}
       {detail && !failed && <span className="upload-item__detail">{detail}</span>}
+      {job.note && !failed && <span className="upload-item__detail">{job.note}</span>}
       {/* The failure names its file (the row's first cell) and says exactly what went wrong. */}
       {error && <span className="upload-item__err" role="alert">{error}</span>}
     </div>
