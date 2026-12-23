@@ -794,16 +794,18 @@ def _wait_for_store_lock_and_clear(timeout: float = 20.0) -> bool:
 ACTIVATE_AFTER_DELETE_WAIT = 3.0
 
 
-def _activate_quietly(case_id: str) -> None:
+def _activate_quietly(case_id: str, deleted: str) -> None:
     """Load a case in the background after a delete handed the active slot to it.
 
     Failure here must not resurrect the deleted case or leave the store pointing at nothing: the
     index already names this case, so the worst outcome is an empty active case that the next
     activate/restore fills in.
     """
+    still_ours = False
     try:
         with STORE.lock:
-            still_ours = STORE.case_id == case_id and not STORE.pending
+            # `deleted`: the store was too busy for delete_case to hand the slot over itself
+            still_ours = STORE.case_id in (case_id, deleted) and not STORE.pending
         if not still_ours:
             # Something newer already claimed the active slot — a create, an activate, another
             # delete. Restoring now would clear the pool under whatever is using it and put back a
@@ -813,6 +815,9 @@ def _activate_quietly(case_id: str) -> None:
         STORE.activate(case_id, save_current=False, force=True)
     except Exception:  # noqa: BLE001
         log.exception("case %s could not be activated after a delete", case_id)
+    finally:
+        if still_ours:
+            STORE._switching = False
 
 
 def delete_case(case_id: str) -> None:
@@ -835,61 +840,66 @@ def delete_case(case_id: str) -> None:
         # Windows reason (a directory cannot be renamed while a file inside it is open, and the parse
         # holds such a handle), so it is still done — but only when the rename actually fails, which
         # for a case whose uploads nothing is reading is never.
-        moved = _to_trash(case_id)
-        if not moved and was_active:
-            # `_switching` stops every save while memory is empty: a background pass saving now would write
-            # an empty case.json over the one that is about to be moved, or that has to stay.
-            STORE._switching = True
-            try:
+        #
+        # `_switching` stops every save until the replacement is loaded. Memory holds the deleted case,
+        # or nothing, until then, and a background pass saving "the active case" in between wrote that
+        # over the replacement's case.json.
+        handed_over = False
+        STORE._switching = STORE._switching or was_active
+        try:
+            moved = _to_trash(case_id)
+            if not moved and was_active:
                 _wait_for_store_lock_and_clear()
                 moved = _to_trash(case_id)
                 if not moved:
                     STORE.activate(case_id, save_current=False, force=True)
-            finally:
-                STORE._switching = False
-        if not moved:
-            raise CaseInUse(f"{case_id} was not deleted: something still has one of its files open. "
-                            f"The case is unchanged. Try again in a moment.")
-        _prune_trash()
-        _release_library_copies(case_id, moved_to=config.TRASH_DIR)
-        if not was_active:
-            return
-        remaining = [i for i in case_ids() if _read_meta(i)] or case_ids()
-        if remaining:
-            def _updated(cid: str) -> str:
-                return _iso(_read_meta(cid).get("updated_at"), datetime.fromtimestamp(0, UTC))
-            target = max(remaining, key=lambda c: (_updated(c), c))
-            # The index moves NOW, so the delete is done as far as every screen is concerned. The
-            # RESTORE of the replacement case re-parses its uploads, which on a real case is seconds
-            # to minutes — and making the analyst wait for an unrelated case to load before their
-            # delete returns is how "I cannot delete this case" starts. Same rule as deleting a
-            # source: it is a click, not a job.
-            _write_index(target)
-            # Two field assignments; if the store is busy they are not worth queueing for, because the
-            # background activation sets them under the lock when it gets there and the INDEX on disk
-            # already names the target (which is what survives a restart).
-            quick = STORE.lock.acquire(timeout=0.5)
-            if quick:
-                try:
-                    STORE.case_id = target
-                    STORE.pending = False
-                finally:
-                    STORE.lock.release()
+            if not moved:
+                raise CaseInUse(f"{case_id} was not deleted: something still has one of its files open. "
+                                f"The case is unchanged. Try again in a moment.")
+            _prune_trash()
+            _release_library_copies(case_id, moved_to=config.TRASH_DIR)
+            if not was_active:
+                return
+            remaining = [i for i in case_ids() if _read_meta(i)] or case_ids()
+            if remaining:
+                def _updated(cid: str) -> str:
+                    return _iso(_read_meta(cid).get("updated_at"), datetime.fromtimestamp(0, UTC))
+                target = max(remaining, key=lambda c: (_updated(c), c))
+                # The index moves NOW, so the delete is done as far as every screen is concerned. The
+                # RESTORE of the replacement case re-parses its uploads, which on a real case is seconds
+                # to minutes — and making the analyst wait for an unrelated case to load before their
+                # delete returns is how "I cannot delete this case" starts. Same rule as deleting a
+                # source: it is a click, not a job.
+                _write_index(target)
+                # Two field assignments; if the store is busy they are not worth queueing for, because the
+                # background activation sets them under the lock when it gets there and the INDEX on disk
+                # already names the target (which is what survives a restart).
+                quick = STORE.lock.acquire(timeout=0.5)
+                if quick:
+                    try:
+                        STORE.case_id = target
+                        STORE.pending = False
+                    finally:
+                        STORE.lock.release()
+                else:
+                    log.info("delete: store busy, the active case moves to %s in the background", target)
+                t = threading.Thread(target=_activate_quietly, args=(target, case_id), name="iris-case-activate",
+                                     daemon=True)
+                t.start()
+                handed_over = True
+                # A short join, not a fire-and-forget: a small case comes back in milliseconds and callers
+                # (and tests) reasonably expect it to be THERE when the delete returns. A big one blows
+                # through this and finishes behind the response — which is the case that made a delete
+                # look impossible.
+                # Wait for it only if the store was free a moment ago: on an idle workspace a small case
+                # is back in milliseconds and callers reasonably expect it. If the store is busy, the
+                # activation is queued behind the same lock, so waiting for it is waiting for nothing.
+                if quick:
+                    t.join(timeout=ACTIVATE_AFTER_DELETE_WAIT)
             else:
-                log.info("delete: store busy, the active case moves to %s in the background", target)
-            t = threading.Thread(target=_activate_quietly, args=(target,), name="iris-case-activate",
-                                 daemon=True)
-            t.start()
-            # A short join, not a fire-and-forget: a small case comes back in milliseconds and callers
-            # (and tests) reasonably expect it to be THERE when the delete returns. A big one blows
-            # through this and finishes behind the response — which is the case that made a delete
-            # look impossible.
-            # Wait for it only if the store was free a moment ago: on an idle workspace a small case
-            # is back in milliseconds and callers reasonably expect it. If the store is busy, the
-            # activation is queued behind the same lock, so waiting for it is waiting for nothing.
-            if quick:
-                t.join(timeout=ACTIVATE_AFTER_DELETE_WAIT)
-        else:
-            # Nothing left: do NOT invent a replacement case. Reserve an id and hold it pending, so the
-            # Cases page is genuinely empty until the analyst creates one or ingests something.
-            _go_pending(next_id())
+                # Nothing left: do NOT invent a replacement case. Reserve an id and hold it pending, so the
+                # Cases page is genuinely empty until the analyst creates one or ingests something.
+                _go_pending(next_id())
+        finally:
+            if was_active and not handed_over:
+                STORE._switching = False
