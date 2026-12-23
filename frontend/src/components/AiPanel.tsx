@@ -41,8 +41,9 @@
  * rejoins by POLLING `GET /api/ai/runs/{id}?since=<seq>`. Both write into the same
  * `AiTranscriptEntry[]`, so there is one renderer, not two.
  */
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
-         useSyncExternalStore } from 'react';
+import { Component, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+         useSyncExternalStore, type ReactNode, type RefObject } from 'react';
+import { flushSync } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { ApiError, api } from '../api/client';
@@ -600,6 +601,7 @@ function createPlayer(opts: { commit: (t: string) => void; windowMs?: number; la
   let endDue = 0;
   let dead = false;
   let waiters: Array<() => void> = [];
+  let inEffect = false;                             // React cannot render synchronously from an effect's cleanup
 
   const settle = () => {
     if ((ended || dead) && !ops.length) { const w = waiters; waiters = []; w.forEach((f) => f()); }
@@ -608,8 +610,10 @@ function createPlayer(opts: { commit: (t: string) => void; windowMs?: number; la
   const commitPlayed = () => {
     const played = liveTail.get();
     if (!played) return;
-    liveTail.set('');
-    opts.commit(played);
+    // One render for both. The tail's store renders at once and the transcript's state a task later, so
+    // now and then a frame was painted with the line in neither place.
+    const move = () => { opts.commit(played); liveTail.set(''); };
+    if (inEffect) move(); else flushSync(move);
   };
   const runEvent = (fn: () => void) => { commitPlayed(); fn(); };
   const schedule = () => { if (!raf && !dead) raf = requestAnimationFrame(tick); };
@@ -743,7 +747,7 @@ function createPlayer(opts: { commit: (t: string) => void; windowMs?: number; la
         else schedule();
       });
     },
-    flush() { if (!dead) flushAll(); },
+    flush() { if (dead) return; inEffect = true; flushAll(); inEffect = false; },
     abort() {
       dead = true;
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
@@ -1747,6 +1751,52 @@ function Turn({ run, entries, live, latest = true, undoing, onUndo, onRetry, onC
 }
 
 
+/** The report's blocks in the newest turn of `box`. */
+const reportBlocks = (box: HTMLElement): HTMLElement[] =>
+  [...([...box.querySelectorAll('.aic-turn')].pop()?.querySelectorAll<HTMLElement>('.aic-asst .aic-prose > *') ?? [])];
+
+/** One block of a report, by its words (and which of them, if they are repeated), and where it was drawn. */
+interface Place { text: string; nth: number; top: number }
+
+/**
+ * The text being read stays where it is when the run ends.
+ *
+ * Live, the work comes first and the report is typed under it; finished, the report comes first. The
+ * swap moved the paragraph being read by the height of the work, 430 to 600 px in one frame.
+ */
+class KeepPlace extends Component<{
+  id: string; live: boolean; box: RefObject<HTMLElement>; following: () => boolean; onKept: () => void; children: ReactNode;
+}> {
+  getSnapshotBeforeUpdate(prev: Readonly<KeepPlace['props']>): Place | null {
+    const box = this.props.box.current;
+    if (!box || !prev.live || this.props.live || prev.id !== this.props.id) return null;
+    const view = box.getBoundingClientRect();
+    const all = reportBlocks(box);
+    const seen = all.filter((e) => {
+      const r = e.getBoundingClientRect();
+      return !!e.textContent && r.bottom > view.top && r.top < view.bottom;
+    });
+    // following: the line just written; reading further up: the block at the top of the view
+    const at = this.props.following() ? seen[seen.length - 1] : seen[0];
+    if (!at) return null;
+    const text = at.textContent!;
+    return { text, nth: all.filter((e) => e.textContent === text).indexOf(at), top: at.getBoundingClientRect().top };
+  }
+
+  componentDidUpdate(_p: unknown, _s: unknown, was: Place | null) {
+    const box = this.props.box.current;
+    if (!was || !box) return;
+    // `startsWith`: the last words may land in the same render
+    const same = reportBlocks(box).filter((e) => e.textContent!.startsWith(was.text));
+    const now = same[Math.min(was.nth, same.length - 1)];
+    if (!now) return;
+    box.scrollTop += now.getBoundingClientRect().top - was.top;
+    this.props.onKept();
+  }
+
+  render() { return this.props.children; }
+}
+
 /** The question being typed, kept while the panel is closed: Escape is one key away from half a page. */
 let draft = '';
 
@@ -2367,6 +2417,12 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
     follow(el.scrollHeight - top - el.clientHeight < 48);
   }, [follow]);
 
+  const isFollowing = useCallback(() => atBottomRef.current, []);
+  const keptPlace = useCallback(() => {
+    if (bodyRef.current) lastTopRef.current = bodyRef.current.scrollTop;
+    follow(false);           // or the pin below would undo it
+  }, [follow]);
+
   const jumpToLatest = useCallback(() => {
     const el = bodyRef.current;
     if (el) { el.scrollTop = el.scrollHeight; lastTopRef.current = el.scrollTop; }
@@ -2505,9 +2561,11 @@ export function AiPanel({ target, onClose }: { target: AiTarget; onClose: () => 
                 <Turn key={t.id} run={t} entries={t.transcript} live={false} latest={false}
                       undoing={undoingId === t.id} onUndo={undoRun} onRetry={retry} onContinue={continueRun} />
               ))}
-              <Turn run={run} entries={entries} live={live} undoing={undoingId === run.id}
-                    onUndo={undoRun} onRetry={retry} onContinue={continueRun}
-                    onStreamPaint={pinToBottom} />
+              <KeepPlace id={run.id} live={live} box={bodyRef} following={isFollowing} onKept={keptPlace}>
+                <Turn run={run} entries={entries} live={live} undoing={undoingId === run.id}
+                      onUndo={undoRun} onRetry={retry} onContinue={continueRun}
+                      onStreamPaint={pinToBottom} />
+              </KeepPlace>
             </>
           )}
 
