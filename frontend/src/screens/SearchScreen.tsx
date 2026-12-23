@@ -261,7 +261,7 @@ const FieldsRail = memo(function FieldsRail({ params, query, onAppend, onRemove,
         ))}
       </div>
       {facets.data?.sampled && (
-        <div className="fields-rail__note">Counts are over the first {fmtInt(facets.data.scanned)} of {fmtInt(facets.data.events)} matches.</div>
+        <div className="fields-rail__note">Counts are over the newest {fmtInt(facets.data.scanned)} of {fmtInt(facets.data.events)}{facets.data.eventsExact ? '' : '+'} matches.</div>
       )}
     </aside>
   );
@@ -293,10 +293,10 @@ function FieldRow({ facet, open, onToggle, query, onAppend, onRemove, onShowAll 
               // by position: values are cut at 200 characters, so two long ones can read the same
               <div key={i} className={cx('field-val', on && 'on', off && 'off')}
                 style={{ ['--val-pct' as string]: `${pct}%`, ['--val-on' as string]: on ? 1 : 0 }}
-                title={`${tv.value} — ${fmtInt(tv.count)} of ${fmtInt(facet.count)} (${pct}%)`}>
+                title={`${tv.value} — ${facet.exact ? '' : 'at least '}${fmtInt(tv.count)} of ${fmtInt(facet.count)}${facet.exact ? ` (${pct}%)` : ''}`}>
                 <button className="field-val__btn" onClick={() => (on ? onRemove(term) : onAppend(term))} title={on ? `Remove ${term} from the query` : `Add ${term} to the query`} aria-pressed={on}>
                   <span className="field-val__text">{tv.value}</span>
-                  <span className="field-val__count">{fmtInt(tv.count)}</span>
+                  <span className="field-val__count">{fmtInt(tv.count)}{facet.exact ? '' : '+'}</span>
                 </button>
                 {/* Same two questions as a result cell: only these, or everything but these. Clicking the
                     value includes it; the − excludes it without having to type NOT by hand. */}

@@ -15,7 +15,7 @@ from typing import Optional
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
 
-from .. import config, lineindex
+from .. import config, facets, lineindex
 from ..models import Event, EventDetail
 from ..normalize import parse_ts
 from .. import search as search_engine
@@ -24,8 +24,7 @@ from .sources import _is_binary_name
 
 router = APIRouter(prefix="/events", tags=["events"])
 
-# /events/fields walks at most this many matching events — enough for a faithful facet picture, bounded so a
-# 1M-event case never turns the sidebar refresh into a multi-second scan.
+# Without an index, /events/fields reads at most this many matching events, the newest ones.
 _FIELDS_SCAN_CAP = 20_000
 # Fixed event columns that are offered as facets alongside the parser-specific Event.fields keys.
 _FIXED_COLUMNS = ("host", "user", "source", "file", "sev")
@@ -313,7 +312,8 @@ def list_fields(q: str = "", sources: str = "", sev: str = "", from_: Optional[s
 
     For every field name (Event.fields keys plus the fixed columns host/user/source/file/sev): how many
     matching events carry it, a few sample values and the most common values. Sorted by count desc.
-    Only the first _FIELDS_SCAN_CAP matching events (newest first) are walked; `sampled` says so.
+    With the search index it is over every match (`app/facets.py`); a field that is not `exact` has values
+    at least as common as stated. Without one only the newest _FIELDS_SCAN_CAP are read: `sampled`.
 
     `values` is how many values per field come back (8 by default). The rail asks for more when the
     analyst opens a field that has more — on a workspace with hundreds of sources, a `source` facet
@@ -322,31 +322,35 @@ def list_fields(q: str = "", sources: str = "", sev: str = "", from_: Optional[s
     """
     values = max(1, min(500, int(values or 8)))
     events, ts, version, lo, hi, src_set, sev_set = _search_filters(sources, sev, from_, to, scope)
-    res = search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, _FIELDS_SCAN_CAP,
-                               desc=True, whole_pool=scope != "case")
-    rows: list[Event] = res["rows"]
+    idx = search_engine.index_ready(events, ts, version) if scope != "case" else None
+    res = search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, 0 if idx else _FIELDS_SCAN_CAP,
+                               desc=True, whole_pool=scope != "case", positions=idx is not None)
     total_events: int = res["total"]
-
-    counts, value_counts, samples = _facets(rows)
-
-    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    fields = []
-    for name, cnt in ordered[:limit]:
-        vc = value_counts.get(name, {})
-        top = _top_values(vc, values)
-        fields.append({
-            "name": name,
-            "count": cnt,
-            "sample": [v[:200] for v in samples.get(name, [])],
-            "topValues": [{"value": v[:200], "count": c} for v, c in top],
-            "distinct": len(vc),
-        })
+    if idx is not None:
+        scanned = int(res["positions"].shape[0])
+        got, n_fields = facets.count(events, res["positions"], idx, limit)
+        found = [(f.name, f.count, f.values, f.sample(), f.exact) for f in got]
+    else:
+        scanned = len(res["rows"])
+        counts, value_counts, samples = _facets(res["rows"])
+        n_fields = len(counts)
+        found = [(name, n, value_counts.get(name, {}), samples.get(name, []), scanned == total_events)
+                 for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
+    fields = [{
+        "name": name,
+        "count": n,
+        "sample": [v[:200] for v in sample],
+        "topValues": [{"value": v[:200], "count": c} for v, c in _top_values(vc, values)],
+        "distinct": len(vc),
+        "exact": exact,
+    } for name, n, vc, sample, exact in found]
     return {
         "fields": fields,
-        "total": len(ordered),
+        "total": n_fields,
         "events": total_events,
-        "scanned": len(rows),
-        "sampled": total_events > len(rows),
+        "eventsExact": bool(res["totalExact"]),
+        "scanned": scanned,
+        "sampled": total_events > scanned or not res["totalExact"],
         "engine": res["engine"],
         "tookMs": res["tookMs"],
     }

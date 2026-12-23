@@ -2066,8 +2066,8 @@ def _list_fields(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             **({"scanned": res["scanned"],
                 "sampledNote": f"field counts and values are from the newest {res['scanned']:,} of those events; "
                                "aggregate_events counts one field over all of them"} if res["sampled"] else {}),
-            "fields": [{"name": f["name"], "count": f["count"],
-                        "topValues": f["topValues"][:6]} for f in res["fields"]]}
+            "fields": [{"name": f["name"], "count": f["count"], "topValues": f["topValues"][:6],
+                        **({} if f["exact"] else {"valuesAtLeast": True})} for f in res["fields"]]}
 
 
 @tool("build_graph",
@@ -3448,8 +3448,8 @@ def _why_connected(a: str, b: str, p: dict[str, Any], sampled: int) -> str:
       "parser, state, exact event count and time range, which parsed fields its events carry and the "
       "commonest values of each, the severity mix, the detection rules that fired inside it, an "
       "activity histogram and a few sample lines to read. Use it before querying a file you have not "
-      "read: guessing field names costs more steps than asking. Field facets are taken from a bounded "
-      "scan and `fieldsSampled` says how many events it covered; every COUNT is exact.",
+      "read: guessing field names costs more steps than asking. Every COUNT is exact, except the value "
+      "counts of a field marked `valuesAtLeast`, and of all fields when `fieldsSampled` is true.",
       {"sourceId": {"type": "string", "description": "the source id from list_sources / workspace_overview"},
        "fields": {"type": "integer", "description": "fields to return, 1-40 (default 18)"},
        "samples": {"type": "integer", "description": "sample log lines to return, 0-10 (default 4)"}},
@@ -3483,8 +3483,8 @@ def _source_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                    "range": list(src.range) if src.range else None,
                    **({"error": _s(getattr(src, "error", ""), 300)} if getattr(src, "error", "") else {})},
         "matched": res["total"],
-        "fields": [{"name": f["name"], "count": f["count"], "topValues": f["topValues"][:6]}
-                   for f in facets["fields"]],
+        "fields": [{"name": f["name"], "count": f["count"], "topValues": f["topValues"][:6],
+                    **({} if f["exact"] else {"valuesAtLeast": True})} for f in facets["fields"]],
         "fieldsSampled": facets["sampled"],
         "severity": {v: n for v, n in sevs},
         "hosts": [{"value": v, "count": n} for v, n in hosts], "distinctHosts": nhost,

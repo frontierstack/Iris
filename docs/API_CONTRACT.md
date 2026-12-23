@@ -1181,14 +1181,15 @@ interface EventsHistogram {
 - `GET /api/events/fields?q=&sources=&sev=&from=&to=&scope=&limit=40` → `FieldFacetsResponse`. Takes the SAME filters as
   `GET /api/events` (identical parsing, shared helper in routers/events.py) so the Search fields sidebar always describes the
   current result set. Field names = every `Event.fields` key plus the fixed columns `host`, `user`, `source`, `file`, `sev`
-  (a parser field named like a fixed column folds into it). Sorted by `count` desc, then name. Only the first 20 000 matching
-  events (newest first) are walked — `sampled:true` says the counts are over that prefix. `limit` ≤ 500.
+  (a parser field named like a fixed column folds into it). Sorted by `count` desc, then name. Counts are over
+  every match, from the search index; without one, over the newest 20 000 (`sampled:true`). `limit` ≤ 500.
 ```ts
 interface FieldFacetValue { value:string; count:number }
 interface FieldFacet { name:string; count:number /*events carrying it*/; sample:string[] /*≤ 5 distinct, first-seen order*/;
-  topValues:FieldFacetValue[] /*≤ 8, most common first*/; distinct:number /*distinct values seen*/ }
+  topValues:FieldFacetValue[] /*≤ 8, most common first*/; distinct:number /*distinct values seen*/;
+  exact:boolean /*false: value counts and `distinct` are "at least"; `count` is exact unless `sampled`*/ }
 interface FieldFacetsResponse { fields:FieldFacet[]; total:number /*distinct field names before limit*/; events:number /*matching events*/;
-  scanned:number /*events walked, ≤ 20000*/; sampled:boolean; engine:'cuda'|'vector'|'cpu'; tookMs:number }
+  eventsExact:boolean /*false: at least that many*/; scanned:number /*matches counted*/; sampled:boolean; engine:'cuda'|'vector'|'cpu'; tookMs:number }
 ```
 - UI: Search has a collapsible fields rail (persisted in localStorage `iris.search.fields`, `'1'|'0'`). Clicking a value appends a
   `field:value` term built by `dslTerm()` in SearchScreen.tsx: a value with whitespace / quotes / parens becomes `field:"…"`

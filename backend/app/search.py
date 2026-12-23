@@ -67,7 +67,7 @@ _CONFIRM_FREE = 50_000
 # How many events the pool may have grown by before the index is refreshed rather than kept: a search
 # walks those itself, at ~2 us an event. See `note_append`.
 _TAIL_MAX = 50_000
-# `positions=True` returns every matching position; past this many the answer says it is partial.
+# How many matches a walk over the events collects for `positions=True` before the answer is partial.
 _POSITIONS_CAP = 400_000
 # A segment with more changed rows than this is packed again instead of carrying them on the side.
 _PATCH_MAX_SHARE = 0.05
@@ -1241,9 +1241,10 @@ def search(events: Sequence[Event], ts: np.ndarray, version: int, q: str, lo: in
     `events` is ascending by timestamp, so newest-first is the same walk backwards. `total` is exact
     unless `totalExact` is False, when at least that many match.
 
-    `positions=True` additionally returns `positions` (ascending pool positions of every match, at most
-    `_POSITIONS_CAP`), `sevCodes` (`_SEV_CODE` per position) and `positionsExact`, so an aggregate over
-    the whole match set cannot disagree with the list about what matches.
+    `positions=True` additionally returns `positions` (ascending pool positions of every match),
+    `sevCodes` (`_SEV_CODE` per position) and `positionsExact`, so an aggregate over the whole match set
+    cannot disagree with the list about what matches. Events are checked one by one for it only up to
+    `_POSITIONS_CAP` matches; what the index knows by itself is never cut.
 
     `whole_pool=False`: `events` is a SUBSET (a case set). It is answered by walking it - warming an
     index from it would replace the pool's.
@@ -1323,9 +1324,9 @@ def search(events: Sequence[Event], ts: np.ndarray, version: int, q: str, lo: in
                   # the answer to "it says ready, so why did this query scan?"
                   "used": hits is not None}}
     if positions:
-        out["positions"] = found[:_POSITIONS_CAP]
-        out["sevCodes"] = _sev_codes_for(events, out["positions"], idx)
-        out["positionsExact"] = exact_total and int(found.shape[0]) <= _POSITIONS_CAP
+        out["positions"] = found
+        out["sevCodes"] = _sev_codes_for(events, found, idx)
+        out["positionsExact"] = exact_total
     return out
 
 
