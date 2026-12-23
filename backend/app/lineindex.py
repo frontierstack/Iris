@@ -20,7 +20,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from itertools import accumulate
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from .parsers import archives
 
@@ -29,6 +29,7 @@ MARK_EVERY = 16 << 20       # decompressed bytes between saved decompressors (ab
 MAX_MARKS = 256             # past it every other one is dropped and the distance doubles
 MATCH_EVERY = 256           # matches between resume points of a find
 KEEP_BYTES = 4 << 20        # matching lines kept as text per find; past it a page is re-read
+NEAR = 500                  # lines read either side of where an event should be, before the whole file
 MAX_FILES = 6               # files with an index in memory
 MAX_FINDS = 3               # finds remembered per file
 BOM = b"\xef\xbb\xbf"
@@ -264,11 +265,10 @@ def _blocks(src, offset: int, record: bool = False) -> Iterator[tuple[int, bytes
         yield offset, held
 
 
-def _whole_lines(src, offset: int, record: bool = False) -> Iterator[tuple[int, bytes]]:
-    """The same, cut only after a line end (the last one may have none)."""
+def _whole_lines(blocks: Iterable[tuple[int, bytes]], start: int) -> Iterator[tuple[int, bytes]]:
+    """The same blocks, cut only after a line end (the last one may have none)."""
     held: list[bytes] = []
-    start = offset
-    for _, block in _blocks(src, offset, record):
+    for _, block in blocks:
         cut = max(block.rfind(b"\n"), block.rfind(b"\r")) + 1
         if not cut:
             held.append(block)
@@ -297,16 +297,25 @@ def _body(line: bytes) -> bytes:
 class LineIndex:
     """`total` lines, and any run of them without reading what comes before."""
 
-    def __init__(self, src) -> None:
+    def __init__(self, src, read: bool = True) -> None:
         self.src = src
         self.starts, self.before = array("q"), array("q")
         self.base = 3 if first_bytes(src, 3) == BOM else 0
+        self.total = 0
+        if read:
+            for _ in self.reading():
+                pass
+
+    def reading(self) -> Iterator[tuple[int, bytes]]:
+        """The file's blocks, indexed as they pass, so that a first find reads the file once and not twice.
+        `read=False` leaves this to the caller, who must run it to the end."""
         ends, last = 0, b"\n"
-        for off, block in _blocks(src, self.base, record=True):
+        for off, block in _blocks(self.src, self.base, record=True):
             self.starts.append(off)
             self.before.append(ends)
             ends += _ends(block)
             last = block[-1:]
+            yield off, block
         self.total = ends + (last not in b"\r\n")
 
     def page(self, first: int, count: int, clip: int) -> list[tuple[int, bytes]]:
@@ -348,16 +357,42 @@ class LineIndex:
         return out
 
 
+def line_of(index: LineIndex, raw: str, near: int) -> tuple[Optional[int], bool]:
+    """(the line holding `raw`, from 1, whether `raw` is all of it). `near` is the line it should be on,
+    from 0: the same text is often in a log many times, and the copy closest to it is the one meant."""
+    needle = raw[:400]
+    if "\n" in needle or "\r" in needle:
+        return None, False
+    size = len(raw.encode("utf-8", "replace")) + 64
+    same = [n for n, body in index.page(max(0, near - NEAR), 2 * NEAR, size)
+            if body.decode("utf-8", "replace").strip() == raw]
+    if same:
+        return min(same, key=lambda n: abs(n - 1 - near)), True
+    probe = max(needle.split("\ufffd"), key=len).encode("utf-8", "replace")     # the part the file has as it is
+    line, loose = 0, None
+    for _, block in _whole_lines(_blocks(index.src, index.base), index.base):
+        if probe in block:
+            for i, part in enumerate(block.splitlines(True), line + 1):
+                if probe in part:
+                    text = part.decode("utf-8", "replace")
+                    if text.strip() == raw:
+                        return i, True
+                    if loose is None and needle in text:
+                        loose = i
+        line += _ends(block)
+    return loose, False
+
+
 class Find:
     """The lines holding `needle`, case-insensitively, with their exact number."""
 
-    def __init__(self, index: LineIndex, needle: str, clip: int) -> None:
+    def __init__(self, index: LineIndex, needle: str, clip: int, blocks: Optional[Iterable] = None) -> None:
         self.index, self.needle, self.clip = index, needle.lower(), clip
         self.total = 0
         self.kept: list[tuple[int, bytes]] = []
         self.marks: list[tuple[int, int]] = []      # (line, offset) of every MATCH_EVERY-th match
         room = KEEP_BYTES
-        for start, line, lines, hits in self._scan(0, index.base):
+        for start, line, lines, hits in self._scan(0, index.base, blocks):
             due = range(-self.total % MATCH_EVERY, len(hits), MATCH_EVERY)
             if due:
                 at = list(accumulate(map(len, lines), initial=start))
@@ -368,13 +403,14 @@ class Find:
                 room -= sum(len(t) + 120 for _, t in got)
             self.total += len(hits)
 
-    def _scan(self, line: int, offset: int) -> Iterator[tuple[int, int, list[bytes], list[int]]]:
+    def _scan(self, line: int, offset: int,
+              blocks: Optional[Iterable] = None) -> Iterator[tuple[int, int, list[bytes], list[int]]]:
         """(offset, first line, lines, which of them match) for each block with a match."""
         needle = self.needle
         if "\n" in needle or "\r" in needle:
             return
         raw = needle.encode("utf-8", "replace")
-        for start, block in _whole_lines(self.index.src, offset):
+        for start, block in _whole_lines(blocks or _blocks(self.index.src, offset), offset):
             # On bytes, lower() folds A-Z only. That is the whole story for an ASCII needle, except for
             # the two characters whose lower case is an ASCII letter: the Kelvin sign and dotted I.
             if needle.isascii() and not (("k" in needle and b"\xe2\x84\xaa" in block)
@@ -410,7 +446,7 @@ class Find:
 
 # ------------------------------------------------------------------ what is kept between requests
 class Log:
-    """One file of the viewer. The first page reads all of it once, a new find once more."""
+    """One file of the viewer. The first page or find reads all of it once, a new find once more."""
 
     def __init__(self, path: Path, member: str) -> None:
         self.path, self.member = path, member
@@ -432,11 +468,13 @@ class Log:
         """(lines in the file, lines matching `needle`, the page), each line cut to `clip` bytes."""
         self.head()
         with self.lock:
-            if self._index is None:
-                self._index = LineIndex(self._src)
             index, find = self._index, None
+            if index is None and needle and not ("\n" in needle or "\r" in needle):
+                index = LineIndex(self._src, read=False)
+                find = self._finds[needle] = Find(index, needle, clip, index.reading())
+            index = self._index = index or LineIndex(self._src)
             if needle:
-                find = self._finds.get(needle)
+                find = find or self._finds.get(needle)
                 if find is None:
                     find = self._finds[needle] = Find(index, needle, clip)
                 self._finds.move_to_end(needle)
@@ -445,6 +483,17 @@ class Log:
         if find is None:
             return index.total, index.total, index.page(first, count, clip)
         return index.total, find.total, find.page(first, count)
+
+    def locate(self, raw: str, near: int, around: int, clip: int) -> tuple[int, Optional[int], bool, list[tuple[int, bytes]]]:
+        """(lines in the file, the line of `raw`, whether that is the whole line, the lines `around` it)."""
+        self.head()
+        with self.lock:
+            index = self._index = self._index or LineIndex(self._src)
+        line, exact = line_of(index, raw, near)
+        if line is None:
+            return index.total, None, False, []
+        first = max(0, line - 1 - around)
+        return index.total, line, exact, index.page(first, line + around - first, clip)
 
 
 _logs: "OrderedDict[tuple, Log]" = OrderedDict()

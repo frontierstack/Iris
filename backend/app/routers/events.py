@@ -2,23 +2,25 @@
 from __future__ import annotations
 
 import heapq
-import io
-from collections import Counter, deque
+import tarfile
+import zipfile
+import zlib
+from collections import Counter
 # `datetime.UTC` is 3.11+; the CUDA runtime image is Python 3.10, so the whole app failed to
 # import on it. `timezone.utc` is what every other module here uses and works on both.
 from datetime import datetime, timezone
 from itertools import chain, islice, repeat
-from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
 
-from .. import config
+from .. import config, lineindex
 from ..models import Event, EventDetail
 from ..normalize import parse_ts
 from .. import search as search_engine
 from ..store import STORE, _iso_to_epoch as _epoch
+from .sources import _is_binary_name
 
 router = APIRouter(prefix="/events", tags=["events"])
 
@@ -350,39 +352,6 @@ def list_fields(q: str = "", sources: str = "", sev: str = "", from_: Optional[s
     }
 
 
-# Reading to the end just to report "line 42 of N" is not worth minutes on a multi-gigabyte log, so
-# above this the count is dropped (the field is nullable and the UI already renders it that way).
-_COUNT_LINES_MAX = 64 << 20
-
-
-@dataclass
-class _Excerpt:
-    """One matched line plus the lines either side, collected while streaming past it."""
-
-    line: int
-    text: str
-    before: list[tuple[int, str]]
-    want: int
-    after: list[tuple[int, str]] = field(default_factory=list)
-
-    def __init__(self, line: int, text: str, before: "deque[tuple[int, str]]", want: int) -> None:
-        self.line, self.text, self.want = line, text, want
-        self.before = list(before)
-        self.after = []
-
-    @property
-    def done(self) -> bool:
-        return len(self.after) >= self.want
-
-    def feed(self, n: int, text: str) -> None:
-        if n > self.line and not self.done:
-            self.after.append((n, text))
-
-    def context(self) -> list[dict]:
-        rows = [*self.before, (self.line, self.text), *self.after]
-        return [{"n": n, "text": t[:1000], "current": n == self.line} for n, t in rows]
-
-
 @router.get("/{eid}/location")
 def event_location(eid: str, context: int = Query(3, ge=0, le=20)) -> dict:
     """Where in its original log file this event came from.
@@ -403,63 +372,23 @@ def event_location(eid: str, context: int = Query(3, ge=0, le=20)) -> dict:
         return {"file": e.file, "line": None, "totalLines": None, "exact": False,
                 "reason": "this event has no raw line to locate", "context": []}
 
-    # STREAMED, one line at a time. This used to be `fh.read().splitlines()`: on a 1.1 GB log that is
-    # the whole file as one string PLUS ten million string objects, seconds of work and gigabytes of
-    # allocation, on the request that renders a single event — which is most of why the event detail
-    # page was slow. Nothing here needs the whole file: it needs one line and a few either side.
-    needle = raw[:400]
-    before: deque[tuple[int, str]] = deque(maxlen=context)
-    exact_hit: Optional[_Excerpt] = None
-    loose_hit: Optional[_Excerpt] = None
-    total = 0
-    # A source recorded with a MEMBER is not the file at `path`: it is one entry of an archive, or a text
-    # file transcoded at ingest (UTF-16, Windows-1252 — parsers/textcodec). Reading `path` itself
-    # compared the event against the container's bytes or the untranscoded ones, and found nothing.
-    # `source_bytes` hands back what the parser read; a member is bounded, so reading it whole is fine.
-    # utf-8-sig for the plain file too: its byte-order mark was never part of line 1's raw text.
-    member = STORE.source_member.get(e.sourceId, "")
+    member = STORE.source_member.get(e.sourceId, "")     # an archive entry, or a log read through a codec
     try:
-        opened = (io.StringIO(STORE.source_bytes(e.sourceId).decode("utf-8-sig", "replace")) if member
-                  else open(path, "r", encoding="utf-8-sig", errors="replace"))
-        with opened as fh:
-            for n, text in enumerate(fh, 1):
-                total = n
-                line = text.rstrip("\r\n")
-                for hit in (exact_hit, loose_hit):      # still filling the lines AFTER a match
-                    if hit is not None:
-                        hit.feed(n, line)
-                if exact_hit is None:
-                    if line.strip() == raw:
-                        exact_hit = _Excerpt(n, line, before, context)
-                    elif loose_hit is None and needle and needle in line:
-                        # the parser may have rewritten the line slightly; keep the first containment
-                        # match as a fallback, but keep looking for an exact one (the old two-pass
-                        # behaviour, in a single pass over the file)
-                        loose_hit = _Excerpt(n, line, before, context)
-                before.append((n, line))
-                if exact_hit is not None and exact_hit.done and total >= exact_hit.line + context:
-                    if path.stat().st_size > _COUNT_LINES_MAX:
-                        total = 0        # counting to the end of a huge file is not worth the wait
-                        break
-    except OSError as exc:
+        total, line, exact, rows = 0, None, False, []
+        if not _is_binary_name(path, e.file, member):
+            total, line, exact, rows = lineindex.log_for(path, member).locate(raw, STORE.record_number(e), context, 4000)
+    except (OSError, KeyError, ValueError, EOFError, zlib.error, zipfile.BadZipFile, tarfile.TarError) as exc:
+        why = config.safe_os_error(exc) if isinstance(exc, OSError) else exc
         return {"file": e.file, "line": None, "totalLines": None, "exact": False,
-                "reason": f"could not read the file ({config.safe_os_error(exc)})", "context": []}
-    except (KeyError, ValueError) as exc:          # a member that is no longer in its container
-        return {"file": e.file, "line": None, "totalLines": None, "exact": False,
-                "reason": f"could not read the file ({exc})", "context": []}
-
-    hit = exact_hit or loose_hit
-    if hit is None:
-        return {"file": e.file, "line": None, "totalLines": total or None, "exact": False,
-                "reason": "this format does not map one event to one line (JSON array, EVTX, binary dump)",
-                "context": []}
+                "reason": f"could not read the file ({why})", "context": []}
     return {
         "file": e.file,
-        "line": hit.line,
+        "line": line,
         "totalLines": total or None,
-        "exact": exact_hit is not None,
-        "reason": None if exact_hit is not None else "matched on a prefix — the parser rewrote the line slightly",
-        "context": hit.context(),
+        "exact": exact,
+        "reason": ("this format does not map one event to one line (JSON array, EVTX, binary dump)" if line is None
+                   else None if exact else "matched on a prefix — the parser rewrote the line slightly"),
+        "context": [{"n": n, "text": t.decode("utf-8", "replace")[:1000], "current": n == line} for n, t in rows],
     }
 
 

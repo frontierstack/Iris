@@ -2568,6 +2568,14 @@ class Store:
                 src.state, src.error = "ERROR", msg  # type: ignore[assignment]
         self.bump()
 
+    def record_number(self, e: Event) -> int:
+        """Which record of its file this event was read from, counting from 0, as its id says it."""
+        prefix = self.source_prefix.get(e.sourceId, "") or "e"
+        try:
+            return max(0, int(e.id[len(prefix):], 16) - self.source_id_base.get(e.sourceId, 0) - 1)
+        except ValueError:
+            return 0
+
     def _raw_ids_in_record_order(self, sid: str) -> list[str]:
         """This source's phase-1 event ids, in the order its RECORDS were read.
 
