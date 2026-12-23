@@ -516,6 +516,13 @@ def _read_one(fh, want: str) -> Optional[bytes]:
                 if safe_member_name(info.filename) == want:
                     return zf.read(info)
         return None
+    if head.startswith(SEVENZ_MAGIC):
+        import py7zr        # it was expanded once, so the package is here
+        with py7zr.SevenZipFile(fh) as archive:
+            for inner, _size in _sevenz_entries(archive):
+                if safe_member_name(inner) == want:
+                    return _sevenz_read(archive, [inner]).get(inner)
+        return None
     if head.startswith((GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, ZSTD_MAGIC)):
         try:
             if head.startswith(ZSTD_MAGIC):
