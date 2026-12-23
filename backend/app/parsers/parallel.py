@@ -242,19 +242,28 @@ def normalize_batch(parsed: list[ParsedEvent], sid: str, filename: str, family: 
         t = parsed[i].ts
         if t is not None:
             last = t
+        elif getattr(parsed[i], "undated", False):
+            continue                # it has no time and says so: it does not take its neighbour's
         times[i] = last
+    first_ts = next((t for t in times if t is not None), None)
+    last_ts = last
     lead_blank = 0
-    while lead_blank < n and times[lead_blank] is None:
+    while lead_blank < n and times[lead_blank] is None and not getattr(parsed[lead_blank], "undated", False):
         lead_blank += 1
-    first_ts = times[lead_blank] if lead_blank < n else None
-    last_ts = times[n - 1] if n else None
+    for i in range(lead_blank, n):              # `merge_batches` fills a run at the start, not past such a record
+        if times[i] is not None:
+            break
+        if not getattr(parsed[i], "undated", False):
+            times[i] = first_ts
     # Skew estimate: the largest backward jump. The leading blank run is skipped because every one of
     # those records ends up at the same filled value, which is also times[lead_blank] — no jump there.
     max_back = 0.0
     prev: Optional[datetime] = None
     for i in range(lead_blank, n):
         t = times[i]
-        if prev is not None and t is not None and t < prev:
+        if t is None:
+            continue
+        if prev is not None and t < prev:
             back = (prev - t).total_seconds()
             if back > max_back:
                 max_back = back
