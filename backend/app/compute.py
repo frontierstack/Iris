@@ -65,9 +65,9 @@ def _probe_cupy() -> tuple[bool, Optional[str], Any, Optional[str]]:
         m = cupy.zeros((4, 4), dtype=cupy.float32)
         m[cupy.asarray([0, 1]), cupy.asarray([1, 2])] = 1.0
         (m.T @ m).sum()
-        # The kernels the accelerated paths added: bincount (search.byte_histogram), the shift/mask
+        # The kernels the accelerated paths added: bincount, the shift/mask
         # expansion and the float32 GEMM (correlate.cooccurrence), searchsorted + flatnonzero
-        # (search._Engine.contains). Compiling these here costs milliseconds on a 16-element array and
+        # (the search scan). Compiling these here costs milliseconds on a 16-element array and
         # keeps ~3 s of first-use NVRTC compilation out of the first index build.
         cupy.bincount(cupy.arange(16, dtype=cupy.int32), minlength=256)
         bits = (cupy.arange(16, dtype=cupy.uint64)[:, None] >> cupy.arange(4, dtype=cupy.uint64)) & cupy.uint64(1)

@@ -81,6 +81,11 @@ EMPTY_FIELDS: dict[str, str] = _FrozenDict()
 EMPTY_LIST: list = _FrozenList()
 
 
+def on_content_write(event: "Event") -> None:
+    """Called when an event's text changes after it was made (a detection pass writes burst counts and
+    messages). `search` replaces it, to pack those rows again instead of their whole source."""
+
+
 class Event:
     """One normalized log record, as held in the workspace pool. See the note above before changing it."""
 
@@ -134,20 +139,27 @@ class Event:
 
     @msg.setter
     def msg(self, value: str) -> None:
-        self._msg = None if value == self.raw[:_MSG_DERIVE_LEN] else value
+        own = None if value == self.raw[:_MSG_DERIVE_LEN] else value
+        if own != self._msg:
+            self._msg = own
+            on_content_write(self)
 
     # ------------------------------------------------- copy-on-write writers
     def set_field(self, key: str, value: str) -> None:
         f = self.fields
         if type(f) is _FrozenDict:
             f = self.fields = {}
-        f[key] = value
+        if key not in f or f[key] != value:
+            f[key] = value
+            on_content_write(self)
 
     def set_field_default(self, key: str, value: str) -> None:
         f = self.fields
         if type(f) is _FrozenDict:
             f = self.fields = {}
-        f.setdefault(key, value)
+        if key not in f:
+            f[key] = value
+            on_content_write(self)
 
     def add_detection(self, det: "Detection") -> None:
         d = self.detections

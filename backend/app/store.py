@@ -860,17 +860,18 @@ class Store:
             return
         try:
             from . import search as _search  # local import to avoid a cycle
-            # A merge that only APPENDED leaves the indexed positions untouched, so the packed
-            # buffer still describes them and a query can walk the short tail itself. Everything
-            # else - a reorder, a delete, a phase-2 swap, a re-stamped detection - leaves the hint
-            # unset and lands on invalidate(), exactly as before.
+            # A merge that only APPENDED leaves the indexed positions untouched, so the index still
+            # describes them and a query walks the short tail itself. Everything else - a reorder, a
+            # delete, a phase-2 swap, a re-stamped detection - leaves the hint unset and retires the
+            # index; the warm below then packs only the sources whose events are not the same.
             hint, self._append_hint = self._append_hint, None
+            n = len(self.events)
             if pool_unchanged_since is not None:
-                if not _search.note_unchanged(pool_unchanged_since, self.version, len(self.events)):
-                    _search.invalidate()
-            elif hint is None or not _search.note_append(self.version - 1, self.version,
-                                                         hint, len(self.events)):
-                _search.invalidate()
+                kept = _search.note_unchanged(pool_unchanged_since, self.version, n)
+            else:
+                kept = hint is not None and _search.note_append(self.version - 1, self.version, hint, n)
+            if not kept:
+                _search.retire(n)
             self.warm_search_async()
         except Exception:
             pass
