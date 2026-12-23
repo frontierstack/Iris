@@ -185,6 +185,7 @@ def build(records: list[dict[str, Any]], *, max_chars: int = MAX_BRIEF_CHARS,
         _ids_from(rec, ids)
         writes.extend(_writes_of(rec))
 
+    ids = eventids.real(ids)
     if ids:
         parts.append("\nVERIFIED EVENT IDS already seen in this conversation (real, cite verbatim):\n" +
                      ", ".join(ids))

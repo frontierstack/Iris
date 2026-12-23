@@ -26,6 +26,18 @@ BACKTICKED = re.compile(rf"`({EVENT_ID})`")
 BARE = re.compile(rf"\b({EVENT_ID})\b")
 
 
+def real(ids: list[str]) -> list[str]:
+    """The ids that name an event in the pool: what may be listed to the model as verified.
+
+    A brief gathers ids from prose, arguments and refusals, so one the model made up is among them.
+    While the logs are still loading nothing can be checked, and every id is kept.
+    """
+    from ..store import STORE
+    if STORE.pool_loading or not STORE.events:
+        return ids
+    return [i for i in ids if STORE.event(i) is not None]
+
+
 def find(text: str, *, backticked_first: bool = True, cap: int = 200) -> list[str]:
     """Ids mentioned in `text`, in order, de-duplicated.
 

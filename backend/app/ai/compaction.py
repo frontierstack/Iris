@@ -208,6 +208,7 @@ def build_brief(middle: list[dict[str, Any]], actions: list[dict[str, Any]], obj
     if findings:
         joined = "\n".join(findings[-max_lines:])
         parts.append(H_FOUND + joined[-(max_chars // 2):])
+    ids = eventids.real(ids)
     if ids:
         parts.append(H_IDS + ", ".join(ids))
     # ...and the same for the WRITES, for the same reason: `Ledger.render` already lists what is on
