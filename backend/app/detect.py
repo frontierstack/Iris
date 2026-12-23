@@ -1745,27 +1745,28 @@ def parse_condition(field: str, op: str, value: str) -> tuple[str, str, str]:
     return f, o, parse_param(condition_param(o, f), v)
 
 
-def condition_values(e: Event, field: str) -> list[str]:
-    """Every string a condition's field can be compared against, using the search DSL's field vocabulary."""
+def condition_reader(field: str) -> Callable[[Event], list[str]]:
+    """Reads every string a condition's field can be compared against (the search DSL's field vocabulary)."""
     from .query import FIELD_ALIASES  # local import: query only depends on models, so no cycle at import time
 
     f = FIELD_ALIASES.get((field or "").strip().lower(), (field or "").strip())
     fl = f.lower()
     if fl in ("msg", "raw", "host", "user", "source", "file", "id", "ts", "sev"):
-        return [str(getattr(e, fl, "") or "")]
+        return lambda e: [str(getattr(e, fl, "") or "")]
     if fl in ("detection", "rule", "sigma"):
-        return [x for d in e.detections for x in (d.id, d.name)]
+        return lambda e: [x for d in e.detections for x in (d.id, d.name)]
     if fl in ("_entity", "entity", "entities"):
-        return list(e.entities)
+        return lambda e: list(e.entities)
     if fl == "_ip":
-        return list(e.entities) + [e.fields.get(k, "") for k in ("src_ip", "src", "dst", "sourceIPAddress", "IpAddress")]
-    val = e.fields.get(f)
-    if val is None:
-        for k, x in e.fields.items():
-            if k.lower() == fl:
-                val = x
-                break
-    return [val] if val is not None else []
+        return lambda e: list(e.entities) + [e.fields.get(k, "") for k in ("src_ip", "src", "dst", "sourceIPAddress", "IpAddress")]
+
+    def read(e: Event) -> list[str]:
+        fields = e.fields
+        val = fields.get(f)
+        if val is None:
+            val = next((x for k, x in fields.items() if k.lower() == fl), None)
+        return [val] if val is not None else []
+    return read
 
 
 def condition_pred(field: str, op: str, value: str) -> Callable[[Event], bool]:
@@ -1779,6 +1780,7 @@ def condition_pred(field: str, op: str, value: str) -> Callable[[Event], bool]:
     num: Optional[float] = None
     if op in ("gt", "lt"):
         num = float(v.replace(",", "").replace("_", ""))
+    read = condition_reader(field)
 
     def as_num(s: str) -> Optional[float]:
         try:
@@ -1787,7 +1789,7 @@ def condition_pred(field: str, op: str, value: str) -> Callable[[Event], bool]:
             return None
 
     def pred(e: Event) -> bool:
-        vals = [x for x in condition_values(e, field) if x != ""]
+        vals = [x for x in read(e) if x != ""]
         if not vals:
             # an absent field satisfies a negative condition, matching `NOT field:value` in the search DSL
             return op in _NEGATIVE_OPS

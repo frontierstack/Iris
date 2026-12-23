@@ -163,6 +163,22 @@ def alternatives(pattern: str, flags: int) -> tuple[Alternative, ...]:
         return (Alternative(re.compile(pattern, flags), None),)
 
 
+# Syntax the `regex` module reads differently from `re`, or that only it knows: fuzzy `{e<=1}`, POSIX
+# classes, recursion, its own group types and flags.
+_NOT_SHARED = re.compile(r"\(\?(?!:|=|!|<=|<!|P<\w+>|i\))|\{(?!\d+(?:,\d*)?\}|,\d+\})|\[:")
+
+
+def words_of(pattern: str) -> Optional[frozenset[str]]:
+    """One of these is in every text `pattern` matches, in either regex engine and any case. None: unknown."""
+    if _NOT_SHARED.search(re.sub(r"\\.", "", pattern, flags=re.S)):
+        return None
+    try:
+        needs = [a.need for a in alternatives(pattern, int(re.I))]
+    except (re.error, RecursionError, OverflowError):
+        return None
+    return None if None in needs else frozenset().union(*(n.words for n in needs))
+
+
 class LineScan:
     """One block of texts, searchable with any number of patterns."""
 
@@ -185,6 +201,18 @@ class LineScan:
                 pos = find(word, pos + 1)
             self._found[word] = out
         return out
+
+    def with_any(self, words: Iterable[str]) -> list[int]:
+        """The lines any of `words` (as `words_of` gives them) occurs in, whatever its case."""
+        find, starts = self._text.find, self._starts
+        lines: set[int] = set()
+        for word in words:
+            pos = find(word)
+            while pos >= 0:
+                line = bisect_right(starts, pos) - 1
+                lines.add(line)
+                pos = find(word, starts[line + 1])      # one is enough
+        return sorted(lines)
 
     def search(self, rx: "re.Pattern[str]") -> list[int]:
         """Exactly `[k for k, s in enumerate(lines) if rx.search(s)]`."""
