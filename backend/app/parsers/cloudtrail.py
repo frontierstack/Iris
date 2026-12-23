@@ -33,6 +33,7 @@ def _dict(v: object) -> dict[str, Any]:
 class CloudTrailParser(BaseParser):
     name = "AWS CloudTrail"
     family = "aws.cloudtrail"
+    chunkable = True
 
     @staticmethod
     def unfinished(lines: list[str]) -> int:

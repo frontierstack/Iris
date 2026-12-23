@@ -181,6 +181,7 @@ def unfinished(lines: list[str]) -> int:
 class JsonlParser(BaseParser):
     name = "JSON lines (inferred)"
     family = "app.jsonl"
+    chunkable = True
 
     @staticmethod
     def unfinished(lines: list[str]) -> int:

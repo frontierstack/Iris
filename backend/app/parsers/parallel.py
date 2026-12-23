@@ -400,15 +400,16 @@ def _head(buf: bytes, parser: BaseParser) -> Optional[tuple[list[str], bytes]]:
     trial = copy.deepcopy(parser)
     next(iter(trial.parse([l.rstrip("\r\n") for l in lines])), None)   # finds the delimiter and the header
     n = filled = 0
+    want = HEAD_LINES
     while n < len(lines):
-        while n < len(lines) and filled < HEAD_LINES:
+        while n < len(lines) and filled < want:
             filled += bool(lines[n].strip())
             n += 1
         head = "".join(lines[:n]).splitlines()
         head = head[:len(head) - trial.unfinished(head)]
         if sum(1 for l in head if l.strip()) >= HEAD_LINES // 2:
             return head, "".join(lines[len(head):]).encode() + buf[end:]
-        filled = 0
+        want *= 4
     return None
 
 
