@@ -430,6 +430,9 @@ start. Docker compose does **not** support inline comments in `.env` — keep co
 | `IRIS_AI_WORKER_STEPS` | 10 (cap 30) | Model turns ONE delegated worker agent may take. A worker answers one scoped question, so this is deliberately small; the lead's own budget is unaffected. |
 | `IRIS_AI_WORKER_SECONDS` | 300 (cap 900) | Wall clock one worker agent gets. It is also bounded by what is left of the `delegate_investigation` call's own budget, so it can never outlive the call waiting for it. |
 | `IRIS_AI_WORKER_READS` | 3 (cap 4) | How many of ONE worker's own tool calls run at the same time. |
+| `IRIS_AI_REPLY_MAX_SECONDS` | `600` | Longest one model reply may stream before Iris cuts it off. `0` = no limit. |
+| `IRIS_AI_WORKER_REPLY_SECONDS` | `120` | The same for one reply of a helper agent (at most 900). |
+| `IRIS_AI_WORKER_THINKING` | unset | `1` lets helper agents use the model's reasoning mode; off because it is slow. |
 
 ### MCP server
 | Variable | Default | What it does |
@@ -437,6 +440,7 @@ start. Docker compose does **not** support inline comments in `.env` — keep co
 | `IRIS_MCP_ENABLED` | off | Expose `/api/mcp` at all. |
 | `IRIS_MCP_ALLOW_WRITES` | off | Separate switch: a read cannot change a case, a write can. |
 | `IRIS_MCP_TOKEN` | — | **Required.** `Authorization: Bearer <token>`. Enabling the server without one makes it answer `503` to everything — see [Security](#security). |
+| `IRIS_URL` / `IRIS_MCP_TIMEOUT` | `http://127.0.0.1:8000` / `180` | For the stdio bridge (`mcp/iris-mcp-stdio.py`) only: where Iris is, and seconds to wait for one tool call. |
 
 ### Security
 | Variable | Default | What it does |
@@ -500,6 +504,8 @@ into `.wslconfig` from the machine's real hardware; `setup.ps1` prints both side
 |---|---|---|
 | `IRIS_POOL_MAX_MB` | **unset — unlimited** | Megabytes of **source log** the pool may load at startup. There is no cap by default: a file that was uploaded as evidence and is not in search is worse than a slow Iris, because nothing about a search tells you it was answered over part of the corpus. Set it (a shared box, a small VM) and anything over the cap stays in the library, listed by name, loadable one file at a time. Not a RAM figure — parsed events cost several times the source bytes. |
 | `IRIS_MEMORY_FLOOR_MB` | **1536, or 8 % of RAM if more** | Free memory below which reading a log into the pool STOPS, with the file named and the reason given, instead of reading on until the machine runs out (on Docker Desktop / WSL that is a crash, not an error). A file stopped this way, or one Iris died reading on two starts, is skipped at the next start and shown as *not loaded - memory* with **Load anyway**. `0` disables the check. |
+| `IRIS_ARCHIVE_MAX_DEPTH` | `8` | How deep archives inside archives are opened. |
+| `IRIS_ARCHIVE_MAX_ENTRIES` / `IRIS_ARCHIVE_MAX_TOTAL_MB` / `IRIS_ARCHIVE_MAX_MEMBER_MB` | `0` (no limit) | Most files, most unpacked MB in all, and most unpacked MB for one file when an archive is opened. |
 | `IRIS_AUTO_ENRICH` | `0` (off) | Seeds `settings.ingest.autoEnrich` on first run. `0` = a log lands as raw searchable lines and phase 2 (timestamps, fields, entities, detections) never starts on its own — see *Two-phase ingest* below. Like every `IRIS_*` variable it only seeds settings the first time; after that Settings wins. |
 | `IRIS_PARSE_WORKERS` | **derived** (see *Automatic sizing*) | Parallel parse workers for files over `IRIS_PARSE_MIN_MB`. `1` disables parallel parsing. |
 | `IRIS_ENRICH_WORKERS` | **derived**, at most half the parse count | Lanes that interpret SMALL sources in parallel during phase 2. `1` = one at a time. |
@@ -511,7 +517,7 @@ into `.wslconfig` from the machine's real hardware; `setup.ps1` prints both side
 | `IRIS_GRAPH_CACHE` | `1` | `0` disables persisting the built graph to `cache/graph-<scope>.pkl`. |
 | `IRIS_GRAPH_AUTOBUILD` | `1` | The entity graph starts building on its own once the workspace settles, instead of waiting for you to open the Graph screen. `0` disables it. |
 | `IRIS_GRAPH_AUTOBUILD_QUIET` | `20` | Seconds of no change before that automatic build starts. It never runs while sources are loading or enriching. |
-| `IRIS_INDEX_CACHE` | `1` | `0` disables persisting the packed search index to `cache/search-index.iris`. With it on, a restart reads the index back in seconds instead of re-packing every event (165 s on an 11 M-event pool, during which every search is slow). |
+| `IRIS_INDEX_CACHE` | `1` | `0` disables saving the search index. With it on, each source's part of the index is kept compressed in `cache/index/` and read back at the next start, and only sources that changed are packed again. |
 | `IRIS_POOL_CACHE` | `1` | `0` disables the parsed-pool cache (`cache/pool/`). With it on, a restart restores parsed, already-interpreted events instead of re-reading and re-enriching every staged file. Costs disk (roughly the size of the parsed events); `Clear all data` deletes it. |
 | `IRIS_GRAPH_TIMING` | unset | Log a per-phase breakdown of each graph build. |
 | `IRIS_GRAPH_SYNC_MAX` / `IRIS_ANALYSIS_SYNC_MAX` / `IRIS_ANOMALY_SYNC_MAX` | 20 000 | Event count above which these are built in the background instead of on the request. |
