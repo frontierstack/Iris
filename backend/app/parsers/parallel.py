@@ -232,6 +232,7 @@ def _shared_long(v: str, key: str, cache: dict[str, str], stat: dict[str, list[i
     return v
 
 
+@eventpack.gc_paused()
 def normalize_batch(parsed: list[ParsedEvent], sid: str, filename: str, family: str) -> Batch:
     """ParsedEvents -> Events for ONE slice. `parsed` is consumed entry by entry (see below)."""
     n = len(parsed)

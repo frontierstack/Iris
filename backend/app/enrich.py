@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
-from . import jobs, resources
+from . import eventpack, jobs, resources
 from .models import Event
 from .normalize import leading_ts
 
@@ -197,6 +197,7 @@ class OutOfMemoryForSource(MemoryError):
             f"then load it again.")
 
 
+@eventpack.gc_paused()
 def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], total: int, prefix: str,
                 first_id: int, progress: Optional[Callable[[int, int], None]]) -> list[Event]:
     out: list[Event] = []
