@@ -101,7 +101,9 @@ def _cooccurrence_np(masks: np.ndarray, ncols: int) -> np.ndarray:
     co = np.zeros((ncols, ncols), dtype=np.int64)
     for s in range(0, masks.shape[0], 100_000):
         blk = masks[s:s + 100_000]
-        a = ((blk[:, None] >> shifts) & one).astype(np.int32)
+        # float32 goes to BLAS and integers do not: 1.9 s a chunk against 0.03. A chunk's counts are
+        # far below 2**24, so they are exact.
+        a = ((blk[:, None] >> shifts) & one).astype(np.float32)
         co += (a.T @ a).astype(np.int64)
     return co
 
@@ -218,8 +220,6 @@ class Analyzer:
         self.generic = {k for k, v in self.entity_index.items() if self.n > 20 and len(v) > _GENERIC_SHARE * self.n}
         self.seed_set = set(self.seeds)
         self._ratio_cache: dict[int, Optional[float]] = {}
-        # `i in seed_set` once per entity occurrence is millions of dict probes in graph(); as a bool
-        # array the same question is one gather per entity.
         self.seed_mask = np.zeros(self.n, dtype=bool)
         if self.seeds:
             self.seed_mask[np.asarray(self.seeds, dtype=np.int64)] = True
@@ -347,10 +347,11 @@ class Analyzer:
     def graph(self) -> tuple[list[Entity], list[Edge], dict[str, Entity]]:
         events = self.events
         score: Counter = Counter()
+        detected = Counter(x for i in self.seeds for x in events[i].entities)
         for name, idx in self.entity_index.items():
-            det = int(self.seed_mask[_ints(idx)].sum()) if len(idx) < 50000 else 0
+            det = detected.get(name, 0) if len(idx) < 50000 else 0
             s = det * 1000 + min(len(idx), 999)
-            if re.fullmatch(r"[\w.-]+\[\d+\]", name):  # process[pid] nodes are too granular for the graph
+            if name[-1:] == "]" and re.fullmatch(r"[\w.-]+\[\d+\]", name):  # process[pid] nodes are too granular
                 s -= 100000
             score[name] = s
         top = [name for name, s in score.most_common(GRAPH_MAX_ENTITIES) if s > 0]

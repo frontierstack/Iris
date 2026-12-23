@@ -23,7 +23,7 @@ import numpy as np
 
 from .derived import AsyncCache, BuildCancelled, DEFAULT_SYNC_LIMIT
 from .models import Event, GraphEdge, GraphNode, SEV_ORDER
-from .normalize import AKIA_RE, IPV4_RE, KEYFP_RE, is_private_ip, pct_decode
+from .normalize import AKIA_RE, IPV4_RE, KEYFP_RE, ipv4_findall, is_private_ip, pct_decode
 
 # ----------------------------------------------------------------------------- vocab
 NODE_TYPES = ("ip", "user", "host", "process", "pid", "file", "hash", "domain", "url", "port", "email", "key",
@@ -98,40 +98,40 @@ for _vname, _names in _VOCABS.items():
 
 # ------------------------------------------------------------------ text regexes (fallback when fields are missing)
 HASH_RE = re.compile(r"\b([a-fA-F0-9]{64}|[a-fA-F0-9]{40}|[a-fA-F0-9]{32})\b")
-# ONE list of TLDs, and both the pattern and its gate are DERIVED FROM IT so they cannot drift apart.
-# `DOMAIN_RE` is the most expensive regex in `extract()` — measured 15.2 us/event over a 30k-line
-# nginx + sshd + DNS-JSON corpus, 13 % of the whole extraction pass, ahead of IPV4_RE (7.7) — and it was
-# gated on `has_dot`, which every log line satisfies: a timestamp, an IP address or a version number is
-# a dot. `_TLD_GATE` is a NECESSARY condition of a DOMAIN_RE match — every match ends "." + one of these
-# TLDs + a word boundary — so a line it rejects cannot contain a domain. Same idiom as `_USER_TEXT_GATE`
-# and the `"hk" in ltext` test; measured 0.9 us/line against DOMAIN_RE's 19.5, and ~20 % off the whole
-# DOMAIN_RE bill on that corpus (3.1 us/event).
-#
-# THE GATE MUST STAY NECESSARY, NEVER MERELY LIKELY: `graph_store.signature()` does not hash this file,
-# so a gate that skipped a line holding a real domain would leave a silently wrong graph in the
-# persisted cache with nothing to rebuild it. Two things make it necessary and BOTH are load-bearing:
-#
-#   * it is matched against `head_lower` — the same 2000 characters `DOMAIN_RE` is given, lower-cased —
-#     so it needs no `re.I` (3.5x cheaper again). Not `ltext`: `DOMAIN_RE`'s trailing `\b` is satisfied
-#     by the END of `head2k`, and in the longer string the next character can be a word character, so
-#     the gate would miss a domain sitting exactly on the 2000-byte cut.
-#   * `str.lower()` and `re.I` do NOT agree on three characters in the whole of Unicode — U+0130 and
-#     U+0131 (Turkish dotted/dotless I) fold onto 'i' under `re.I`, and U+017F (long s) onto 's', while
-#     `.lower()` leaves them alone. `Y.fı` is therefore a DOMAIN_RE match that a lower-cased
-#     alternation cannot see (the fuzz in tests/test_domain_gate.py found exactly that). A line with
-#     any non-ASCII byte in it is never gated at all; `str.isascii()` reads a flag on the string object,
-#     so that guard is free.
+# ONE list of TLDs, and the pattern and its gate are both built from it so they cannot drift apart.
+# DOMAIN_RE is the most expensive pattern here. `_TLD_GATE` finds the places it can end, in the
+# lower-cased line; `_domains_in` says how that stays exact.
 _DOMAIN_TLDS = (r"com|net|org|io|co|uk|de|ru|cn|info|biz|xyz|top|"
                 r"onion|edu|gov|mil|dev|app|cloud|ai|me|tv|us|ca|fr|jp|kr|nl|se|no|au|br|in|it|es|pl|ch|at|be|"
                 r"cz|dk|fi|gr|hu|ie|il|mx|nz|pt|ro|sg|tr|ua|za|local|internal|corp|lan")
 DOMAIN_RE = re.compile(r"\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _DOMAIN_TLDS + r"))\b", re.I)
-_TLD_GATE = re.compile(r"\.(?:" + _DOMAIN_TLDS + r")\b")   # case-sensitive on purpose: see above
+_TLD_GATE = re.compile(r"\.(?:" + _DOMAIN_TLDS + r")\b")   # case-sensitive: it reads lower-cased text
 
 
-def _may_hold_domain(head_lower: str) -> bool:
-    """A NECESSARY condition of `DOMAIN_RE.findall(head2k)` returning anything, given the LOWER-CASED
-    copy of that same slice. See `_TLD_GATE` above for why both halves are required."""
-    return not head_lower.isascii() or _TLD_GATE.search(head_lower) is not None
+_WORD_BACK = re.compile(r"[\w.-]*").match
+_BACK = 80                 # characters looked at behind a TLD before taking the whole line
+
+
+def _domains_in(text: str, low: str) -> list[str]:
+    """Exactly `DOMAIN_RE.findall(text)`; `low` is `text.lower()`.
+
+    A match lies inside one run of [\\w.-] characters and ends in a TLD, so the pattern is run on the
+    runs `_TLD_GATE` points at and not tried at every word of the line. `re.I` also matches three
+    letters that `lower()` leaves alone (U+0130, U+0131, U+017F), so a line that is not ASCII is read whole."""
+    if not low.isascii():
+        return DOMAIN_RE.findall(text)
+    out: list[str] = []
+    done = 0
+    for m in _TLD_GATE.finditer(low):
+        p = m.start()
+        if p < done:
+            continue
+        back = _WORD_BACK(text[max(done, p - _BACK):p][::-1]).end()
+        if back == _BACK:
+            back = _WORD_BACK(text[done:p][::-1]).end()
+        done = _WORD_BACK(text, p).end()
+        out += DOMAIN_RE.findall(text, p - back, done)
+    return out
 
 
 URL_RE = re.compile(r"\b(https?://[^\s\"'<>()\]]{4,300})", re.I)
@@ -151,6 +151,11 @@ USER_TEXT_RE = re.compile(
     r"\s*([A-Za-z0-9._\\$@-]{2,64})\b")
 
 PORT_IN_ENDPOINT_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b")
+# What a line must hold for the pattern after it to match, each many times cheaper than that pattern.
+# HASH_RE needs 32 hex digits in a row: 8 in a row in every fourth character.
+_PORT_GATE = re.compile(r"\.\d{1,3}:\d\d")
+_NIX_GATE = re.compile(r"/(?:tmp|root|home|etc|var|opt|usr|dev|srv|mnt|data|bin|sbin|lib|proc|sys)/")
+_HASH_GATE = re.compile(r"[a-fA-F0-9]{8}")
 
 _STOP = {"", "-", "—", "?", "unknown", "none", "null", "n/a", "na", "root?", "0", "0.0.0.0", "127.0.0.1",
          "255.255.255.255", "::", "::1", "localhost", "system", "anonymous logon", "*", "true", "false"}
@@ -271,9 +276,15 @@ def clean_domain(d: str) -> str:
     return d
 
 
+_PLAIN_URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+)(?::[0-9]*)?(?:[/?#]|\Z)")
+
+
 def url_host(u: str) -> str:
     """The domain a URL points at - URLs become facts on their domain node, never nodes themselves."""
     from urllib.parse import unquote, urlsplit
+    m = _PLAIN_URL_RE.match(u)          # no account, no escape, no brackets: urlsplit would say the same
+    if m:
+        return clean_domain(m.group(1).lower())
     try:
         h = urlsplit(unquote(u)).hostname or ""
     except ValueError:
@@ -296,7 +307,7 @@ def _bucket(fields: dict[str, str]) -> Bucket:
         hits = idx.get(k)
         if hits is None or not v:
             continue
-        c = _clean(v)
+        c = (v if type(v) is str else str(v)).strip().strip("'\"")
         if not c or c.lower() in _STOP:
             continue
         for vname, pos in hits:
@@ -442,18 +453,20 @@ def extract(e: Event) -> _Ex:
     # extraction is byte-identical — it just skips scanning lines that cannot possibly match. Substring
     # tests run in C over the whole line; the regex engine does not.
     has_dot = "." in text
+    nodes, add_rel = ex.nodes, ex.rels.append
 
     def node(t: str, v: str, label: Optional[str] = None) -> Optional[str]:
-        v = _clean(v)
+        v = v.strip().strip("'\"")
         if not v or v.lower() in _STOP or len(v) > 200:
             return None
-        i = nid(t, v)
-        ex.nodes.setdefault(i, label or v)
+        i = f"{t}:{v}"
+        if i not in nodes:
+            nodes[i] = label or v
         return i
 
     def rel(a: Optional[str], b: Optional[str], kind: str, outcome: Optional[str] = None, why: str = "") -> None:
         if a and b and a != b:
-            ex.rels.append(_Rel(a, b, kind, outcome, why))
+            add_rel(_Rel(a, b, kind, outcome, why))
 
     # -- hosts / users / ips ------------------------------------------------------------
     host = node("host", e.host) if e.host and _plausible_host(e.host) else None
@@ -477,7 +490,7 @@ def extract(e: Event) -> _Ex:
     dst_ips = [ip for v in f_dst for ip in IPV4_RE.findall(v) if field_ip(ip)] + \
               [ip for v in f_dst if ":" in v for ip in field_ip6(v)]
     field_ips = set(src_ips) | set(dst_ips)
-    text_ips = [ip for ip in IPV4_RE.findall(text) if ip not in field_ips and ip not in _STOP and plausible_ip(ip)] \
+    text_ips = [ip for ip in ipv4_findall(text) if ip not in field_ips and ip not in _STOP and plausible_ip(ip)] \
         if has_dot else []
     src_n = [node("ip", ip) for ip in _uniq(src_ips)]
     dst_n = [node("ip", ip) for ip in _uniq(dst_ips)]
@@ -486,7 +499,7 @@ def extract(e: Event) -> _Ex:
 
     # -- ports / endpoints -------------------------------------------------------------
     dport = _first(b, "dst_port")
-    if not dport and has_dot:
+    if not dport and has_dot and _PORT_GATE.search(text):
         m = PORT_IN_ENDPOINT_RE.search(text)
         if m:
             dport = m.group(2)
@@ -518,7 +531,7 @@ def extract(e: Event) -> _Ex:
     files = _all(b, "file")
     if "\\" in head2k:
         files += WIN_PATH_RE.findall(head2k)
-    if "/" in head2k:
+    if _NIX_GATE.search(head2k):
         files += NIX_PATH_RE.findall(head2k)
     file_n = [node("file", p) for p in _uniq(files)
               if len(p) > 2 and not IPV4_RE.fullmatch(p) and not p.isdigit() and not _noise_file(p)]
@@ -526,26 +539,23 @@ def extract(e: Event) -> _Ex:
     hashes = _all(b, "hash")
     for v in list(hashes):
         hashes += HASH_RE.findall(v)
-    hashes += HASH_RE.findall(text[:3000])
+    if _HASH_GATE.search(text[3:3000:4]):
+        hashes += HASH_RE.findall(text[:3000])
     hash_n = [node("hash", h.lower()) for h in _uniq(hashes) if HASH_RE.fullmatch(h)]
     hash_n = [x for x in hash_n if x]
-    reg_n = [node("registry", r) for r in _uniq(REG_RE.findall(head2k))] if "hk" in ltext else []
+    reg_n = [node("registry", r) for r in _uniq(REG_RE.findall(head2k))] if "hk" in ltext and "\\" in head2k else []
     reg_n = [x for x in reg_n if x]
 
     # -- domains / urls / emails ---------------------------------------------------------
-    # `has_dot` is true of essentially every log line, so it gated nothing. `_may_hold_domain` is a
-    # NECESSARY condition of a DOMAIN_RE match and ~20x cheaper — see `_TLD_GATE` for the measurements
-    # and for the two ways this could be got subtly, silently wrong.
-    # ...all three read the PERCENT-DECODED line (see `pct_decode`): in a URL's query string an address
+    # All three read the PERCENT-DECODED line (see `pct_decode`): in a URL's query string an address
     # is `name%40gmail.com`, which read raw is no email at all and a domain called `40gmail.com`.
-    # The gate is taken on the same decoded slice the regex scans, as `_may_hold_domain` requires.
     dhead = pct_decode(head2k)
     dlow = dhead.lower() if dhead is not head2k else ltext[:2000]
-    raw_domains = _all(b, "domain") + (DOMAIN_RE.findall(dhead) if _may_hold_domain(dlow) else [])
+    raw_domains = _all(b, "domain") + _domains_in(dhead, dlow)
     urls = _all(b, "url_only") + (URL_RE.findall(dhead) if "http" in dlow else [])
     # a URL contributes its HOST as a domain node (and the URL as a fact) - 12k distinct URLs as nodes is a hairball
-    raw_domains += [url_host(u) for u in urls]
-    dom_n = [node("domain", cd) for cd in dict.fromkeys(clean_domain(d) for d in raw_domains) if cd]
+    raw_domains += [url_host(u) for u in _uniq(urls)]
+    dom_n = [node("domain", cd) for cd in dict.fromkeys(map(clean_domain, _uniq(raw_domains))) if cd]
     dom_n = [x for x in dom_n if x]
     emails = [pct_decode(m) for m in _all(b, "email")] + (EMAIL_RE.findall(dhead) if "@" in dhead else [])
     email_n = [node("email", m.lower()) for m in _uniq(emails) if EMAIL_RE.fullmatch(m)]
@@ -568,9 +578,7 @@ def extract(e: Event) -> _Ex:
 
     outcome = _outcome(e, b)
     is_auth = _AUTH_RE.search(ltext) is not None or any(d.id.startswith(("SIGMA-AUTH", "SIGMA-LNX-0012", "SIGMA-LNX-0045", "SIGMA-WIN-0140")) for d in e.detections)
-    is_write = _WRITE_RE.search(ltext) is not None
-    is_read = _READ_RE.search(ltext) is not None
-    is_del = _DEL_RE.search(ltext) is not None
+    is_write = bool(file_n or reg_n) and _WRITE_RE.search(ltext) is not None
     is_dns = bool(dom_n) and ("dns" in e.source.lower() or "query" in ltext or "resolv" in ltext or "dns" in ltext)
 
     # ---------------------------------------------------------------- relations
@@ -604,7 +612,8 @@ def extract(e: Event) -> _Ex:
             rel(pp, pid, "spawned", None, "parent pid → child pid")
     # files: process/user → file
     actor_for_file = proc_n or unodes
-    fk = "deleted" if is_del else "wrote" if is_write else "read" if is_read else "co_occurred"
+    fk = ("" if not file_n else "deleted" if _DEL_RE.search(ltext) else "wrote" if is_write
+          else "read" if _READ_RE.search(ltext) else "co_occurred")
     for fn in file_n:
         for a in actor_for_file:
             rel(a, fn, fk, None, f"file {fk}" if fk != "co_occurred" else "file referenced")
@@ -841,10 +850,12 @@ def aggregate(events: Iterable[Any], nodes: dict[str, _NodeAgg], edges: dict[tup
                 t, _, v = i_id.partition(":")
                 n = nodes[i_id] = _NodeAgg(t, v, label, ets, ets)
             n.count += 1
-            if ets < n.first:
-                n.first = ets
-            elif ets > n.last:
+            if ets > n.last:
                 n.last = ets
+                if not n.first:          # everything before this one was undated
+                    n.first = ets
+            elif ets and ets < n.first:
+                n.first = ets
             if erank > sev_order.get(n.sev, 0):
                 n.sev = esev
             n.detections += edets
@@ -869,10 +880,12 @@ def aggregate(events: Iterable[Any], nodes: dict[str, _NodeAgg], edges: dict[tup
             if ed is None:
                 ed = edges[key] = _EdgeAgg(rs, rd, r.kind, ets, ets)
             ed.count += 1
-            if ets < ed.first:
-                ed.first = ets
-            elif ets > ed.last:
+            if ets > ed.last:
                 ed.last = ets
+                if not ed.first:
+                    ed.first = ets
+            elif ets and ets < ed.first:
+                ed.first = ets
             if erank > sev_order.get(ed.sev, 0):
                 ed.sev = esev
             if fil:

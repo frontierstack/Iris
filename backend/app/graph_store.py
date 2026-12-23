@@ -37,8 +37,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import config, sealed
+from .pool_store import _no_gc
 
-GRAPH_FORMAT = 6          # bump when _NodeAgg/_EdgeAgg fields or extraction rules change
+GRAPH_FORMAT = 7          # bump when _NodeAgg/_EdgeAgg fields or extraction rules change
                           # 4: domains/emails/urls read the percent-decoded line (no more `40gmail.com`)
                           # 5: an IP with a TLD glued on (`25.15.6.129.in` out of in-addr.arpa) is not a domain
                           # 6: an address field keeps addresses with a zero octet, and IPv6 destinations
@@ -338,6 +339,7 @@ PARTS = Parts()
 
 
 # --------------------------------------------------------------------------- save
+@_no_gc()
 def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
     """Write the builder's aggregate. Never raises — a cache write that fails is just a cache miss later."""
     if not enabled():
@@ -383,6 +385,7 @@ def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
 
 
 # --------------------------------------------------------------------------- load
+@_no_gc()
 def load(store: Any, scope: str, sig: str) -> Optional[tuple[dict, dict]]:
     """(nodes, edges) rebuilt for the CURRENT pool, or None on any mismatch. Never raises."""
     if not enabled():
@@ -391,6 +394,7 @@ def load(store: Any, scope: str, sig: str) -> Optional[tuple[dict, dict]]:
     if not p.is_file():
         return None
     from .graph import _NodeAgg, _EdgeAgg, _HEAD, _TAIL
+    from .graph_parts import Positions
     t0 = time.perf_counter()
     try:
         with _LOCK:
@@ -404,22 +408,21 @@ def load(store: Any, scope: str, sig: str) -> Optional[tuple[dict, dict]]:
         for kind, rows in frames:
             payload[kind].extend(rows)
         del frames
-        index = store.event_index
+        pos = Positions(store.event_index)
         nodes: dict[str, _NodeAgg] = {}
         for (nid, typ, value, label, count, first, last, sev, det, head, recent, srcs, files) in payload["nodes"]:
             n = _NodeAgg(typ, value, label, first, last)
             n.count, n.sev, n.detections = count, sev, det
-            n.events = array("i", [index[i] for i in head if i in index][:_HEAD])
-            tail = [index[i] for i in recent if i in index][-_TAIL:]
-            n.tail = array("i", tail)
+            n.events = array("i", [p for p in map(pos.__getitem__, head) if p >= 0][:_HEAD])
+            n.tail = array("i", [p for p in map(pos.__getitem__, recent) if p >= 0][-_TAIL:])
             n.ti = 0            # a full ring stored in chronological order unwraps from position 0
-            n.srcs, n.files = dict(srcs), dict(files)
+            n.srcs, n.files = srcs, files
             nodes[nid] = n
         edges: dict[tuple[str, str, str], _EdgeAgg] = {}
         for (k, s, t, rel, count, first, last, sev, outcomes, evs, why, files) in payload["edges"]:
             e = _EdgeAgg(s, t, rel, first, last)
             e.count, e.sev = count, sev
-            e.outcomes, e.events, e.why, e.files = dict(outcomes), list(evs), dict(why), set(files)
+            e.outcomes, e.events, e.why, e.files = outcomes, evs, why, set(files)
             edges[tuple(k)] = e
         _log(f"loaded {len(nodes)} nodes / {len(edges)} relations for scope={scope} "
              f"in {time.perf_counter() - t0:.1f}s (skipped a full extraction)")
