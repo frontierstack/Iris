@@ -28,6 +28,7 @@ class Param:
     default: str
     field: str = ""
     help: str = ""
+    hour: bool = False   # an "int" that is an hour of the day: 0-23, where 0 is a real value
 
 
 @dataclass(frozen=True)
@@ -274,8 +275,8 @@ R = {
     "NET-0027": Rule(
         "SIGMA-NET-0027", "Port scan / firewall deny burst", "medium",
         description="One source is being denied at volume — a port scan or sweep against the perimeter.",
-        trigger="Counts firewall events with action deny, drop, reject or block, grouped by src. Fires on a 60-second "
-                "window holding 50 or more.",
+        trigger="Counts firewall events with action deny, drop, reject or block, grouped by source address. Fires on a "
+                "60-second window holding 50 or more. Web-proxy rows (those naming a URL or a domain) are not counted.",
         mechanism="threshold"),
     # ---------------------------------------------------------------- web (continued)
     "WEB-0071": Rule(
@@ -505,8 +506,8 @@ R = {
                     "person is behind a rotating proxy, or the credential is in more than one pair of hands - "
                     "and the second is what a stolen password looks like the day it is used.",
         trigger="Counts DISTINCT source addresses per account across web logins, syslog auth, Windows 4624/4625 "
-                "and cloud sign-ins. Fires when one account reaches the distinct-address threshold inside the "
-                "window.",
+                "and cloud sign-ins, failed or not; the event says how many of them got in. Fires when one account "
+                "reaches the distinct-address threshold inside the window.",
         mechanism="threshold"),
     # ---------------------------------------------------------------- Windows (continued)
     "WIN-0200": Rule(
@@ -885,7 +886,7 @@ _WEBSHELL = re.compile(r"/(c99|r57|wso|b374k|alfa|shell|cmd|backdoor|webshell|ad
 _JNDI = re.compile(r"\$\{\s*(?:\$\{[^}]*\}|[^}])*?jndi\s*:|\$\{jndi:|%24%7bjndi", re.I)
 _RECOVERY_DESTROY = re.compile(r"vssadmin(\.exe)?\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup|backup)"
                                r"|bcdedit(\.exe)?\s+.*(recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures)"
-                               r"|Get-WmiObject\s+Win32_Shadowcopy.*Delete|Remove-Item.*\\\\Recovery", re.I)
+                               r"|Get-WmiObject\s+Win32_Shadowcopy.*Delete|Remove-Item.*\\Recovery\b", re.I)
 _REVERSE_SHELL = re.compile(r"(?:ba|z|k)?sh\s+-i\s*>&\s*/dev/(tcp|udp)/|/dev/(tcp|udp)/\d{1,3}(?:\.\d{1,3}){3}/\d+"
                             r"|\bnc(?:at)?\b[^\n|;]*\s-[a-z]*e[a-z]*\s+/(?:usr/)?bin/(?:ba|z|da)?sh"
                             r"|socat\b[^\n]*exec\s*:|python[0-9.]*\s+-c\s+['\"]?import\s+socket"
@@ -907,7 +908,7 @@ _ATTACHMENT_BAD = re.compile(r"\.(exe|scr|pif|com|bat|cmd|ps1|vbs|vbe|js|jse|jar
                              r"|\.(docm|xlsm|pptm|dotm|xlam|xll)\b|\.(zip|rar|7z|gz)\s*[>\)]?\s*$", re.I)
 _LONG_LABEL = re.compile(r"(?:^|\.)[A-Za-z0-9+/=_-]{40,}(?:\.|$)")
 _SUSPICIOUS_SNI = re.compile(r"\.(tk|top|xyz|gq|ml|cf|ru|su|cc|pw|buzz|click|zip|mov|onion)$"
-                             r"|(duckdns|no-ip|noip|hopto|ddns|dynu|serveo|ngrok|trycloudflare|localtunnel|pagekite|portmap|onion)\.", re.I)
+                             r"|(?:^|\.)(duckdns|no-ip|noip|hopto|ddns|dynu|serveo|ngrok|trycloudflare|localtunnel|pagekite|portmap|onion)\.", re.I)
 # The FORMAT branches are high confidence on their own (an AWS key id, a PEM header, a JWT, a Slack /
 # GitHub / Stripe token, a Slack webhook). The ASSIGNED branch — `password=…`, `apikey: …` — is where the
 # false positives live, so its key name and value are captured as `name` / `value` and every match goes
@@ -968,7 +969,7 @@ _ENCODED_CMD = re.compile(r"powershell(\.exe)?[^\n]*\s-(?:e|en|enc|enco|encod|en
                           r"|\[Convert\]::FromBase64String|echo\s+[A-Za-z0-9+/=]{40,}\s*\|\s*base64\s+(?:-d|--decode)", re.I)
 # ---- regexes for the Windows / Azure / Microsoft 365 tranche. Same rule as every other pattern here:
 #      each is the SHIPPED DEFAULT of a regex Param, never a bare constant read by run_rules.
-_WDIGEST = re.compile(r"UseLogonCredential|\\WDigest\\|SecurityProviders\\\\WDigest|RunAsPPL|LsaCfgFlags"
+_WDIGEST = re.compile(r"UseLogonCredential|\\WDigest\\|SecurityProviders\\WDigest|RunAsPPL|LsaCfgFlags"
                       r"|DisableRestrictedAdmin|AllowProtectedCreds", re.I)
 _PS_SCRIPT = re.compile(r"(?:Invoke-(?:Expression|WebRequest|RestMethod|Mimikatz|Shellcode|DllInjection)|IEX\s*\(|"
                         r"DownloadString|DownloadFile|FromBase64String|Net\.WebClient|Start-BitsTransfer|"
@@ -980,8 +981,8 @@ _ADMIN_SHARE = re.compile(r"\\\\?(ADMIN|IPC|[A-Z])\$$|^(ADMIN|IPC|[A-Z])\$$", re
 _LSASS = re.compile(r"lsass\.exe|\\Device\\HarddiskVolume\d+\\Windows\\System32\\lsass", re.I)
 _FORWARDING = re.compile(r"ForwardingSmtpAddress|ForwardingAddress|DeliverToMailboxAndForward|"
                          r"\bForwardTo\b|\bRedirectTo\b|BlindCopyTo", re.I)
-_THREAT_VERDICT = re.compile(r"\b(phish|malware|spam|malicious|highconfidencephish|ransomware|"
-                             r"blocked|quarantined|zap|replaced|delivered\s*to\s*junk)\b", re.I)
+_THREAT_VERDICT = re.compile(r"\b(phish(?:ing)?|malware|spam|malicious|highconfidencephish(?:ing)?|ransomware|"
+                             r"blocked|quarantined|zap(?:ped)?|replaced|delivered\s*to\s*junk)\b", re.I)
 
 # ---- the fourth tranche. Same rule again: each is the SHIPPED DEFAULT of a regex Param.
 # A program that OPENS documents and a program that RUNS commands. Neither list contains
@@ -1199,8 +1200,8 @@ PARAMS: dict[str, tuple[Param, ...]] = {
         P("minLength", "Path length to fire", "int", "1000", "http.path", "Request paths at least this many characters long are flagged."),
     ),
     "SIGMA-AUTH-0230": (
-        P("businessStart", "Business hours start (UTC)", "int", "6", "", "First hour of the working day, 0-23, in UTC."),
-        P("businessEnd", "Business hours end (UTC)", "int", "20", "", "Last hour of the working day, 0-23, in UTC. A sign-in outside start..end fires."),
+        P("businessStart", "Business hours start (UTC)", "int", "6", "", "First hour of the working day, 0-23, in UTC.", hour=True),
+        P("businessEnd", "Business hours end (UTC)", "int", "20", "", "Last hour of the working day, 0-23, in UTC. A sign-in outside start..end fires.", hour=True),
         P("logonTypes", "Interactive logon types", "values", "2, 10, 11", "LogonType", "Windows 4624 logon types treated as a person signing in."),
     ),
     "SIGMA-WIN-0160": (
@@ -1260,7 +1261,7 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     "SIGMA-AWS-0090": (
         P("eventNames", "CloudTrail events", "values", "ModifySnapshotAttribute, ModifyImageAttribute, ModifyDBSnapshotAttribute, ShareDirectory", "eventName",
           "Events that can hand a disk image to another account."),
-        P("shareMarkers", "Sharing markers", "values", "\"all\", add, restore, LaunchPermission", "raw",
+        P("shareMarkers", "Sharing markers", "values", "\"add\":, valuesToAdd, shareTarget", "raw",
           "Any of these in the raw event body means the change was a share rather than a revoke."),
     ),
     "SIGMA-AWS-0095": (
@@ -1270,7 +1271,7 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     "SIGMA-K8S-0030": (
         P("resources", "Resources", "values", "clusterrolebindings, rolebindings", "resource", "Audit resources that grant a role."),
         P("verbs", "Verbs", "values", "create, update, patch", "verb", "Verbs that mean the binding was written."),
-        P("roles", "Roles watched", "values", "cluster-admin, admin", "raw", "A binding naming one of these roles in the raw request fires the rule."),
+        P("roles", "Roles watched", "values", "cluster-admin, admin", "raw", "A binding whose role reference is one of these fires the rule."),
     ),
     "SIGMA-K8S-0035": (
         P("users", "Anonymous identities", "values", "system:anonymous", "user", "Audit users that mean the request carried no identity."),
@@ -1288,6 +1289,8 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     "SIGMA-PCAP-0010": (
         P("minLength", "Query length to fire", "int", "60", "dns_query", "DNS names at least this many characters long are flagged."),
         P("pattern", "Long label", "regex", _LONG_LABEL.pattern, "dns_query", "A single label matching this is flagged whatever the total length."),
+        P("ignoreSuffixes", "Suffixes ignored", "values", ".arpa", "dns_query",
+          "Reverse lookups are long by construction (an IPv6 one is 72 characters) and carry an address, not data."),
     ),
     "SIGMA-PCAP-0014": (
         P("window", "Time window", "seconds", "60", "", "Length of the sliding window the queries are counted in."),
@@ -1342,7 +1345,7 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     "SIGMA-WIN-0215": (
         P("eventIds", "Event IDs", "values", "4657, 4688, 13", "EventID", "Registry-modification event ids to inspect."),
         P("pattern", "Credential caching", "regex", _WDIGEST.pattern, "ObjectName",
-          "Matched against the registry object name and the command line."),
+          "Matched against the registry object and value names and the command line."),
     ),
     "SIGMA-WIN-0220": (
         P("eventId", "Event ID", "text", "4104", "EventID", "PowerShell operational event id carrying the script block."),
@@ -1473,7 +1476,8 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     "SIGMA-M365-0038": (
         P("operations", "Audit operations", "values",
           "Set-AdminAuditLogConfig, Set-MailboxAuditBypassAssociation, Set-Mailbox -AuditEnabled, Remove-UnifiedAuditLogRetentionPolicy",
-          "Operation", "Operations that switch audit logging off or narrow it."),
+          "Operation", "Operations that switch audit logging off or narrow it. 'Operation -Parameter' "
+          "matches only when that parameter is set to false."),
     ),
     "SIGMA-WIN-0191": (
         P("eventId", "Event ID", "text", "4768", "EventID", "Windows Security event id for a Kerberos TGT request."),
@@ -1553,7 +1557,7 @@ PARAMS: dict[str, tuple[Param, ...]] = {
           "Field the mail parser sets when Reply-To resolves to a different domain from From."),
         P("ignoreDomains", "Domains ignored", "values", "-", "from_domain",
           "Sender domains never flagged - a mailing list or a ticketing system legitimately redirects "
-          "replies. Substring match on the From domain."),
+          "replies. Substring match on the From domain. A lone '-' means none."),
     ),
     "SIGMA-MAIL-0022": (
         P("pattern", "Double extension", "regex", _DOUBLE_EXT.pattern, "attachments",
@@ -1655,9 +1659,12 @@ def parse_param(spec: Param, raw: str) -> str:
     if spec.kind in ("int", "seconds", "bytes"):
         try:
             n = int(float(v.replace(",", "").replace("_", "")))
-        except ValueError:
+        except (ValueError, OverflowError):
             raise ValueError("must be a whole number") from None
-        if n <= 0:
+        if spec.hour:
+            if not 0 <= n <= 23:
+                raise ValueError("must be an hour from 0 to 23")
+        elif n <= 0:
             raise ValueError("must be greater than zero")
         if spec.kind == "seconds" and n > 86400 * 7:
             raise ValueError("window cannot exceed 7 days")
@@ -1888,7 +1895,7 @@ def _pl(rule_id: str, key: str, lower: bool = True) -> tuple[str, ...]:
 def _pn(rule_id: str, key: str) -> int:
     try:
         return int(float(_praw(rule_id, key).replace(",", "").replace("_", "")))
-    except ValueError:
+    except (ValueError, OverflowError):
         spec = param_spec(rule_id, key)
         return int(spec.default) if spec else 0
 
@@ -1910,28 +1917,50 @@ def _prx(rule_id: str, key: str, fallback: "re.Pattern[str]") -> "re.Pattern[str
     return rx
 
 
-def _tag(ev: Event, rule: Rule, level: Optional[str] = None) -> None:
+def _tag(ev: Event, rule: Rule, level: Optional[str] = None) -> bool:
+    """Stamp the rule on the event. False when the rule is off or an exclusion refused it: the caller
+    must then leave the event and the attacker list alone, or the refused claim still shows."""
     if rule.id in _DISABLED:
-        return
+        return False
     # THE ONE CHOKE POINT for a built-in detection, which is why the exclusion check lives here rather
     # than in each of the sixty-odd call sites. It suppresses the CLAIM, never the event: the line stays
     # in the pool, in search and on the timeline, and only the rule's assertion about it is dropped.
     ex = _EXCLUDE
     if ex is not None and not ex.empty and ex.excluded(ev, rule.id):  # type: ignore[attr-defined]
-        return
+        return False
     ov = _OVERRIDES.get(rule.id)
     # an analyst-set severity wins over the shipped one, including over a per-call escalation
     lvl = (ov or {}).get("sev") or level or rule.level
     name = (ov or {}).get("name") or rule.name
     if any(d.id == rule.id for d in ev.detections):
-        return
+        return True
     ev.add_detection(Detection(name=name, id=rule.id, level=lvl))  # type: ignore[arg-type]
     ev.raise_sev(lvl)   # reversible: see Event.__slots__ / recompute_sev
+    return True
 
 
 _FAMILIES = ("nginx.access", "windows.evtx", "syslog", "k8s.audit", "app.jsonl",
              "network.pcap", "mail.message")
 _NET_FAMILIES = ("firewall", "delimited", "netflow", "fw")
+
+
+def _in_time_order(members: list[int], ts: np.ndarray, need: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """(event indices, timestamps) of one group sorted by time, or None when fewer than `need` have one.
+
+    An event without a timestamp is +inf in `ts`. Those have no position in time, so they are never part
+    of a window: together they look like one infinitely dense burst.
+    """
+    if len(members) < need:
+        return None
+    arr = np.asarray(members)
+    t = ts[arr]
+    timed = np.isfinite(t)
+    if not timed.all():
+        arr, t = arr[timed], t[timed]
+        if arr.shape[0] < need:
+            return None
+    order = np.argsort(t, kind="stable")
+    return arr[order], t[order]
 
 
 def find_bursts(idx: Iterable[int], ts: np.ndarray, key_of: Callable[[int], str], window_s: float, threshold: int) -> list[tuple[str, int, int, int]]:
@@ -1946,12 +1975,10 @@ def find_bursts(idx: Iterable[int], ts: np.ndarray, key_of: Callable[[int], str]
             groups[k].append(i)
     out: list[tuple[str, int, int, int]] = []
     for key, members in groups.items():
-        if len(members) < threshold:
+        timed = _in_time_order(members, ts, threshold)
+        if timed is None:
             continue
-        arr = np.asarray(members)
-        t = ts[arr]
-        order = np.argsort(t, kind="stable")
-        arr, t = arr[order], t[order]
+        arr, t = timed
         # The sliding window, without the Python loop. `j[k]` is the first index whose timestamp is
         # within `window_s` of t[k] — exactly what `while t[k] - t[j] > window_s: j += 1` converges to,
         # because t is sorted. argmax then picks the EARLIEST densest window, like `count > best[1]`.
@@ -1986,12 +2013,10 @@ def find_distinct_bursts(idx: Iterable[int], ts: np.ndarray, key_of: Callable[[i
             groups[k].append(i)
     out: list[tuple[str, int, int, int]] = []
     for key, members in groups.items():
-        if len(members) < threshold:
+        timed = _in_time_order(members, ts, threshold)
+        if timed is None:
             continue                      # fewer events than distinct values needed: impossible
-        arr = np.asarray(members)
-        t = ts[arr]
-        order = np.argsort(t, kind="stable")
-        arr, t = arr[order], t[order]
+        arr, t = timed
         seen: dict[str, int] = {}
         left = 0
         best = (0, -1, -1)                # (distinct, anchor, first)
@@ -2105,11 +2130,51 @@ def _cloud_identity(e: Event) -> str:
             or e.user or "")
 
 
-_AUTH_SUCCESS_IDS = ("4624", "4625")
+_ROLE_REF = re.compile(r'"roleref"\s*:\s*\{[^{}]*?"name"\s*:\s*"([^"]*)"')
+
+
+def _binds_role(low: str, rx_role: "re.Pattern[str]") -> bool:
+    """Does this (lower-cased) audit line grant one of the watched roles? The binding's own role
+    reference decides: the line also carries who made the request, and `kubernetes-admin` binding the
+    `view` role is not a cluster-admin grant. A Metadata-level line has no role reference, so there the
+    role has to appear as a word of its own."""
+    ref = _ROLE_REF.search(low)
+    return rx_role.fullmatch(ref.group(1)) is not None if ref else rx_role.search(low) is not None
+
+
+# What a firewall / flow / proxy export calls each side of a connection. The first name is what Iris's own
+# headerless parser assigns; a CSV keeps the names its vendor chose.
+_NET_ACTION = ("action", "log_subtype", "event.action")
+_NET_SRC = ("src", "src_ip", "source.ip", "source_ip", "srcip", "id.orig_h")
+_NET_DST = ("dst", "dst_ip", "destination.ip", "destination_ip", "dest_ip", "dstip", "id.resp_h")
+_NET_SENT = ("bytes", "sent_bytes", "bytes_sent", "source.bytes", "sentbyte", "bytes_out", "orig_bytes")
+_NET_PORT = ("dst_port", "destination.port", "dest_port", "dstport", "id.resp_p")
+_NET_WEB = ("url", "http_method", "domain")
+
+
+def _net_flows(events: list[Event], net: list[int]) -> list[tuple[int, str, str, str, Optional[int], bool]]:
+    """(event index, action, source, destination, bytes sent, is it a web-proxy row) of every flow record."""
+    out = []
+    for i in net:
+        f = events[i].fields
+        src, dst = _cloud_get(f, *_NET_SRC), _cloud_get(f, *_NET_DST)
+        if not src and not dst:
+            continue
+        sent = _cloud_get(f, *_NET_SENT)
+        out.append((i, _cloud_get(f, *_NET_ACTION).lower(), src, dst,
+                    int(sent) if sent.isdecimal() else None, any(f.get(k) for k in _NET_WEB)))
+    return out
+
+
+def _address(v: str) -> str:
+    """Windows writes '-' where an event has no address; that is not an address many events share."""
+    return "" if v == "-" else v
+
+
 
 
 def _auth_user(e: Event, ignore: set) -> str:
-    """The account an event authenticated, or '' when it is not an authentication at all.
+    """The account an event tried to sign in as, or '' when it is not an authentication at all.
 
     Deliberately conservative: a rule that counts DISTINCT ADDRESSES PER ACCOUNT is only meaningful over
     events that really are sign-ins, and treating every line that happens to carry a user name as one
@@ -2119,7 +2184,7 @@ def _auth_user(e: Event, ignore: set) -> str:
     src = e.source
     user = ""
     if src == "windows.evtx":
-        if f.get("EventID", "") in _AUTH_SUCCESS_IDS:
+        if f.get("EventID", "") in ("4624", "4625"):
             user = f.get("TargetUserName", "")
     elif src == "syslog":
         if f.get("program", "").lower() == "sshd" and f.get("result", ""):
@@ -2139,9 +2204,21 @@ def _auth_user(e: Event, ignore: set) -> str:
     return user.lower()
 
 
+def _auth_ok(e: Event) -> bool:
+    """Did the authentication `_auth_user` named succeed?"""
+    f = e.fields
+    if e.source == "windows.evtx":
+        return f.get("EventID", "") == "4624"
+    if e.source == "syslog":
+        return f.get("result", "") == "Accepted"
+    if e.source == "aws.cloudtrail":
+        return f.get("result", "") == "Success"
+    return e.source == "nginx.access" or _cloud_get(f, "resultType", "ResultType", "properties.resultType") in ("", "0")
+
+
 def _auth_ip(e: Event) -> str:
-    return _cloud_get(e.fields, "IpAddress", "src_ip", "sourceIPAddress", "ipAddress", "callerIpAddress",
-                      "ClientIP", "ClientIPAddress", "client_ip") or ""
+    return _address(_cloud_get(e.fields, "IpAddress", "src_ip", "sourceIPAddress", "ipAddress", "callerIpAddress",
+                               "ClientIP", "ClientIPAddress", "client_ip"))
 
 
 # The rules whose answer on an event ALREADY IN THE POOL can change when other events arrive or leave.
@@ -2259,14 +2336,14 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         (i for i in web if events[i].fields.get("http.status", "").lower() in w42_statuses), ts,
             lambda i: events[i].fields.get("src_ip", ""), _pn("SIGMA-WEB-0042", "window"), _pn("SIGMA-WEB-0042", "threshold")):
         ev = events[anchor]
-        _tag(ev, R["WEB-0042"])
-        ev.set_field("burst.count", str(count))
-        ev.set_field("burst.window", f"{_pn('SIGMA-WEB-0042', 'window')}s")
-        span = max(1, int(round(ts[anchor] - ts[first])))
-        m = ev.fields.get("http.method", "-")
-        p = ev.fields.get("http.path", "")
-        ev.msg = f"{m} {p} 401 — {count} attempts in {span}s from {ip}"
-        attackers[ip] = "401 burst"
+        if _tag(ev, R["WEB-0042"]):
+            ev.set_field("burst.count", str(count))
+            ev.set_field("burst.window", f"{_pn('SIGMA-WEB-0042', 'window')}s")
+            span = max(1, int(round(ts[anchor] - ts[first])))
+            m = ev.fields.get("http.method", "-")
+            p = ev.fields.get("http.path", "")
+            ev.msg = f"{m} {p} 401 — {count} attempts in {span}s from {ip}"
+            attackers[ip] = "401 burst"
     # --- WEB-0050 / WEB-0058 / AUTH-0203 / AUTH-0111
     burst_anchor_ts: dict[str, list[float]] = defaultdict(list)
     w42_id = R["WEB-0042"].id
@@ -2293,8 +2370,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         if full:
             ua = e.fields.get("user_agent", "")
             if ua and rx_scanner.search(ua):
-                _tag(e, R["WEB-0050"])
-                attackers.setdefault(e.fields.get("src_ip", ""), "scanner")
+                if _tag(e, R["WEB-0050"]):
+                    attackers.setdefault(e.fields.get("src_ip", ""), "scanner")
             if path and rx_attack_path.search(path):
                 _tag(e, R["WEB-0058"])
         elif e.detections and _has(e, w50_id):
@@ -2307,19 +2384,18 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             prior = burst_anchor_ts.get(ip)
             if prior and any(0 <= ts[i] - t0 <= a111_within for t0 in prior) \
                     and rx_login_111.search(path) and e.fields.get("http.method", "").lower() in a111_methods:
-                _tag(e, R["AUTH-0111"])
-                e.msg = f"{e.fields.get('http.method', 'POST')} {path} {st} — first success from {ip}"
-                e.set_field_default("mfa", "not_presented")
-            if full and a203_prefixes and e.user.lower().startswith(a203_prefixes) \
-                    and rx_login_111.search(path) and e.fields.get("http.method", "").lower() in a111_methods \
-                    and rx_login_203.search(path):
-                _tag(e, R["AUTH-0203"])
+                if _tag(e, R["AUTH-0111"]):
+                    e.msg = f"{e.fields.get('http.method', 'POST')} {path} {st} — first success from {ip}"
+                    e.set_field_default("mfa", "not_presented")
+        if full and a203_prefixes and st.startswith("2") and e.user.lower().startswith(a203_prefixes) \
+                and e.fields.get("http.method", "").lower() == "post" and rx_login_203.search(path):
+            _tag(e, R["AUTH-0203"])
     w63_prefix = _pt("SIGMA-WEB-0063", "statusPrefix")
     for _, anchor, count, first in find_bursts(
         (i for i in web if events[i].fields.get("http.status", "").startswith(w63_prefix)), ts,
             lambda i: events[i].fields.get("http.path", "/")[:40], _pn("SIGMA-WEB-0063", "window"), _pn("SIGMA-WEB-0063", "threshold")):
-        _tag(events[anchor], R["WEB-0063"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["WEB-0063"]):
+            events[anchor].set_field("burst.count", str(count))
 
     # --- CloudTrail
     a7_name, a7_mfa, a7_result = _pt("SIGMA-AWS-0007", "eventName"), _pt("SIGMA-AWS-0007", "mfaValue").lower(), _pt("SIGMA-AWS-0007", "result").lower()
@@ -2332,17 +2408,19 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         e = events[i]
         name = e.fields.get("eventName", "")
         ip = e.fields.get("sourceIPAddress", "")
-        if full and name == a7_name and e.fields.get("MFAUsed", "").lower() == a7_mfa and e.fields.get("result", "").lower() == a7_result:
-            _tag(e, R["AWS-0007"])
-            if a203_prefixes and e.user.lower().startswith(a203_prefixes):
+        if full:
+            if name == a7_name and e.fields.get("MFAUsed", "").lower() == a7_mfa and e.fields.get("result", "").lower() == a7_result:
+                _tag(e, R["AWS-0007"])
+            if name == "ConsoleLogin" and a203_prefixes and e.user.lower().startswith(a203_prefixes) \
+                    and e.fields.get("result", "").lower() == "success":
                 _tag(e, R["AUTH-0203"])
         if name == a31_name and e.fields.get("result") == "Success":
-            _tag(e, R["AWS-0031"], "critical" if (is_public_ip(ip) or ip in attackers) else "high")
-            e.set_field("persistence", "yes")
+            if _tag(e, R["AWS-0031"], "critical" if (is_public_ip(ip) or ip in attackers) else "high"):
+                e.set_field("persistence", "yes")
         if full:
             if name.lower() in a44_names:
-                _tag(e, R["AWS-0044"])
-                e.set_field("tactic", "defense evasion")
+                if _tag(e, R["AWS-0044"]):
+                    e.set_field("tactic", "defense evasion")
             if name.lower() in a52_names or (name.lower() == a52_policy_ev and a52_marker in e.raw):
                 _tag(e, R["AWS-0052"])
             if e.fields.get("userIdentity.type") == a60_type:
@@ -2375,8 +2453,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             who = e.fields.get("TargetUserName", "")
             if any(lt.startswith(t) for t in w88_types) and any(p in pkg for p in w88_pkgs) \
                     and not who.endswith("$") and who.lower() not in w88_ignore:
-                _tag(e, R["WIN-0088"])
-                e.set_field("AuthPackage", "NTLM")
+                if _tag(e, R["WIN-0088"]):
+                    e.set_field("AuthPackage", "NTLM")
         if eid == w91_id:
             user = e.fields.get("SubjectUserName", "")
             privs = e.fields.get("PrivilegeList", "")
@@ -2403,12 +2481,12 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     w140_id = _pt("SIGMA-WIN-0140", "eventId")
     for key, anchor, count, first in find_bursts(
         (i for i in win if events[i].fields.get("EventID") == w140_id), ts,
-            lambda i: events[i].fields.get("IpAddress") or events[i].fields.get("TargetUserName", ""),
+            lambda i: _address(events[i].fields.get("IpAddress", "")) or events[i].fields.get("TargetUserName", ""),
             _pn("SIGMA-WIN-0140", "window"), _pn("SIGMA-WIN-0140", "threshold")):
-        _tag(events[anchor], R["WIN-0140"])
-        events[anchor].set_field("burst.count", str(count))
-        if is_public_ip(key):
-            attackers.setdefault(key, "4625 burst")
+        if _tag(events[anchor], R["WIN-0140"]):
+            events[anchor].set_field("burst.count", str(count))
+            if is_public_ip(key):
+                attackers.setdefault(key, "4625 burst")
 
     # --- Linux syslog
     lnx = fam_of["syslog"]
@@ -2428,11 +2506,11 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         if (prog in ("audit", "auditd") and hist.search(e.raw) and e.fields.get("op", "").lower() in l30_ops) \
                 or (prog not in ("audit", "auditd") and hist.search(e.raw)
                     and rx_hist_removal.search(e.raw)):
-            _tag(e, R["LNX-0030"])
-            e.set_field("tactic", "defense evasion")
-            if not e.msg.startswith("shell history"):
-                path = e.fields.get("path") or e.fields.get("name") or ""
-                e.msg = f"shell history file truncated — {path or e.msg}"
+            if _tag(e, R["LNX-0030"]):
+                e.set_field("tactic", "defense evasion")
+                if not e.msg.startswith("shell history"):
+                    path = e.fields.get("path") or e.fields.get("name") or ""
+                    e.msg = f"shell history file truncated — {path or e.msg}"
         if prog == l41_prog and rx_shell.search(e.raw):
             _tag(e, R["LNX-0041"])
         if prog in l50_progs or rx_useradd.search(e.raw):
@@ -2442,10 +2520,10 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         (i for i in lnx if events[i].fields.get("program", "").lower() == l45_prog
             and events[i].fields.get("result", "").lower() in l45_results), ts,
             lambda i: events[i].fields.get("src_ip", ""), _pn("SIGMA-LNX-0045", "window"), _pn("SIGMA-LNX-0045", "threshold")):
-        _tag(events[anchor], R["LNX-0045"])
-        events[anchor].set_field("burst.count", str(count))
-        if is_public_ip(ip):
-            attackers.setdefault(ip, "ssh brute force")
+        if _tag(events[anchor], R["LNX-0045"]):
+            events[anchor].set_field("burst.count", str(count))
+            if is_public_ip(ip):
+                attackers.setdefault(ip, "ssh brute force")
 
     # --- Kubernetes
     k8s = fam_of["k8s.audit"]
@@ -2468,8 +2546,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     for _, anchor, count, first in find_bursts(
         (i for i in k8s if events[i].fields.get("responseStatus") == k25_status), ts,
             lambda i: events[i].user, _pn("SIGMA-K8S-0025", "window"), _pn("SIGMA-K8S-0025", "threshold")):
-        _tag(events[anchor], R["K8S-0025"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["K8S-0025"]):
+            events[anchor].set_field("burst.count", str(count))
 
     # --- Application JSON lines
     app = fam_of["app.jsonl"]
@@ -2480,59 +2558,53 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         rows = e.fields.get("rows") or e.fields.get("row_count") or e.fields.get("records") or ""
         try:
             rows_n = int(float(rows.replace(",", ""))) if rows else 0
-        except ValueError:
+        except (ValueError, OverflowError):   # "1e999" parses to infinity
             rows_n = 0
         if any(k in evname for k in a55_keywords) and rows_n >= a55_rows:
-            _tag(e, R["APP-0055"])
-            e.set_field("pii", e.fields.get("pii", "yes"))
-            dest = e.fields.get("dest") or e.fields.get("path") or ""
-            e.msg = f"bulk export completed — {rows_n:,} customer records" + (f" to {dest}" if dest else "")
+            if _tag(e, R["APP-0055"]):
+                e.set_field("pii", e.fields.get("pii", "yes"))
+                dest = e.fields.get("dest") or e.fields.get("path") or ""
+                e.msg = f"bulk export completed — {rows_n:,} customer records" + (f" to {dest}" if dest else "")
     rx_auth_fail = _prx("SIGMA-APP-0061", "pattern", _AUTH_FAIL)
     for _, anchor, count, first in find_bursts(
         (i for i in app if rx_auth_fail.search(events[i].msg)), ts,
             lambda i: events[i].host or "app", _pn("SIGMA-APP-0061", "window"), _pn("SIGMA-APP-0061", "threshold")):
-        _tag(events[anchor], R["APP-0061"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["APP-0061"]):
+            events[anchor].set_field("burst.count", str(count))
 
     # --- Network / firewall (delimited or firewall.* families)
+    flows = _net_flows(events, net)
+    n27_deny = _pl("SIGMA-NET-0027", "denyActions")
+    denied = {i: src for i, action, src, _, _, web_row in flows if src and not web_row and action in n27_deny}
+    for ip, anchor, count, first in find_bursts(
+        denied, ts, denied.__getitem__, _pn("SIGMA-NET-0027", "window"), _pn("SIGMA-NET-0027", "threshold")):
+        if _tag(events[anchor], R["NET-0027"]):
+            events[anchor].set_field("burst.count", str(count))
+            if is_public_ip(ip):
+                attackers.setdefault(ip, "port scan")
     n19_allow = _pl("SIGMA-NET-0019", "allowActions")
     n22_allow, n22_min = _pl("SIGMA-NET-0022", "allowActions"), _pn("SIGMA-NET-0022", "minBytes")
     n22_mult, n22_minflows = _pn("SIGMA-NET-0022", "p99Multiplier"), _pn("SIGMA-NET-0022", "p99MinFlows")
     # per-host p99 outbound bytes for anomaly threshold
     by_host: dict[str, list[float]] = defaultdict(list)
-    for i in net:
-        e = events[i]
-        b = e.fields.get("bytes", "")
-        if b.isdigit():
-            by_host[e.fields.get("src", "")].append(float(b))
+    for _, _, src, _, sent, _ in flows:
+        if sent is not None:
+            by_host[src].append(float(sent))
     p99: dict[str, float] = {h: float(np.percentile(np.asarray(v), 99)) if len(v) >= n22_minflows else 0.0 for h, v in by_host.items()}
-    for i in net:
-        e = events[i]
-        action = e.fields.get("action", "").lower()
-        dst = e.fields.get("dst", "")
-        src = e.fields.get("src", "")
-        b = e.fields.get("bytes", "")
-        bytes_n = int(b) if b.isdigit() else 0
-        if action in n19_allow and dst in attackers:
-            _tag(e, R["NET-0019"])
-            e.set_field("dst.reputation", attackers[dst])
-            e.set_field_default("direction", "outbound")
-        if action in n22_allow and is_public_ip(dst) and bytes_n > 0:
-            thr = max(n22_min, n22_mult * p99.get(src, 0.0))
-            if bytes_n >= thr:
-                _tag(e, R["NET-0022"])
-                e.set_field("bytes_human", _fmt_bytes(bytes_n))
+    for i, action, src, dst, sent, _ in flows:
+        if dst in attackers and action in n19_allow:
+            e = events[i]
+            if _tag(e, R["NET-0019"]):
+                e.set_field("dst.reputation", attackers[dst])
                 e.set_field_default("direction", "outbound")
-                port = e.fields.get("dst_port", "")
-                e.msg = f"{e.fields.get('action', 'ALLOW')} {src} → {dst}{':' + port if port else ''} — {_fmt_bytes(bytes_n)}"
-    n27_deny = _pl("SIGMA-NET-0027", "denyActions")
-    for ip, anchor, count, first in find_bursts(
-        (i for i in net if events[i].fields.get("action", "").lower() in n27_deny), ts,
-            lambda i: events[i].fields.get("src", ""), _pn("SIGMA-NET-0027", "window"), _pn("SIGMA-NET-0027", "threshold")):
-        _tag(events[anchor], R["NET-0027"])
-        events[anchor].set_field("burst.count", str(count))
-        if is_public_ip(ip):
-            attackers.setdefault(ip, "port scan")
+        if sent and sent >= n22_min and action in n22_allow and is_public_ip(dst) \
+                and sent >= n22_mult * p99.get(src, 0.0):
+            e = events[i]
+            if _tag(e, R["NET-0022"]):
+                e.set_field("bytes_human", _fmt_bytes(sent))
+                e.set_field_default("direction", "outbound")
+                port = _cloud_get(e.fields, *_NET_PORT)
+                e.msg = f"{e.fields.get('action', 'ALLOW')} {src} → {dst}{':' + port if port else ''} — {_fmt_bytes(sent)}"
 
 
     _tick(35.0)
@@ -2546,9 +2618,9 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     for ip, anchor, count, first in find_bursts(
         (i for i in web if events[i].fields.get("http.status", "").lower() in w71_statuses), ts,
             lambda i: events[i].fields.get("src_ip", ""), _pn("SIGMA-WEB-0071", "window"), _pn("SIGMA-WEB-0071", "threshold")):
-        _tag(events[anchor], R["WEB-0071"])
-        events[anchor].set_field("burst.count", str(count))
-        attackers.setdefault(ip, "403 burst")
+        if _tag(events[anchor], R["WEB-0071"]):
+            events[anchor].set_field("burst.count", str(count))
+            attackers.setdefault(ip, "403 burst")
     rx_webshell = _prx("SIGMA-WEB-0075", "pattern", _WEBSHELL)
     rx_jndi = _prx("SIGMA-WEB-0079", "pattern", _JNDI)
     w84_min = _pn("SIGMA-WEB-0084", "minLength")
@@ -2564,15 +2636,15 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             continue
         path = e.fields.get("http.path", "")
         if path and rx_webshell.search(path):
-            _tag(e, R["WEB-0075"])
-            attackers.setdefault(e.fields.get("src_ip", ""), "webshell request")
+            if _tag(e, R["WEB-0075"]):
+                attackers.setdefault(e.fields.get("src_ip", ""), "webshell request")
         if (path and rx_jndi.search(path)) or rx_jndi.search(e.fields.get("user_agent", "")) or rx_jndi.search(e.raw):
-            _tag(e, R["WEB-0079"])
-            e.set_field("tactic", "exploitation")
-            attackers.setdefault(e.fields.get("src_ip", ""), "jndi injection")
+            if _tag(e, R["WEB-0079"]):
+                e.set_field("tactic", "exploitation")
+                attackers.setdefault(e.fields.get("src_ip", ""), "jndi injection")
         if len(path) >= w84_min:
-            _tag(e, R["WEB-0084"])
-            e.set_field("path.length", str(len(path)))
+            if _tag(e, R["WEB-0084"]):
+                e.set_field("path.length", str(len(path)))
 
     # --- sign-in outside business hours. The hour comes from the ts ARRAY, not from re-parsing the
     #     timestamp text: run_rules already has it, and an unstamped event (ts 0.0) must never be read
@@ -2616,21 +2688,21 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         if eid in w160_ids:
             _tag(e, R["WIN-0160"], "critical" if eid in w160_severe else None)
         if eid in w175_ids:
-            _tag(e, R["WIN-0175"])
-            e.set_field_default("tactic", "persistence")
+            if _tag(e, R["WIN-0175"]):
+                e.set_field_default("tactic", "persistence")
         if eid in w180_ids:
-            _tag(e, R["WIN-0180"])
-            e.set_field_default("tactic", "persistence")
+            if _tag(e, R["WIN-0180"]):
+                e.set_field_default("tactic", "persistence")
         if eid == w185_id and rx_recovery.search(e.fields.get("CommandLine", "") + " " + e.fields.get("NewProcessName", "")):
-            _tag(e, R["WIN-0185"])
-            e.set_field("tactic", "impact")
+            if _tag(e, R["WIN-0185"]):
+                e.set_field("tactic", "impact")
         if eid == a230_win_id and any(e.fields.get("LogonType", "").startswith(t) for t in a230_types) and _outside_hours(i):
-            _tag(e, R["AUTH-0230"])
-            e.set_field("signin.hour", f"{int((float(ts[i]) // 3600) % 24):02d}:00 UTC")
+            if _tag(e, R["AUTH-0230"]):
+                e.set_field("signin.hour", f"{int((float(ts[i]) // 3600) % 24):02d}:00 UTC")
         if eid == w191_id and e.fields.get("PreAuthType", "").strip().lower() in w191_values \
                 and not e.fields.get("TargetUserName", "").endswith("$"):
-            _tag(e, R["WIN-0191"])
-            e.set_field_default("tactic", "credential access")
+            if _tag(e, R["WIN-0191"]):
+                e.set_field_default("tactic", "credential access")
         if eid == w192_id:
             # A DC replicating to another DC is a computer account, and it is the entire normal volume
             # of 4662. Anything else asking for these rights is asking for every password in the domain.
@@ -2639,34 +2711,34 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
                     and not (w192_prefixes and who.startswith(w192_prefixes)):
                 props = (e.fields.get("Properties", "") + " " + e.raw).lower()
                 if any(g in props for g in w192_guids):
-                    _tag(e, R["WIN-0192"])
-                    e.set_field("tactic", "credential access")
+                    if _tag(e, R["WIN-0192"]):
+                        e.set_field("tactic", "credential access")
         if eid in w245_ids:
             parent = e.fields.get("ParentProcessName") or e.fields.get("ParentImage", "")
             child = e.fields.get("NewProcessName") or e.fields.get("Image", "")
             if parent and child and rx_parent.search(parent) and rx_child.search(child):
-                _tag(e, R["WIN-0245"])
-                e.set_field_default("tactic", "execution")
+                if _tag(e, R["WIN-0245"]):
+                    e.set_field_default("tactic", "execution")
     w170_id = _pt("SIGMA-WIN-0170", "eventId")
     for ip, anchor, count, first in find_distinct_bursts(
         (i for i in win if events[i].fields.get("EventID") == w170_id), ts,
-            lambda i: events[i].fields.get("IpAddress", ""),
+            lambda i: _address(events[i].fields.get("IpAddress", "")),
             lambda i: events[i].fields.get("TargetUserName", "").lower(),
             _pn("SIGMA-WIN-0170", "window"), _pn("SIGMA-WIN-0170", "distinctAccounts")):
         ev = events[anchor]
-        _tag(ev, R["WIN-0170"])
-        ev.set_field("spray.accounts", str(count))
-        ev.msg = f"password spray — {count} different accounts failed from {ip}"
-        if is_public_ip(ip):
-            attackers.setdefault(ip, "password spray")
+        if _tag(ev, R["WIN-0170"]):
+            ev.set_field("spray.accounts", str(count))
+            ev.msg = f"password spray — {count} different accounts failed from {ip}"
+            if is_public_ip(ip):
+                attackers.setdefault(ip, "password spray")
     w190_id, w190_enc = _pt("SIGMA-WIN-0190", "eventId"), _pl("SIGMA-WIN-0190", "encryptionTypes")
     for _, anchor, count, first in find_bursts(
         (i for i in win if events[i].fields.get("EventID") == w190_id
             and events[i].fields.get("TicketEncryptionType", "").lower() in w190_enc), ts,
             lambda i: events[i].fields.get("SubjectUserName") or events[i].user or "kerberos",
             _pn("SIGMA-WIN-0190", "window"), _pn("SIGMA-WIN-0190", "threshold")):
-        _tag(events[anchor], R["WIN-0190"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["WIN-0190"]):
+            events[anchor].set_field("burst.count", str(count))
 
     # --- Linux (continued): one pass, four regexes, each gated on its own rule
     lnx = fam_of["syslog"]
@@ -2685,11 +2757,11 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         e = events[i]
         raw = e.raw
         if rx_pipe_shell.search(raw):
-            _tag(e, R["LNX-0080"])
-            e.set_field_default("tactic", "execution")
+            if _tag(e, R["LNX-0080"]):
+                e.set_field_default("tactic", "execution")
         if rx_log_destroy.search(raw):
-            _tag(e, R["LNX-0090"])
-            e.set_field_default("tactic", "defense evasion")
+            if _tag(e, R["LNX-0090"]):
+                e.set_field_default("tactic", "defense evasion")
         # The account test FIRST: it is a handful of dict lookups against a small set, and it dismisses
         # every line that is not about a service account before the shell regex is ever compiled against
         # it. The other order would run a regex over every syslog line in the pool.
@@ -2703,19 +2775,19 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
                         who = v.lower()
                         break
             if who and rx_shell_exec.search(raw):
-                _tag(e, R["LNX-0085"])
-                e.set_field("tactic", "execution")
-                e.set_field_default("shell.account", who)
+                if _tag(e, R["LNX-0085"]):
+                    e.set_field("tactic", "execution")
+                    e.set_field_default("shell.account", who)
         if rx_revshell.search(raw):
-            _tag(e, R["LNX-0060"])
-            e.set_field("tactic", "command and control")
+            if _tag(e, R["LNX-0060"]):
+                e.set_field("tactic", "command and control")
         if (rx_persist.search(raw) or e.fields.get("program", "").lower() in l65_progs and rx_persist.search(e.msg)) \
                 and not rx_persist_routine.search(raw):
-            _tag(e, R["LNX-0065"])
-            e.set_field_default("tactic", "persistence")
+            if _tag(e, R["LNX-0065"]):
+                e.set_field_default("tactic", "persistence")
         if rx_suid.search(raw):
-            _tag(e, R["LNX-0070"])
-            e.set_field_default("tactic", "privilege escalation")
+            if _tag(e, R["LNX-0070"]):
+                e.set_field_default("tactic", "privilege escalation")
         if rx_kmod.search(raw):
             _tag(e, R["LNX-0075"])
 
@@ -2737,18 +2809,18 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             if arn.find("assumed-role/") >= 0 and session.startswith(a100_prefix):
                 caller = e.fields.get("sourceIPAddress", "")
                 if caller and not any(x in caller.lower() for x in a100_ignore) and is_public_ip(caller):
-                    _tag(e, R["AWS-0100"])
-                    e.set_field("tactic", "credential access")
-                    e.set_field_default("instance.session", session)
+                    if _tag(e, R["AWS-0100"]):
+                        e.set_field("tactic", "credential access")
+                        e.set_field_default("instance.session", session)
         if lname in a80_names and any(m in e.raw for m in a80_markers):
-            _tag(e, R["AWS-0080"])
-            e.set_field("exposure", "public")
+            if _tag(e, R["AWS-0080"]):
+                e.set_field("exposure", "public")
         if lname in a90_names and any(m in e.raw for m in a90_markers):
-            _tag(e, R["AWS-0090"])
-            e.set_field("tactic", "exfiltration")
+            if _tag(e, R["AWS-0090"]):
+                e.set_field("tactic", "exfiltration")
         if lname in a95_names:
-            _tag(e, R["AWS-0095"])
-            e.set_field("tactic", "defense evasion")
+            if _tag(e, R["AWS-0095"]):
+                e.set_field("tactic", "defense evasion")
         if name == a230_ct_name and e.fields.get("result", "").lower() == "success" and _outside_hours(i):
             _tag(e, R["AUTH-0230"])
     a85_names = _pl("SIGMA-AWS-0085", "eventNames")
@@ -2756,23 +2828,24 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         (i for i in ct if events[i].fields.get("eventName", "").lower() in a85_names), ts,
             lambda i: events[i].user or events[i].fields.get("userIdentity.arn", ""),
             _pn("SIGMA-AWS-0085", "window"), _pn("SIGMA-AWS-0085", "threshold")):
-        _tag(events[anchor], R["AWS-0085"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["AWS-0085"]):
+            events[anchor].set_field("burst.count", str(count))
 
     # --- Kubernetes (continued)
     k30_res, k30_verbs, k30_roles = _pl("SIGMA-K8S-0030", "resources"), _pl("SIGMA-K8S-0030", "verbs"), _pl("SIGMA-K8S-0030", "roles")
+    rx_k30_role = re.compile("(?<![\\w-])(?:" + "|".join(re.escape(r) for r in k30_roles) + ")(?!\\w)")
     k35_users, k35_groups = _pl("SIGMA-K8S-0035", "users"), _pl("SIGMA-K8S-0035", "groups")
     k40_res, k40_verb, k40_markers = _pt("SIGMA-K8S-0040", "resource"), _pt("SIGMA-K8S-0040", "verb"), _pl("SIGMA-K8S-0040", "markers", lower=False)
     for i in (k8s if full else ()):
         e = events[i]
         if e.fields.get("resource", "") == k40_res and e.fields.get("verb", "") == k40_verb \
                 and any(m.replace(" ", "") in e.raw.replace(" ", "") for m in k40_markers):
-            _tag(e, R["K8S-0040"])
-            e.set_field_default("tactic", "privilege escalation")
+            if _tag(e, R["K8S-0040"]):
+                e.set_field_default("tactic", "privilege escalation")
         if e.fields.get("resource", "").lower() in k30_res and e.fields.get("verb", "").lower() in k30_verbs \
-                and any(r in e.raw.lower() for r in k30_roles):
-            _tag(e, R["K8S-0030"])
-            e.set_field("tactic", "privilege escalation")
+                and _binds_role(e.raw.lower(), rx_k30_role):
+            if _tag(e, R["K8S-0030"]):
+                e.set_field("tactic", "privilege escalation")
         if e.user.lower() in k35_users or any(g in e.raw.lower() for g in k35_groups):
             _tag(e, R["K8S-0035"])
 
@@ -2780,33 +2853,35 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     mail = fam_of["mail.message"]
     m10_fields, m10_fails = _pl("SIGMA-MAIL-0010", "verdictFields", lower=False), _pl("SIGMA-MAIL-0010", "failValues")
     rx_attach = _prx("SIGMA-MAIL-0014", "pattern", _ATTACHMENT_BAD)
-    m18_field, m18_ignore = _pt("SIGMA-MAIL-0018", "mismatchField"), _pl("SIGMA-MAIL-0018", "ignoreDomains")
+    m18_field = _pt("SIGMA-MAIL-0018", "mismatchField")
+    m18_ignore = [d for d in _pl("SIGMA-MAIL-0018", "ignoreDomains") if d != "-"]   # "-" = nobody
     rx_double_ext = _prx("SIGMA-MAIL-0022", "pattern", _DOUBLE_EXT)
     for i in (mail if full else ()):
         e = events[i]
         if e.fields.get(m18_field, "").lower() in ("yes", "true", "1"):
             dom = e.fields.get("from_domain", "").lower()
-            if not (dom and any(x and x in dom for x in m18_ignore)):
-                _tag(e, R["MAIL-0018"])
-                e.set_field_default("tactic", "initial access")
-                e.set_field_default("reply.domain", e.fields.get("reply_to", "")[:80])
+            if not (dom and any(x in dom for x in m18_ignore)):
+                if _tag(e, R["MAIL-0018"]):
+                    e.set_field_default("tactic", "initial access")
+                    e.set_field_default("reply.domain", e.fields.get("reply_to", "")[:80])
         for f in m10_fields:
             v = e.fields.get(f, "").lower()
             if v and any(x in v for x in m10_fails):
-                _tag(e, R["MAIL-0010"])
-                e.set_field("auth.verdict", f"{f}={v[:40]}")
+                if _tag(e, R["MAIL-0010"]):
+                    e.set_field("auth.verdict", f"{f}={v[:40]}")
                 break
         names = e.fields.get("attachments") or e.fields.get("attachment_names") or e.fields.get("attachment", "")
         if names and rx_attach.search(names):
-            _tag(e, R["MAIL-0014"])
-            e.set_field_default("tactic", "initial access")
+            if _tag(e, R["MAIL-0014"]):
+                e.set_field_default("tactic", "initial access")
         if names and rx_double_ext.search(names):
-            _tag(e, R["MAIL-0022"])
-            e.set_field_default("tactic", "initial access")
+            if _tag(e, R["MAIL-0022"]):
+                e.set_field_default("tactic", "initial access")
 
     # --- packet captures
     pcap = fam_of["network.pcap"]
     p10_min = _pn("SIGMA-PCAP-0010", "minLength")
+    p10_ignore = _pl("SIGMA-PCAP-0010", "ignoreSuffixes")
     rx_long_label = _prx("SIGMA-PCAP-0010", "pattern", _LONG_LABEL)
     p18_ports = set(_pl("SIGMA-PCAP-0018", "ports"))
     rx_sni = _prx("SIGMA-PCAP-0022", "pattern", _SUSPICIOUS_SNI)
@@ -2815,13 +2890,13 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         e = events[i]
         f = e.fields
         q = f.get("dns_query", "")
-        if q and (len(q) >= p10_min or rx_long_label.search(q)):
-            _tag(e, R["PCAP-0010"])
-            e.set_field("dns.query_length", str(len(q)))
+        if q and (len(q) >= p10_min or rx_long_label.search(q)) and not q.lower().rstrip(".").endswith(p10_ignore):
+            if _tag(e, R["PCAP-0010"]):
+                e.set_field("dns.query_length", str(len(q)))
         dport = f.get("dst_port", "")
         if dport in p18_ports and f.get("protocol") == "TCP" and f.get("payload_len", "0") != "0":
-            _tag(e, R["PCAP-0018"])
-            e.set_field_default("encrypted", "no")
+            if _tag(e, R["PCAP-0018"]):
+                e.set_field_default("encrypted", "no")
         sni = f.get("tls_sni", "")
         if sni:
             if rx_sni.search(sni):
@@ -2831,8 +2906,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     for ip, anchor, count, first in find_bursts(
         (i for i in pcap if events[i].fields.get("dns_qr") == "query"), ts,
             lambda i: events[i].fields.get("src_ip", ""), _pn("SIGMA-PCAP-0014", "window"), _pn("SIGMA-PCAP-0014", "threshold")):
-        _tag(events[anchor], R["PCAP-0014"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["PCAP-0014"]):
+            events[anchor].set_field("burst.count", str(count))
     p26_flags = _pt("SIGMA-PCAP-0026", "flags").upper()
     for ip, anchor, count, first in find_distinct_bursts(
         (i for i in pcap if events[i].fields.get("tcp_flags", "").upper() == p26_flags), ts,
@@ -2840,11 +2915,11 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             lambda i: events[i].fields.get("dst_port", ""),
             _pn("SIGMA-PCAP-0026", "window"), _pn("SIGMA-PCAP-0026", "distinctPorts")):
         ev = events[anchor]
-        _tag(ev, R["PCAP-0026"])
-        ev.set_field("scan.ports", str(count))
-        ev.msg = f"port scan — {count} different ports probed from {ip}"
-        if is_public_ip(ip):
-            attackers.setdefault(ip, "port scan")
+        if _tag(ev, R["PCAP-0026"]):
+            ev.set_field("scan.ports", str(count))
+            ev.msg = f"port scan — {count} different ports probed from {ip}"
+            if is_public_ip(ip):
+                attackers.setdefault(ip, "port scan")
 
     _tick(55.0)
     # --- any source: secrets and encoded commands.
@@ -2882,8 +2957,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
                     if rule is a70_rule:
                         if not _secret_real(raw, rx, s70_public, s70_placeholders):
                             continue
-                    _tag(e, rule, level)
-                    e.set_field_default("tactic", tactic)
+                    if _tag(e, rule, level):
+                        e.set_field_default("tactic", tactic)
 
 
     _tick(80.0)
@@ -2929,27 +3004,27 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             _tag(e, R["WIN-0205"])
         if eid in w210_ids:
             _tag(e, R["WIN-0210"])
-        if eid in w215_ids and rx_wdigest.search(f.get("ObjectName", "") + " " + f.get("CommandLine", "")
-                                                 + " " + f.get("TargetObject", "")):
-            _tag(e, R["WIN-0215"])
-            e.set_field("tactic", "credential access")
+        if eid in w215_ids and rx_wdigest.search(" ".join((f.get("ObjectName", ""), f.get("ObjectValueName", ""),
+                                                           f.get("CommandLine", ""), f.get("TargetObject", "")))):
+            if _tag(e, R["WIN-0215"]):
+                e.set_field("tactic", "credential access")
         if eid == w220_id and rx_ps.search(f.get("ScriptBlockText", "") or e.raw):
             _tag(e, R["WIN-0220"])
         if eid == w225_id and any(f.get("LogonType", "").startswith(t) for t in w225_types) \
                 and is_public_ip(f.get("IpAddress", "")):
-            _tag(e, R["WIN-0225"])
-            attackers.setdefault(f.get("IpAddress", ""), "remote desktop logon")
+            if _tag(e, R["WIN-0225"]):
+                attackers.setdefault(f.get("IpAddress", ""), "remote desktop logon")
         if eid in w230_ids:
             _tag(e, R["WIN-0230"])
         if eid == w235_id:
-            _tag(e, R["WIN-0235"])
-            e.set_field_default("tactic", "defense evasion")
+            if _tag(e, R["WIN-0235"]):
+                e.set_field_default("tactic", "defense evasion")
         if eid in w250_ids and rx_share.search(f.get("ShareName", "") or f.get("RelativeTargetName", "")):
-            _tag(e, R["WIN-0250"])
-            e.set_field_default("tactic", "lateral movement")
+            if _tag(e, R["WIN-0250"]):
+                e.set_field_default("tactic", "lateral movement")
         if eid in w255_ids and rx_lsass.search(f.get("ObjectName", "") or f.get("TargetImage", "")):
-            _tag(e, R["WIN-0255"])
-            e.set_field("tactic", "credential access")
+            if _tag(e, R["WIN-0255"]):
+                e.set_field("tactic", "credential access")
 
     # --- the cloud bucket: Azure sign-in / audit, Microsoft 365 unified audit, Defender alerts
     cloud = app + net
@@ -2975,7 +3050,9 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     m34_fields = _pl("SIGMA-M365-0034", "fields", lower=False)
     m34_contained = _pl("SIGMA-M365-0034", "containedValues")
     rx_verdict = _prx("SIGMA-M365-0034", "pattern", _THREAT_VERDICT)
-    m38_ops = _pl("SIGMA-M365-0038", "operations")
+    # "Set-Mailbox -AuditEnabled" = that operation, with that parameter set to false
+    m38_ops = [(op, re.compile(re.escape(arg) + r"\W.{0,40}?\bfalse\b", re.I | re.S) if arg else None)
+               for op, _, arg in (x.partition(" -") for x in _pl("SIGMA-M365-0038", "operations"))]
     for i in (cloud if full else ()):
         e = events[i]
         f = e.fields
@@ -2987,34 +3064,34 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         if op:
             lop = op.lower()
             if any(x in lop for x in az30_ops):
-                _tag(e, R["AZURE-0030"])
-                e.set_field_default("tactic", "persistence")
+                if _tag(e, R["AZURE-0030"]):
+                    e.set_field_default("tactic", "persistence")
             if any(x in lop for x in az34_ops) and any(r in e.raw.lower() for r in az34_roles):
-                _tag(e, R["AZURE-0034"])
-                e.set_field_default("tactic", "privilege escalation")
+                if _tag(e, R["AZURE-0034"]):
+                    e.set_field_default("tactic", "privilege escalation")
             if any(x in lop for x in az38_ops):
                 _tag(e, R["AZURE-0038"])
             if any(x in lop for x in az46_ops):
-                _tag(e, R["AZURE-0046"])
-                e.set_field_default("tactic", "defense evasion")
+                if _tag(e, R["AZURE-0046"]):
+                    e.set_field_default("tactic", "defense evasion")
             if any(x in lop for x in m14_ops):
                 _tag(e, R["M365-0014"])
             if any(x in lop for x in m18_ops) and rx_forward.search(e.raw):
-                _tag(e, R["M365-0018"])
-                e.set_field("tactic", "collection")
+                if _tag(e, R["M365-0018"]):
+                    e.set_field("tactic", "collection")
             if any(x in lop for x in m22_ops):
                 _tag(e, R["M365-0022"])
             if any(x in lop for x in m26_ops):
-                _tag(e, R["M365-0026"])
-                e.set_field_default("exposure", "external")
-            if any(x in lop for x in m38_ops):
-                _tag(e, R["M365-0038"])
-                e.set_field("tactic", "defense evasion")
+                if _tag(e, R["M365-0026"]):
+                    e.set_field_default("exposure", "external")
+            if any(x in lop and (off is None or off.search(e.raw)) for x, off in m38_ops):
+                if _tag(e, R["M365-0038"]):
+                    e.set_field("tactic", "defense evasion")
         for rf in az10_fields:
             v = f.get(rf, "").lower()
             if v and v in az10_levels:
-                _tag(e, R["AZURE-0010"])
-                e.set_field_default("risk", v)
+                if _tag(e, R["AZURE-0010"]):
+                    e.set_field_default("risk", v)
                 break
         if client_app and client_app.lower() in az14_apps:
             _tag(e, R["AZURE-0014"])
@@ -3027,8 +3104,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             proto = _cloud_get(f, *az50_fields).lower().replace("_", "").replace("-", "")
             if (proto and any(p.replace(" ", "").replace("_", "").replace("-", "") in proto.replace(" ", "")
                               for p in az50_protocols)) or (result and result in az50_results):
-                _tag(e, R["AZURE-0050"])
-                e.set_field_default("tactic", "initial access")
+                if _tag(e, R["AZURE-0050"]):
+                    e.set_field_default("tactic", "initial access")
         if any(f.get(m) for m in m10_markers):
             sev = (f.get(m10_sev_field) or f.get(m10_sev_field.lower()) or "").lower()
             if sev in m10_sevs:
@@ -3039,10 +3116,10 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
                 # A verdict the platform ACTED on is a different claim from one it merely recorded.
                 blocked = any(c in " ".join(f.get(x, "") for x in m34_fields).lower()
                               for c in m34_contained)
-                _tag(e, R["M365-0034"], "medium" if blocked else None)
-                e.set_field_default("verdict", v[:60])
-                if blocked:
-                    e.set_field_default("containment", "stopped by the mail platform")
+                if _tag(e, R["M365-0034"], "medium" if blocked else None):
+                    e.set_field_default("verdict", v[:60])
+                    if blocked:
+                        e.set_field_default("containment", "stopped by the mail platform")
                 break
     # Azure sign-in failure burst, distinct countries, and bulk file operations.
     az26_ok = _pt("SIGMA-AZURE-0026", "successResult")
@@ -3050,8 +3127,8 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         (i for i in cloud
          if _cloud_get(events[i].fields, "resultType", "ResultType", "properties.resultType") not in ("", az26_ok)), ts,
             lambda i: _cloud_identity(events[i]), _pn("SIGMA-AZURE-0026", "window"), _pn("SIGMA-AZURE-0026", "threshold")):
-        _tag(events[anchor], R["AZURE-0026"])
-        events[anchor].set_field("burst.count", str(count))
+        if _tag(events[anchor], R["AZURE-0026"]):
+            events[anchor].set_field("burst.count", str(count))
     az42_fields = _pl("SIGMA-AZURE-0042", "countryFields", lower=False)
     for who, anchor, count, first in find_distinct_bursts(
         (i for i in cloud if _cloud_get(events[i].fields, *az42_fields)), ts,
@@ -3059,9 +3136,9 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             lambda i: _cloud_get(events[i].fields, *az42_fields).lower(),
             _pn("SIGMA-AZURE-0042", "window"), _pn("SIGMA-AZURE-0042", "distinctCountries")):
         ev = events[anchor]
-        _tag(ev, R["AZURE-0042"])
-        ev.set_field("signin.countries", str(count))
-        ev.msg = f"{who} signed in from {count} different countries"
+        if _tag(ev, R["AZURE-0042"]):
+            ev.set_field("signin.countries", str(count))
+            ev.msg = f"{who} signed in from {count} different countries"
     # MFA prompt bombing: the password is already right, so each of these is the attacker asking the
     # owner to approve. One is a mistyped phone; five in ten minutes is somebody waiting for fatigue.
     az54_results = _pl("SIGMA-AZURE-0054", "resultTypes")
@@ -3070,17 +3147,17 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
          if _cloud_get(events[i].fields, "resultType", "ResultType", "properties.resultType") in az54_results), ts,
             lambda i: _cloud_identity(events[i]), _pn("SIGMA-AZURE-0054", "window"), _pn("SIGMA-AZURE-0054", "threshold")):
         ev = events[anchor]
-        _tag(ev, R["AZURE-0054"])
-        ev.set_field("mfa.prompts", str(count))
-        ev.msg = f"{_cloud_identity(ev) or 'account'} denied {count} second-factor prompts in one window"
+        if _tag(ev, R["AZURE-0054"]):
+            ev.set_field("mfa.prompts", str(count))
+            ev.msg = f"{_cloud_identity(ev) or 'account'} denied {count} second-factor prompts in one window"
     m30_ops = _pl("SIGMA-M365-0030", "operations")
     for _, anchor, count, first in find_bursts(
         (i for i in cloud
          if _cloud_get(events[i].fields, "Operation", "operationName", "OperationName").lower() in m30_ops), ts,
             lambda i: _cloud_identity(events[i]), _pn("SIGMA-M365-0030", "window"), _pn("SIGMA-M365-0030", "threshold")):
-        _tag(events[anchor], R["M365-0030"])
-        events[anchor].set_field("burst.count", str(count))
-        events[anchor].set_field_default("tactic", "exfiltration")
+        if _tag(events[anchor], R["M365-0030"]):
+            events[anchor].set_field("burst.count", str(count))
+            events[anchor].set_field_default("tactic", "exfiltration")
 
     # --- WIN-0195: the Windows half of SIGMA-AUTH-0111. Its own loop, AFTER every rule that can put an
     # address into `attackers` — a 401 burst, a scanner, an SSH brute force, a 4625 burst, a spray, a
@@ -3102,9 +3179,9 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             if not why or why.lower() not in w195_reasons \
                     or not any(f.get("LogonType", "").startswith(t) for t in w195_types):
                 continue
-            _tag(e, R["WIN-0195"])
-            e.set_field("src.reputation", why)
-            e.msg = f"{f.get('TargetUserName', 'account')} logged on from {ip} — the source of a {why}"
+            if _tag(e, R["WIN-0195"]):
+                e.set_field("src.reputation", why)
+                e.msg = f"{f.get('TargetUserName', 'account')} logged on from {ip} — the source of a {why}"
 
     # --- one account, many addresses. Deliberately across EVERY family that carries an authentication:
     # a credential in two pairs of hands rarely shows up in one log, and the whole point of a workspace
@@ -3116,9 +3193,12 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
         auth_idx, ts, lambda i: _auth_user(events[i], a240_ignore), lambda i: _auth_ip(events[i]),
             _pn("SIGMA-AUTH-0240", "window"), _pn("SIGMA-AUTH-0240", "distinctIps")):
         ev = events[anchor]
-        _tag(ev, R["AUTH-0240"])
-        ev.set_field("account.addresses", str(count))
-        ev.msg = f"{who} authenticated from {count} different addresses"
+        if _tag(ev, R["AUTH-0240"]):
+            ev.set_field("account.addresses", str(count))
+            a, b = ts[first], ts[anchor]
+            ok = {_auth_ip(events[i]) for i in auth_idx if a <= ts[i] <= b and _auth_ok(events[i])
+                  and _auth_user(events[i], a240_ignore) == who} - {""}
+            ev.msg = f"{who}: sign-in attempts from {count} different addresses, {len(ok)} of them successful"
     _tick(100.0)
     fired = sum(len(e.detections) for e in events)
     suppressed = _EXCLUDE.counts() if (_EXCLUDE is not None and not _EXCLUDE.empty) else {}  # type: ignore[attr-defined]

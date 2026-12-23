@@ -104,12 +104,12 @@ def _now() -> str:
 
 
 def _epoch(ts: str) -> float:
-    """Event timestamp → epoch seconds for the windowed (threshold) rules. Unparsable → 0.0, which simply
-    keeps that event out of every window instead of raising inside the rule engine."""
+    """Event timestamp → epoch seconds for the windowed (threshold) rules. Unparsable → infinity, which
+    `find_bursts` keeps out of every window."""
     try:
         return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
     except (TypeError, ValueError):
-        return 0.0
+        return float("inf")
 
 
 # ------------------------------------------------------------------ layer 1: static ReDoS screening
@@ -1075,7 +1075,8 @@ class RulesStore:
         matched = [i for i, e in enumerate(events) if pred(e)]
         if not matched:
             return []
-        ts = np.asarray([_epoch(events[i].ts) for i in range(len(events))], dtype=np.float64)
+        ts = np.full(len(events), np.inf)
+        ts[matched] = [_epoch(events[i].ts) for i in matched]
         group = (th.groupBy or "").strip()
 
         def key_of(i: int) -> str:
