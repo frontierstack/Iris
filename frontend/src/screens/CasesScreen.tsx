@@ -350,7 +350,7 @@ export function CasesScreen() {
                 role={isEdit ? undefined : 'link'}
                 tabIndex={isEdit ? undefined : 0}
                 onClick={() => { if (!isEdit) open(cs.id); }}
-                onKeyDown={(k) => { if (!isEdit && (k.key === 'Enter' || k.key === ' ')) { k.preventDefault(); open(cs.id); } }}
+                onKeyDown={(k) => { if (!isEdit && k.target === k.currentTarget && (k.key === 'Enter' || k.key === ' ')) { k.preventDefault(); open(cs.id); } }}
                 title={isEdit ? undefined : `Open ${cs.name}`}>
 
                 <div className="case-card__head">

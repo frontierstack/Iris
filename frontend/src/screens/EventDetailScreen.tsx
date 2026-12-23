@@ -1,13 +1,15 @@
 import { Icon } from '../components/icons';
 import { useQuery } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAiPanel } from '../components/AiPanelContext';
 import { NoteAboutButton } from '../components/CaseNotes';
 import { AddToCaseButton } from '../components/CaseSet';
-import { ErrorState, Loading, SevTag } from '../components/ui';
+import { ErrorState, FilterInput, Loading, SevTag } from '../components/ui';
 import { qk, useCase } from '../hooks/queries';
-import { cx, fmtClock, fmtTs, sevVar } from '../utils/format';
+import { entityTerm } from '../utils/dsl';
+import { cx, fmtClock, fmtInt, fmtTs, sevVar } from '../utils/format';
 
 /** Where this event sits in its original log file, with a few lines of context.
  *
@@ -58,16 +60,63 @@ function FileLocation({ eventId, raw, file }: { eventId: string; raw: string; fi
   );
 }
 
+const VALUE_CLIP = 600;
+/** One parsed field. A 17,000-character value on its own ran five screens long, so a long one opens clipped. */
+function FieldRow({ name, value }: { name: string; value: string }) {
+  const [full, setFull] = useState(false);
+  const clip = !full && value.length > VALUE_CLIP;
+  return (
+    <div className="field-kv">
+      <span className="field-kv__k">{name}</span>
+      <span className="field-kv__v" title={value.slice(0, VALUE_CLIP)}>
+        {value === '' ? '—' : clip ? `${value.slice(0, VALUE_CLIP)}… ` : value}
+        {clip && <button type="button" className="linklike" onClick={() => setFull(true)}>show all {fmtInt(value.length)} characters</button>}
+      </span>
+    </div>
+  );
+}
+
+/** Past this many fields the list gets a filter and scrolls in place: a 360-column export otherwise put
+ *  the raw line 6,000 pixels down the page. */
+const MANY_FIELDS = 40;
+function ParsedFields({ fields }: { fields: Record<string, string> }) {
+  const [filter, setFilter] = useState('');
+  const all = useMemo(() => Object.entries(fields), [fields]);
+  const many = all.length > MANY_FIELDS;
+  const needle = many ? filter.trim().toLowerCase() : '';
+  const shown = needle ? all.filter(([k, v]) => k.toLowerCase().includes(needle) || v.toLowerCase().includes(needle)) : all;
+  return (
+    <>
+      <div className="dpanel__head">
+        <span className="lbl">Parsed fields</span>
+        {many && <FilterInput value={filter} onChange={setFilter} placeholder="Filter by name or value" label="Filter parsed fields" />}
+        <span className="dpanel__meta"><span className="num">{needle ? `${shown.length} of ${all.length}` : all.length}</span></span>
+      </div>
+      {all.length === 0 ? <div className="dpanel__empty">No structured fields were extracted from this line.</div>
+        : shown.length === 0 ? <div className="dpanel__empty">No field matches “{filter}”.</div>
+        : (
+          <div className={cx('fields-grid', many && 'fields-grid--many')}>
+            {shown.map(([k, v]) => <FieldRow key={k} name={k} value={v} />)}
+          </div>
+        )}
+    </>
+  );
+}
+
 export function EventDetailScreen() {
   const { id = '' } = useParams();
   const nav = useNavigate();
   const ai = useAiPanel();
   const c = useCase();
-  const q = useQuery({ queryKey: qk.event(id), queryFn: () => api.event(id), enabled: !!id });
+  const q = useQuery({
+    queryKey: qk.event(id), queryFn: () => api.event(id), enabled: !!id,
+    // the correlations arrive with the analysis; without asking again the panel said "still building" forever
+    refetchInterval: (s) => (s.state.data?.analysis?.state === 'building' ? 3000 : false),
+  });
   const e = q.data;
 
   if (q.isLoading) return <div className="page"><Loading label="Loading event…" /></div>;
-  if (q.isError || !e)
+  if (!e)
     return (
       <div className="page">
         <ErrorState title="Event not found" error={q.error} onRetry={() => void q.refetch()} />
@@ -75,7 +124,6 @@ export function EventDetailScreen() {
       </div>
     );
 
-  const fields = Object.entries(e.fields ?? {});
   const color = sevVar(e.sev);
   const canGoBack = (window.history.state?.idx ?? 0) > 0;
   return (
@@ -98,7 +146,7 @@ export function EventDetailScreen() {
               <div className="detail__facts">
                 <span className="detail__fact detail__fact--id" title="event id — cite this in notes and indicators"><i>id</i>{e.id}</span>
                 <span className="detail__fact"><SevTag sev={e.sev} /></span>
-                <span className="detail__fact detail__fact--ts" title="event timestamp (UTC)">{fmtTs(e.ts)} UTC</span>
+                <span className="detail__fact detail__fact--ts" title="event timestamp (UTC)">{e.ts ? `${fmtTs(e.ts)} UTC` : 'no timestamp'}</span>
                 <span className="detail__fact"><i>source</i>{e.source}</span>
                 <span className="detail__fact detail__fact--file" title={e.file}><i>file</i><span>{e.file}</span></span>
                 {e.host && <span className="detail__fact"><i>host</i>{e.host}</span>}
@@ -108,25 +156,10 @@ export function EventDetailScreen() {
             <div className="detail__actions">
               <button className="btn btn--sm" onClick={() => ai.open({ scope: 'event', id: e.id, label: e.msg })}>Ask AI about this event</button>
               <AddToCaseButton event={e} />
-              {c.data && <NoteAboutButton caseId={c.data.id} refToAttach={{ kind: 'event', value: e.id, label: e.msg.slice(0, 60) }} />}
+              {c.data && !c.data.pending && <NoteAboutButton caseId={c.data.id} refToAttach={{ kind: 'event', value: e.id, label: e.msg.slice(0, 60) }} />}
             </div>
           </div>
-          <div className="dpanel__head">
-            <span className="lbl">Parsed fields</span>
-            <span className="dpanel__meta"><span className="num">{fields.length}</span></span>
-          </div>
-          {fields.length === 0
-            ? <div className="dpanel__empty">No structured fields were extracted from this line.</div>
-            : (
-              <div className="fields-grid">
-                {fields.map(([k, v]) => (
-                  <div key={k} className="field-kv">
-                    <span className="field-kv__k">{k}</span>
-                    <span className="field-kv__v" title={v}>{v === '' ? '—' : v}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+          <ParsedFields key={e.id} fields={e.fields ?? {}} />
         </section>
 
         <FileLocation eventId={e.id} raw={e.raw} file={e.file} />
@@ -203,7 +236,7 @@ export function EventDetailScreen() {
                       onClick={() => nav(`/graph?q=${encodeURIComponent(t)}&sources=${encodeURIComponent(e.sourceId)}&entity=${encodeURIComponent(t)}`)}
                       title={`Show ${t} and its neighbours in the entity graph`}>{t}</button>
                     <button className="chip chip--icon"
-                      onClick={() => nav(`/search?q=${encodeURIComponent(`entity:"${t}"`)}`)}
+                      onClick={() => nav(`/search?q=${encodeURIComponent(entityTerm(t))}`)}
                       title={`Search every event mentioning ${t}`} aria-label={`Search events for ${t}`}>
                       <Icon.Search width={11} height={11} />
                     </button>

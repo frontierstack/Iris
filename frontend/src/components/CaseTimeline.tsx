@@ -29,21 +29,24 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { CaseSetEntry, Event, Source } from '../api/types';
 import { useAddToCase, useCaseSet, useRemoveFromCase } from '../hooks/queries';
+import { useDebounce } from '../hooks/useDebounce';
 import { useToast } from '../hooks/useToast';
 import { useArrivals, useTypewriter } from '../hooks/useArrivals';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtClock, fmtDay, fmtInt, fmtTs, sevVar } from '../utils/format';
 import { inlineMd } from '../utils/markdown';
 import { gapLabel, noteLine, WhyBlocks } from './timelineText';
 import { TimelineReplay } from './TimelineReplay';
 import { LabelEditor } from './CaseSet';
 import { Icon } from './icons';
-import { Drawer, EmptyState, Loading, SevTag } from './ui';
+import { Drawer, EmptyState, ErrorState, Loading, SevTag } from './ui';
 
 /* ───────── add individual log lines from one source ───────── */
 function AddFromSource({ sources, inSet }: { sources: Source[]; inSet: Set<string> }) {
   const [open, setOpen] = useState(false);
   const [sid, setSid] = useState<string>('');
   const [q, setQ] = useState('');
+  const qDeb = useDebounce(q.trim(), 300);
   const add = useAddToCase();
   const toast = useToast();
   const picked = sid || sources[0]?.id || '';
@@ -51,8 +54,8 @@ function AddFromSource({ sources, inSet }: { sources: Source[]; inSet: Set<strin
   // Only fetch once the drawer is open: a source can hold a million events and this is a picker, not a
   // search screen — the server-side query does the filtering.
   const rows = useQuery({
-    queryKey: ['case-timeline-picker', picked, q],
-    queryFn: () => api.events({ q, sources: [picked], limit: 100, sort: 'ts_asc' }),
+    queryKey: ['case-timeline-picker', picked, qDeb],
+    queryFn: ({ signal }) => api.events({ q: qDeb, sources: [picked], limit: 100, sort: 'ts_asc' }, signal),
     enabled: open && !!picked,
   });
 
@@ -81,6 +84,7 @@ function AddFromSource({ sources, inSet }: { sources: Source[]; inSet: Set<strin
             spellCheck={false} aria-label="Filter lines" />
         </div>
         {rows.isLoading && <Loading inline label="Reading the file…" />}
+        {rows.isError && <ErrorState inline title="Could not read these lines" error={rows.error} onRetry={() => void rows.refetch()} />}
         {rows.data && rows.data.rows.length === 0 && (
           <EmptyState inline title="No matching lines" body="Clear the filter, or pick a different file." />
         )}
@@ -104,7 +108,7 @@ function AddFromSource({ sources, inSet }: { sources: Source[]; inSet: Set<strin
         </div>
         {rows.data && rows.data.total > rows.data.rows.length && (
           <div className="field__hint" style={{ marginTop: 8 }}>
-            Showing {rows.data.rows.length} of {fmtInt(rows.data.total)} matching lines — narrow the filter to see the rest.
+            Showing {rows.data.rows.length} of {fmtInt(rows.data.total)}{rows.data.totalExact === false ? '+' : ''} matching lines — narrow the filter to see the rest.
           </div>
         )}
       </Drawer>
@@ -211,7 +215,7 @@ function EntryDetail({ en, e, editing, onEdit, onDone }: {
               <div className="entity-chips">
                 {e.entities.map((t) => (
                   <button key={t} className="chip chip--mono"
-                    onClick={() => nav(`/search?q=${encodeURIComponent(`entity:"${t}"`)}`)}
+                    onClick={() => nav(`/search?q=${encodeURIComponent(entityTerm(t))}`)}
                     title={`Search every event mentioning ${t}`}>{t}</button>
                 ))}
               </div>
@@ -335,7 +339,10 @@ export function CaseTimeline({ sources }: { sources: Source[] }) {
   }, [view, reveal]);
 
   const drop = (en: CaseSetEntry, e?: Event) =>
-    remove.mutate(en.eventId, { onSuccess: () => toast.info('Removed from the timeline', e?.msg ?? en.eventId) });
+    remove.mutate(en.eventId, {
+      onSuccess: () => toast.info('Removed from the timeline', (e?.msg ?? en.eventId).slice(0, 80)),
+      onError: (err) => toast.error('Could not remove that entry', err),
+    });
 
   const actions = (
     <>
@@ -364,6 +371,14 @@ export function CaseTimeline({ sources }: { sources: Source[] }) {
   );
 
   if (caseSet.isLoading) return <><div className="tl-head">{actions}</div><Loading inline /></>;
+  if (!caseSet.data) {
+    return (
+      <>
+        <div className="tl-head">{actions}</div>
+        <ErrorState inline title="Could not load the timeline" error={caseSet.error} onRetry={() => void caseSet.refetch()} />
+      </>
+    );
+  }
 
   /* The un-interpreted-sources note that used to sit here was removed on request (it is stated once,
      on Sources). An unenriched event still has ts="" and still sorts last — that has not changed, it

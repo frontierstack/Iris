@@ -149,6 +149,8 @@ const RAW_PAGE = 500;
 // after this many lines are stacked in one window, infinite scroll stops and the user pages instead —
 // a 2M-line file must never end up as 2M DOM rows
 const RAW_WINDOW_MAX = 4000;
+const RAW_LINE_MAX = 2000;   // routers/sources._RAW_LINE_MAX: a longer line arrives cut
+const RECORDS_MAX = 5000;   // the most GET /api/events returns in one page
 
 /** What a structured/binary source looks like when you "view the log".
  *
@@ -162,9 +164,11 @@ function ParsedRecords({ source, hint }: { source: Source; hint: string | null }
   const [find, setFind] = useState('');
   const q = useDebounce(find.trim(), 300);
   const [limit, setLimit] = useState(RAW_PAGE);
+  const nav = useNavigate();
   const rows = useQuery({
     queryKey: ['source-records', source.id, q, limit],
-    queryFn: () => api.events({ q, sources: [source.id], limit, sort: 'ts_asc' }),
+    queryFn: ({ signal }) => api.events({ q, sources: [source.id], limit, sort: 'ts_asc' }, signal),
+    placeholderData: (prev, was) => (was?.queryKey[1] === source.id ? prev : undefined),   // keep the list while more load
   });
   const total = rows.data?.total ?? 0;
   const shown = rows.data?.rows ?? [];
@@ -180,7 +184,7 @@ function ParsedRecords({ source, hint }: { source: Source; hint: string | null }
           {find && <button className="rawlog__x" onClick={() => setFind('')} aria-label="Clear">×</button>}
         </div>
         <span className="rawlog__status">
-          {rows.isFetching ? <span className="spinner" /> : <>{fmtInt(shown.length)} of {fmtInt(total)} record{total === 1 ? '' : 's'}</>}
+          {rows.isFetching ? <span className="spinner" /> : <>{fmtInt(shown.length)} of {fmtInt(total)}{rows.data?.totalExact === false ? '+' : ''} record{total === 1 ? '' : 's'}</>}
         </span>
         <a className="btn btn--sm" href={download} download title={`Download the original file (${fmtBytes(source.size)})`}>
           <Icon.Download />Download
@@ -190,14 +194,15 @@ function ParsedRecords({ source, hint }: { source: Source; hint: string | null }
         {hint || 'This file has no lines to page through — it is a structured container.'} These are the records Iris parsed from it.
       </div>
       <div className="rawlog__body" tabIndex={0}>
-        {!rows.isLoading && shown.length === 0 && (
+        {rows.isError && <ErrorState inline title="Could not read these records" error={rows.error} onRetry={() => void rows.refetch()} />}
+        {rows.data && shown.length === 0 && (
           <div className="rawlog__empty">{q ? `No record matches "${q}".` : 'This file produced no records.'}</div>
         )}
         <div className="records">
           {shown.map((e, i) => (
             <div key={e.id} className="records__row" role="link" tabIndex={0}
-              onClick={() => window.open(`/events/${encodeURIComponent(e.id)}`, '_self')}
-              onKeyDown={(k) => { if (k.key === 'Enter') window.open(`/events/${encodeURIComponent(e.id)}`, '_self'); }}>
+              onClick={() => nav(`/events/${encodeURIComponent(e.id)}`)}
+              onKeyDown={(k) => { if (k.key === 'Enter') nav(`/events/${encodeURIComponent(e.id)}`); }}>
               <span className="records__n">{i + 1}</span>
               <span className="records__ts cell-mono cell-dim">{e.ts ? fmtTs(e.ts) : '—'}</span>
               <span className="records__msg cell-mono" title={e.raw || e.msg}>{e.msg}</span>
@@ -207,9 +212,15 @@ function ParsedRecords({ source, hint }: { source: Source; hint: string | null }
       </div>
       {shown.length < total && (
         <div className="rawlog__pager">
-          <button className="btn btn--sm" disabled={rows.isFetching} onClick={() => setLimit((n) => n + RAW_PAGE)}>
-            {rows.isFetching && <span className="btn__spinner" />}Load {Math.min(RAW_PAGE, total - shown.length)} more
-          </button>
+          {limit < RECORDS_MAX ? (
+            <button className="btn btn--sm" disabled={rows.isFetching} onClick={() => setLimit((n) => n + RAW_PAGE)}>
+              {rows.isFetching && <span className="btn__spinner" />}Load {Math.min(RAW_PAGE, total - shown.length)} more
+            </button>
+          ) : (
+            <button className="btn btn--sm" onClick={() => nav(`/search?q=${encodeURIComponent(q)}&sources=${encodeURIComponent(source.id)}`)}>
+              <Icon.Search />Open the rest in Search
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -294,7 +305,8 @@ function RawLogViewer({ source }: { source: Source }) {
           {lines.map((l) => (
             <div key={l.n} className="rawlog__line">
               <button className="rawlog__n" onClick={() => nav(`/search?sources=${encodeURIComponent(sid)}`)} title="Search this file's events">{l.n}</button>
-              <span className="rawlog__text">{terms.length ? highlight(l.text, terms) : l.text}</span>
+              <span className="rawlog__text">{terms.length ? highlight(l.text, terms) : l.text}
+                {meta?.truncated && l.text.length >= RAW_LINE_MAX && <span className="muted"> … cut at {fmtInt(RAW_LINE_MAX)} characters; the download has the whole line</span>}</span>
             </div>
           ))}
         </pre>
@@ -355,6 +367,9 @@ function RawLogDrawer({ source, onClose }: { source: Source | null; onClose: () 
 }
 
 /* ───────────── Mapping drawer ───────────── */
+/** A tab cannot be typed into the delimiter field, so `\t` means one, as its placeholder says. */
+const typedDelimiter = (s: string) => s.replace(/\\t/g, '\t');
+
 function MappingDrawer({ source, onClose, onViewRaw }: { source: Source | null; onClose: () => void; onViewRaw?: (s: Source) => void }) {
   const toast = useToast();
   const invalidate = useInvalidateCaseData();
@@ -372,6 +387,8 @@ function MappingDrawer({ source, onClose, onViewRaw }: { source: Source | null; 
     staleTime: 60_000,
   });
   const full = detail.data ?? source;
+  // the sample is several lines of the file; the mapping is about the columns of one
+  const sampleLine = (full?.sample ?? '').split(/\r?\n/).find((l) => l.trim()) ?? '';
 
   useEffect(() => {
     if (!full) return;
@@ -380,7 +397,7 @@ function MappingDrawer({ source, onClose, onViewRaw }: { source: Source | null; 
     if (guessed.length) setFields(guessed);
     else {
       const d = full.delimiter ?? '';
-      const n = full.sample && d ? full.sample.split(d).length : 1;
+      const n = sampleLine && d ? sampleLine.split(d).length : 1;
       setFields(Array.from({ length: n }, (_, i) => `field_${i + 1}`));
     }
     // reset only when a different source opens, or when its detail arrives (the case poll refreshes
@@ -388,13 +405,14 @@ function MappingDrawer({ source, onClose, onViewRaw }: { source: Source | null; 
   }, [source?.id, detail.data?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const sampleParts = useMemo(() => {
-    if (!full?.sample) return [];
-    const d = delimiter || full.delimiter || '';
-    return d ? full.sample.split(d) : [full.sample];
-  }, [full, delimiter]);
+    if (!sampleLine) return [];
+    const d = typedDelimiter(delimiter) || full?.delimiter || '';
+    return d ? sampleLine.split(d) : [sampleLine];
+  }, [sampleLine, full, delimiter]);
 
   const mut = useMutation({
-    mutationFn: () => api.setMapping(source!.id, { fields: fields.map((f) => f.trim()).filter(Boolean), delimiter: delimiter || undefined }),
+    // A blank name keeps its place. Dropping it gave every later name to the column before its own.
+    mutationFn: () => api.setMapping(source!.id, { fields: fields.map((f, i) => f.trim() || `field_${i + 1}`), delimiter: typedDelimiter(delimiter) || undefined }),
     onSuccess: (s) => {
       toast.success('Mapping applied', `${s.file} re-parsed as ${s.parser} · ${fmtInt(s.events)} events`);
       invalidate();
@@ -446,7 +464,7 @@ function MappingDrawer({ source, onClose, onViewRaw }: { source: Source | null; 
           </div>
           <div>
             <div className="lbl">Sample line</div>
-            <div className="sample">{source.sample || '— no sample available —'}</div>
+            <div className="sample">{full?.sample || (detail.isLoading ? 'Reading the file…' : '— no sample available —')}</div>
           </div>
           <div className="kv-list">
             <div className="kv"><span className="kv__k">Detected parser</span><span className="kv__v">{source.parser}</span></div>
@@ -892,7 +910,7 @@ export function IngestScreen() {
   const failedJobs = jobRows.filter((j) => j.state === 'error').length;
   const finishedJobs = jobRows.filter((j) => j.state === 'ready').length + failedJobs;
   const activeJobs = jobRows.length - finishedJobs;
-  const clearJobs = useMutation({ mutationFn: api.clearJobs, onSuccess: refreshJobs });
+  const clearJobs = useMutation({ mutationFn: api.clearJobs, onSuccess: refreshJobs, onError: (e) => toast.error('Could not clear the list', e) });
   const lib = useLibrary();
   const stagedCount = (lib.data ?? []).filter((f) => !f.caseId && !f.inActiveCase).length;
 
@@ -937,7 +955,8 @@ export function IngestScreen() {
   });
 
   const data = c.data;
-  const firstMap = data?.sources.find((s) => s.state === 'MAP');
+  // uploads land in the library, so that is where a file waiting for a mapping usually is
+  const firstMap = data && [...data.sources, ...data.librarySources].find((s) => s.state === 'MAP');
   const acceptMapping = useMutation({
     mutationFn: (s: Source) => api.setMapping(s.id, { fields: s.guessedFields ?? [], delimiter: s.delimiter }),
     onSuccess: (s) => {
@@ -1224,7 +1243,7 @@ export function IngestScreen() {
           )}
           {pool.map((s) => (
             <div key={s.id} className={cx('table__row sources-grid clickable', deleting.has(s.id) && 'row--going')}
-              role="button" tabIndex={0} onClick={() => setOpenSrc(s)} onKeyDown={(e) => { if (e.key === 'Enter') setOpenSrc(s); }}>
+              role="button" tabIndex={0} onClick={() => setOpenSrc(s)} onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) setOpenSrc(s); }}>
               <div className="cell-mono cell-bright ellipsis rawlog-cell" title={s.file}>
                 <span className="ellipsis">{s.file}</span>
                 {s.origin === 'library' && (

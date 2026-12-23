@@ -21,6 +21,7 @@
  *   works the same as a mouse.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEscape } from '../hooks/useEscape';
 import { cx } from '../utils/format';
 
 export interface WinBox { x: number; y: number; w: number; h: number }
@@ -144,12 +145,9 @@ export function FloatingWindow({
     return () => window.removeEventListener('resize', onResize);
   }, [min]);
 
-  useEffect(() => {
-    if (!closeOnEscape) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, closeOnEscape]);
+  // Not modal: an Escape pressed in a field on the page underneath belongs to that field.
+  useEscape(closeOnEscape, onClose, (e) =>
+    e.target instanceof Element && e.target.matches('input, textarea, select') && !ref.current?.contains(e.target));
 
   const onPointerMove = (e: React.PointerEvent) => {
     const m = mode.current;

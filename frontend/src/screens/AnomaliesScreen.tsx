@@ -5,12 +5,13 @@ import { api } from '../api/client';
 import { SEVERITIES, type Anomaly, type Event, type Exclusion, type ExclusionInput, type ExclusionSuggestion, type GraphFinding, type Rule, type RuleCondition, type RuleField, type RuleInput, type RuleOp, type RuleParamKind, type RuleSuggestResult, type RuleTestResult, type Severity } from '../api/types';
 import { DerivedPauseActions } from '../components/Enrichment';
 import { Icon } from '../components/icons';
-import { BuildingState, ConfirmDialog, Drawer, EmptyState, ErrorState, Fig, SectionHead, SevTag, SkeletonRows, Toggle } from '../components/ui';
+import { BuildingState, ConfirmDialog, Drawer, EmptyState, ErrorState, Fig, FilterInput, SectionHead, SevTag, SkeletonRows, Toggle } from '../components/ui';
 import { qk, useAnomalies, useInvalidateCaseData, useRules, useSettings } from '../hooks/queries';
 import { useSectionOpen as useSharedSectionOpen } from '../hooks/useSectionOpen';
 import { useDebounce } from '../hooks/useDebounce';
 import { useToast } from '../hooks/useToast';
-import { cx, fmtInt, fmtTs, sevVar } from '../utils/format';
+import { entityTerm } from '../utils/dsl';
+import { cx, errMsg, fmtInt, fmtTs, sevVar } from '../utils/format';
 
 /* ───────────────────────── Anomalies list ───────────────────────── */
 
@@ -62,19 +63,6 @@ function SevSegs({ counts, on, onToggle }: {
   );
 }
 
-/** A text filter with its own icon and clear control, sized to the segment bar beside it. */
-function FilterInput({ value, onChange, placeholder, label }: {
-  value: string; onChange: (v: string) => void; placeholder: string; label: string;
-}) {
-  return (
-    <div className="anom__search">
-      <Icon.Search className="anom__search-icon" aria-hidden />
-      <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
-        aria-label={label} spellCheck={false} />
-      {value && <button className="anom__search-x" onClick={() => onChange('')} aria-label="Clear filter">×</button>}
-    </div>
-  );
-}
 
 /** A stamp reads as a date FIRST and a time second; splitting them lets the eye run down the times,
  *  which is the column an analyst actually scans. One string, two weights — not two fields. */
@@ -95,7 +83,7 @@ function AnomalyRow({ a, open, onToggle }: { a: Anomaly; open: boolean; onToggle
         tabIndex={0}
         aria-expanded={open}
         onClick={onToggle}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); } }}
+        onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onToggle(); } }}
       >
         <div className="sev-cell"><SevTag sev={a.sev} /></div>
         <div className="anom__name">
@@ -295,7 +283,7 @@ function previewTrigger(d: Draft): string {
     const scope = d.sourceFilter.trim() ? `, limited to sources matching "${d.sourceFilter.trim()}"` : '';
     return `Flags every event where ${where} matches the regex ${d.pattern}${scope}.`;
   }
-  const rows = d.conditions.filter((c) => c.field.trim()).map(conditionRowText).filter(Boolean);
+  const rows = draftConditions(d).map(conditionRowText).filter(Boolean);
   if (rows.length === 0) return '';
   const where = rows.join(d.combinator === 'or' ? ' OR ' : ' AND ');
   const scope = d.sourceFilter.trim() ? ` in sources matching "${d.sourceFilter.trim()}"` : '';
@@ -547,11 +535,12 @@ function RuleDrawer({ open, rule, onClose }: { open: boolean; rule: Rule | null;
   const builtinHits = useQuery({
     queryKey: qk.events({ rule: rule?.id, limit: 10 }),
     queryFn: () => api.events({ q: `rule:${rule!.id}`, limit: 10 }),
-    enabled: open && isBuiltin && !!rule,
+    enabled: open && isBuiltin && !!rule && rule.mechanism !== 'graph',   // a graph rule tags no event
   });
 
+  // Only used to highlight samples. Whether the pattern is VALID is the server's call: Python accepts
+  // syntax the browser does not, such as (?i), and those rules could not be saved.
   const re = useMemo(() => jsRegex(livePattern, draft.ignoreCase, draft.multiline), [livePattern, draft.ignoreCase, draft.multiline]);
-  const localErr = regexMode && livePattern && !re ? 'Pattern is not a valid regular expression (JS check — the server validates Python syntax).' : null;
   // condition builder helpers
   const conditions = draft.conditions;
   const setCondition = (i: number, next: RuleCondition) =>
@@ -606,11 +595,11 @@ function RuleDrawer({ open, rule, onClose }: { open: boolean; rule: Rule | null;
   const aiOff = settings.data ? settings.data.ai.provider === 'none' : false;
   // an empty condition value would 400 on the server, so block the save and say why up front
   const emptyParam = (rule?.params ?? []).find((p) => !(params[p.key] ?? p.value).trim());
-  const canSave = draft.name.trim().length > 0 && !save.isPending && !(editableRx && localErr) && !emptyParam
+  const canSave = draft.name.trim().length > 0 && !save.isPending && !emptyParam
     && (isBuiltin
       || (draft.mode === 'conditions'
         ? readyConditions.length > 0 && !thresholdErr
-        : draft.pattern.length > 0 && !localErr && (draft.field !== '__custom' || draft.customField.trim().length > 0)));
+        : draft.pattern.length > 0 && (draft.field !== '__custom' || draft.customField.trim().length > 0)));
 
   return (
     <Drawer
@@ -681,14 +670,14 @@ function RuleDrawer({ open, rule, onClose }: { open: boolean; rule: Rule | null;
                       {p.kind === 'regex' ? (
                         <>
                           <textarea id={`param-${p.key}`} rows={2} spellCheck={false}
-                            className={cx('mono', p.key === rxParam?.key && (localErr || test?.error) && 'invalid')}
+                            className={cx('mono', p.key === rxParam?.key && test?.error && 'invalid')}
                             value={val} onChange={(e) => setParam(p.key, e.target.value)} />
                           {/* live match count for the regex the test box is wired to */}
                           {p.key === rxParam?.key && (
                             <div className="rule-cond__test">
                               {testing && <span className="spinner" style={{ width: 10, height: 10, display: 'inline-block' }} />}
-                              {!testing && (localErr || test?.error) ? (
-                                <span className="rule-cond__err">{test?.error ?? localErr}</span>
+                              {!testing && test?.error ? (
+                                <span className="rule-cond__err">{test.error}</span>
                               ) : !testing && test ? (
                                 <span className={cx('badge', test.hits > 0 && 'badge--ok')}>
                                   {fmtInt(test.hits)} event{test.hits === 1 ? '' : 's'} match this regex · {test.tookMs < 1 ? '<1' : Math.round(test.tookMs)} ms
@@ -898,15 +887,15 @@ function RuleDrawer({ open, rule, onClose }: { open: boolean; rule: Rule | null;
               Regex pattern <span className="muted">(Python syntax)</span>
               <span className="rule-form__status">
                 {testing && <span className="spinner" style={{ width: 10, height: 10, display: 'inline-block' }} />}
-                {!testing && test && !test.error && !localErr && (
+                {!testing && test && !test.error && (
                   <span className={cx('badge', test.hits > 0 && 'badge--ok')}>{fmtInt(test.hits)} hit{test.hits === 1 ? '' : 's'} · {test.tookMs < 1 ? '<1' : Math.round(test.tookMs)} ms</span>
                 )}
-                {!testing && (localErr || test?.error) && <span className="badge badge--bad">invalid</span>}
+                {!testing && test?.error && <span className="badge badge--bad">invalid</span>}
               </span>
             </label>
-            <textarea id="r-pattern" className={cx('mono rule-form__pattern', (localErr || test?.error) && 'invalid')} rows={3} value={draft.pattern} onChange={(e) => set('pattern', e.target.value)}
+            <textarea id="r-pattern" className={cx('mono rule-form__pattern', test?.error && 'invalid')} rows={3} value={draft.pattern} onChange={(e) => set('pattern', e.target.value)}
               placeholder={String.raw`Failed password for (invalid user )?root from (?P<ip>\d+\.\d+\.\d+\.\d+)`} spellCheck={false} />
-            {(localErr || test?.error) && <div className="field__hint" style={{ color: 'var(--bad)' }}>{test?.error ?? localErr}</div>}
+            {test?.error && <div className="field__hint" style={{ color: 'var(--bad)' }}>{test.error}</div>}
           </div>
           )}
           {!isBuiltin && draft.mode === 'regex' && (
@@ -951,6 +940,9 @@ function RuleDrawer({ open, rule, onClose }: { open: boolean; rule: Rule | null;
               </div>
             ))}
           </div>
+        )}
+        {isBuiltin && builtinHits.isError && (
+          <div className="field__hint" style={{ color: 'var(--bad)' }}>Could not load the matched events: {errMsg(builtinHits.error)}</div>
         )}
         {isBuiltin && builtinHits.isSuccess && builtinHits.data.rows.length === 0 && (
           <div className="muted" style={{ fontSize: 'var(--fs-sm)' }}>This rule has not matched anything in the active case.</div>
@@ -1003,11 +995,12 @@ function RulesSection() {
     mutationFn: (id: string) => api.toggleRule(id),
     onMutate: async (id) => {
       await qc.cancelQueries({ queryKey: qk.rules });
-      const prev = qc.getQueryData<Rule[]>(qk.rules);
-      qc.setQueryData<Rule[]>(qk.rules, (rs) => rs?.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
+      // both variants of the list: with and without the removed built-ins
+      const prev = qc.getQueriesData<Rule[]>({ queryKey: qk.rules });
+      qc.setQueriesData<Rule[]>({ queryKey: qk.rules }, (rs) => rs?.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
       return { prev };
     },
-    onError: (e, _id, ctx) => { if (ctx?.prev) qc.setQueryData(qk.rules, ctx.prev); toast.error('Could not toggle rule', e); },
+    onError: (e, _id, ctx) => { for (const [key, data] of ctx?.prev ?? []) qc.setQueryData(key, data); toast.error('Could not toggle rule', e); },
     onSettled: afterChange,
   });
   const del = useMutation({
@@ -1136,7 +1129,11 @@ function RulesSection() {
               role="button"
               tabIndex={0}
               onClick={() => setDrawer({ open: true, rule: r })}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ open: true, rule: r }); } }}
+              onKeyDown={(e) => {
+                // keys pressed on the row's own switch and buttons are theirs
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ open: true, rule: r }); }
+              }}
               title={`Open ${r.name}`}
             >
               {/* stopPropagation everywhere interactive: the row itself opens the drawer */}
@@ -1211,7 +1208,7 @@ function RulesSection() {
             The custom rules are <b>deleted for good</b>.
             {nCustom > 0 && (
               <>
-                {' '}To keep yours, clear only the built-ins instead:{' '}
+                {' '}To keep the built-ins as they are:{' '}
                 <button className="linklike" onClick={() => clearAll.mutate('custom')} disabled={clearAll.isPending}>
                   delete just the {nCustom} custom rule{nCustom === 1 ? '' : 's'}
                 </button>.
@@ -1244,9 +1241,8 @@ function GraphFindingRow({ f }: { f: GraphFinding }) {
      entity terms are precisely "events where both of these appear" — the relation itself, all of it,
      not the eight sampled citations. A fan-out finding has no peer and keeps the node query, which
      is correct there: the fan-out IS a property of the node. */
-  const esc = (v: string) => v.replace(/"/g, '\\"');
   const peer = f.peerId ? f.peerId.slice(f.peerId.indexOf(':') + 1) : '';
-  const q = peer ? `entity:"${esc(f.nodeValue)}" entity:"${esc(peer)}"` : `entity:"${esc(f.nodeValue)}"`;
+  const q = peer ? `${entityTerm(f.nodeValue)} ${entityTerm(peer)}` : entityTerm(f.nodeValue);
   const graphTo = `/graph?focus=${encodeURIComponent(f.nodeId)}`
     + (f.peerId ? `&entity=${encodeURIComponent(f.peerId)}` : '');
   return (
@@ -1472,11 +1468,12 @@ function ExclusionEditor({ open, current, onClose }: { open: boolean; current: E
             “This address is never interesting” and “this address is not interesting for THIS rule” are
             different claims. The second is usually what you mean.
           </span>
+          {scoped && !draft.ruleIds?.length && <span className="field__hint">Choose at least one rule. With none chosen it would apply to every rule.</span>}
           {scoped && (
             <div className="chip-row" style={{ flexWrap: 'wrap' }}>
-              {(rules.data ?? []).filter((r) => !r.removed).slice(0, 200).map((r) => (
-                <button key={r.id} type="button"
-                  className={cx('chip', draft.ruleIds?.includes(r.id) && 'chip--on')}
+              {(rules.data ?? []).filter((r) => !r.removed).map((r) => (
+                <button key={r.id} type="button" aria-pressed={!!draft.ruleIds?.includes(r.id)}
+                  className={cx('chip', draft.ruleIds?.includes(r.id) && 'on')}
                   onClick={() => setDraft((d) => ({
                     ...d,
                     ruleIds: d.ruleIds?.includes(r.id) ? d.ruleIds.filter((x) => x !== r.id) : [...(d.ruleIds ?? []), r.id],
@@ -1496,7 +1493,7 @@ function ExclusionEditor({ open, current, onClose }: { open: boolean; current: E
 
         <div className="form-row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
           <button className="btn" onClick={onClose}>Cancel</button>
-          <button className="btn btn--accent" disabled={save.isPending || !draft.name.trim()}
+          <button className="btn btn--accent" disabled={save.isPending || !draft.name.trim() || (scoped && !draft.ruleIds?.length)}
             onClick={() => save.mutate(draft)}>
             {save.isPending && <span className="btn__spinner" />}
             {current ? 'Save exclusion' : 'Add exclusion'}

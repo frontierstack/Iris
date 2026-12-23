@@ -217,6 +217,11 @@
   grid-template-columns: 1fr 1fr;
   gap: 10px 26px;
 }
+.detail .dpanel__head .anom__search input { height: 26px; }
+.detail .fields-grid--many {
+  max-height: 60vh;
+  overflow: auto;
+}
 .detail .field-kv {
   display: flex;
   justify-content: space-between;

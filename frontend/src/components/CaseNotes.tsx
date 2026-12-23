@@ -8,10 +8,11 @@ import type { CaseNote, NoteRef } from '../api/types';
 import { qk, useNotes } from '../hooks/queries';
 import { useArrivals, useTypewriter } from '../hooks/useArrivals';
 import { useToast } from '../hooks/useToast';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtRelative, fmtTs, initials } from '../utils/format';
 import { renderMarkdown } from '../utils/markdown';
 import { Icon } from './icons';
-import { ConfirmDialog, EmptyState } from './ui';
+import { ConfirmDialog, EmptyState, ErrorState } from './ui';
 
 /* Toolbar glyphs — same geometry as components/icons.tsx (16×16 box, 1.5 stroke, 12px live area). */
 type P = SVGProps<SVGSVGElement>;
@@ -82,7 +83,7 @@ function RefChips({ refs }: { refs: NoteRef[] }) {
   const go = (r: NoteRef) => {
     if (r.kind === 'event') nav(`/events/${encodeURIComponent(r.value)}`);
     else if (r.kind === 'search') nav(`/search?q=${encodeURIComponent(r.value)}`);
-    else if (r.kind === 'entity') nav(`/graph?entity=${encodeURIComponent(r.value)}`);
+    else if (r.kind === 'entity') nav(`/search?q=${encodeURIComponent(entityTerm(r.value))}`);
     else if (r.kind === 'cluster') nav('/cases');
     else if (r.kind === 'source') nav('/ingest');
   };
@@ -260,16 +261,21 @@ function MarkdownEditor({ caseId, value, onChange, rows = 3, placeholder, autoFo
   );
 }
 
+/** Unposted notes, per case. Writing one usually means going to look something up in the middle of it. */
+const drafts = new Map<string, string>();
+
 function Composer({ caseId, pending, onPosted }: { caseId: string; pending: NoteRef[]; onPosted?: () => void }) {
   const qc = useQueryClient();
   const toast = useToast();
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => drafts.get(caseId) ?? '');
+  useEffect(() => { if (text) drafts.set(caseId, text); else drafts.delete(caseId); }, [caseId, text]);
   const [refs, setRefs] = useState<NoteRef[]>(pending);
   useEffect(() => { setRefs(pending); }, [pending]);
 
   const post = useMutation({
     mutationFn: () => api.addNote(caseId, { text: text.trim(), refs }),
     onSuccess: () => {
+      drafts.delete(caseId);   // here too: the page may have been left while it was posting
       setText('');
       setRefs([]);
       void qc.invalidateQueries({ queryKey: qk.notes(caseId) });
@@ -418,7 +424,9 @@ function newestFirst(notes: CaseNote[]): CaseNote[] {
   });
 }
 
-export function CaseNotesFeed({ caseId, pendingRefs = [], onPosted }: { caseId: string; pendingRefs?: NoteRef[]; onPosted?: () => void }) {
+const NO_REFS: NoteRef[] = [];
+
+export function CaseNotesFeed({ caseId, pendingRefs = NO_REFS, onPosted }: { caseId: string; pendingRefs?: NoteRef[]; onPosted?: () => void }) {
   const notes = useNotes(caseId);
   const list = useMemo(() => newestFirst(notes.data ?? []), [notes.data]);
   const arrivals = useArrivals(useMemo(() => list.map((n) => n.id), [list]), notes.data !== undefined);
@@ -427,8 +435,11 @@ export function CaseNotesFeed({ caseId, pendingRefs = [], onPosted }: { caseId: 
       {/* The composer leads the feed because the feed is newest-first: what you post appears in the
           row directly below the box you typed it in. Leaving it at the bottom would put a new entry
           a whole scroll away from the control that created it. */}
-      <Composer caseId={caseId} pending={pendingRefs} onPosted={onPosted} />
-      {list.length === 0 && !notes.isLoading && (
+      <Composer key={caseId} caseId={caseId} pending={pendingRefs} onPosted={onPosted} />
+      {notes.isError && !notes.data && (
+        <ErrorState inline title="Could not load the notes" error={notes.error} onRetry={() => void notes.refetch()} />
+      )}
+      {list.length === 0 && notes.data && (
         <EmptyState inline title="No notes yet"
           body="Post what you find as you go — each entry is timestamped, editable, takes markdown and screenshots, and can link back to the events behind it. The newest entry stays at the top." />
       )}
@@ -472,6 +483,7 @@ export function NoteAboutButton({ caseId, refToAttach, compact }: { caseId: stri
         title="Add a case note"
         confirmLabel="Post note"
         busy={post.isPending}
+        confirmDisabled={!text.trim()}
         text={
           <div className="note-dialog">
             <div className="note-ref note-ref--draft">
@@ -483,7 +495,8 @@ export function NoteAboutButton({ caseId, refToAttach, compact }: { caseId: stri
           </div>
         }
         onConfirm={() => post.mutate()}
-        onCancel={() => { setOpen(false); setText(''); }}
+        // the draft stays: a click beside the dialog must not throw away what was typed
+        onCancel={() => setOpen(false)}
       />
     </>
   );

@@ -56,6 +56,7 @@ function CaseGraphSummary() {
       </div>
     );
   }
+  if (!g.data) return <ErrorState inline title="Could not load the graph" error={g.error} onRetry={() => void g.refetch()} />;
   if (!nodes.length) {
     return (
       <EmptyState inline title="Nothing on the graph yet"
@@ -66,8 +67,8 @@ function CaseGraphSummary() {
   return (
     <div className="case-graph">
       <div className="case-graph__chips">
-        <span className="case-chip"><b>{fmtInt(nodes.length)}</b> entit{nodes.length === 1 ? 'y' : 'ies'}</span>
-        <span className="case-chip"><b>{fmtInt(edges.length)}</b> connection{edges.length === 1 ? '' : 's'}</span>
+        <span className="case-chip"><b>{fmtInt(nodes.length)}{g.data.stats?.truncated ? '+' : ''}</b> entit{nodes.length === 1 ? 'y' : 'ies'}</span>
+        <span className="case-chip"><b>{fmtInt(edges.length)}{g.data.stats?.truncated ? '+' : ''}</b> connection{edges.length === 1 ? '' : 's'}</span>
         {authoredEdges > 0 && (
           <span className="case-chip case-chip--accent" title="drawn by the assistant or by hand, not extracted">
             <b>{fmtInt(authoredEdges)}</b> drawn by hand or AI
@@ -111,7 +112,9 @@ export function CaseDetailScreen() {
   });
 
   if (detail.isLoading) return <div className="page"><Loading label="Loading case…" /></div>;
-  if (detail.isError || !detail.data) {
+  // Only when there is nothing to show: a refresh that failed must not take the page, and a note being
+  // written on it, off the screen.
+  if (!detail.data) {
     return <div className="page"><ErrorState title="Could not load case" error={detail.error} onRetry={() => void detail.refetch()} /></div>;
   }
   const d = detail.data;
@@ -225,7 +228,10 @@ export function CaseDetailScreen() {
           {chartsOpen && (<div className="sec-card__body case-charts">
             {charts.map((c) => (
               <CaseChartView key={c.id} chart={c}
-                onDelete={() => { void api.deleteChart(c.id).then(() => qc.invalidateQueries({ queryKey: ['case-detail'] })); }} />
+                onDelete={() => {
+                  api.deleteChart(c.id).then(() => qc.invalidateQueries({ queryKey: ['case-detail'] }),
+                    (e) => toast.error('Could not delete the chart', e));
+                }} />
             ))}
           </div>)}
         </section>

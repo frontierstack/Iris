@@ -1,4 +1,5 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ApiError } from './api/client';
 import { lazy, useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AiPanelProvider } from './components/AiPanelContext';
@@ -81,7 +82,14 @@ export function preloadRouteChunk(pathname: string): void {
   if (pick) void pick().catch(() => {});
 }
 
-const queryClient = new QueryClient({
+/** The session is gone (it lives in the server's memory, so a restart ends it): ask who we are, which puts
+ *  the sign-in page up instead of an error on every screen. */
+const onApiError = (e: unknown) => {
+  if (e instanceof ApiError && e.status === 401) void queryClient.invalidateQueries({ queryKey: ['auth-status'] });
+};
+const queryClient: QueryClient = new QueryClient({
+  queryCache: new QueryCache({ onError: onApiError }),
+  mutationCache: new MutationCache({ onError: onApiError }),
   defaultOptions: {
     queries: { retry: 1, refetchOnWindowFocus: false, staleTime: 5_000 },
   },

@@ -14,6 +14,7 @@ import { useScope } from '../hooks/useScope';
 import { useToast } from '../hooks/useToast';
 import { GraphSim } from '../utils/forceLayout';
 import { GraphPainter, readPalette, type PaintEdge, type PaintNode, type PaintState } from '../utils/graphPaint';
+import { entityTerm } from '../utils/dsl';
 import { cx, fmtInt, fmtRelative, fmtTs, sevVar } from '../utils/format';
 
 const MIN_K = 0.15;
@@ -27,6 +28,7 @@ const LABEL_ALL_BELOW = 70;
 /** Default node cap. MUST match `graph.DEFAULT_LIMIT` in the backend (backend/app/graph.py). */
 const DEFAULT_LIMIT = 50;
 const DEFAULT_MAX_EDGES = 20_000;   // matches routers/graph.DEFAULT_MAX_EDGES
+const NEIGHBOURS_MAX = 60;          // GraphBuilder.node_detail returns the strongest 60 relations of a node
 
 /* ── Visual vocabulary for typed nodes ─────────────────────────────────────────
    One short glyph and one hue per entity type, so a glance tells an IP from a user from a file.
@@ -101,6 +103,33 @@ const GraphA11yList = memo(function GraphA11yList({ nodes, onPick, onPeek, onLea
   );
 });
 
+/** A bounded number that can be TYPED. Clamping on every keystroke turned "300" into "1000": the first
+ *  "3" was already raised to the minimum of 10. The text is the field's own until it is a valid value and
+ *  the typing has paused; leaving the field or Enter settles whatever is there. */
+function NumField({ value, min, max, step, onCommit, describedBy }: {
+  value: number; min: number; max: number; step?: number; onCommit: (n: number) => void; describedBy?: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const settle = (text: string) => {
+    const n = Math.round(Number(text));
+    if (text.trim() && Number.isFinite(n)) onCommit(Math.min(max, Math.max(min, n)));
+    setDraft(null);
+  };
+  const commit = useRef(onCommit);
+  commit.current = onCommit;
+  useEffect(() => {
+    const n = Number(draft);
+    if (!draft?.trim() || !Number.isInteger(n) || n < min || n > max) return;
+    const id = window.setTimeout(() => commit.current(n), 500);
+    return () => window.clearTimeout(id);
+  }, [draft, min, max]);
+  return (
+    <input type="number" min={min} max={max} step={step} value={draft ?? value} aria-describedby={describedBy}
+      onChange={(e) => setDraft(e.target.value)} onBlur={(e) => { if (draft !== null) settle(e.target.value); }}
+      onKeyDown={(e) => { if (e.key === 'Enter' && draft !== null) settle(e.currentTarget.value); }} />
+  );
+}
+
 /* ─────────────────────────────────────────────────────────────────────────── */
 
 export function GraphScreen() {
@@ -111,10 +140,8 @@ export function GraphScreen() {
   const toast = useToast();
   const qc = useQueryClient();
   const activeCase = useCase().data;
-  const poolSources = useMemo(() => {
-    const all = [...(activeCase?.sources ?? []), ...(activeCase?.librarySources ?? [])];
-    return all.filter((x) => x.events > 0).sort((a, b) => b.events - a.events);
-  }, [activeCase]);
+  const allSources = useMemo(() => [...(activeCase?.sources ?? []), ...(activeCase?.librarySources ?? [])], [activeCase]);
+  const poolSources = useMemo(() => allSources.filter((x) => x.events > 0).sort((a, b) => b.events - a.events), [allSources]);
   const nInCase = activeCase?.caseSet.length ?? 0;
   const noCase = !!activeCase?.pending;
 
@@ -154,7 +181,10 @@ export function GraphScreen() {
   // which is true of almost every pair in a busy log and produces most of the edges on the canvas. It is
   // hidden by default and one chip away, because a hairball is not a finding.
   const [showCoOccur, setShowCoOccur] = useState(sp.get('co') === '1');
-  const selected = sp.get('entity');
+  const wanted = sp.get('entity');
+  // The one entity the node cap must not drop. Not simply the selection: that re-fetched the whole graph
+  // on every click of a node already on screen (see the effect below `selected`).
+  const [pin, setPin] = useState<string | null>(wanted);
   const setSelected = useCallback((id: string | null) => {
     const p = new URLSearchParams(sp);
     if (id) p.set('entity', id); else p.delete('entity');
@@ -199,12 +229,21 @@ export function GraphScreen() {
                        sources: srcSel, maxEdges, lean: true,
                        // the entity a link asked for must survive the node cap, or the panel answers
                        // "that node is not in the current view" about the thing it was sent to show
-                       pin: selected ? [selected] : undefined },
+                       pin: pin ? [pin] : undefined },
                      srcSel.length > 0 || !!focus);
 
   const nodesData = useMemo(() => g.data?.nodes ?? [], [g.data]);
   const edgesData = useMemo(() => g.data?.edges ?? [], [g.data]);
   const byId = useMemo(() => new Map(nodesData.map((n) => [n.id, n])), [nodesData]);
+  // An event knows its entities by VALUE ("10.0.0.5"), the graph by typed id ("ip:10.0.0.5"), so a link
+  // from an event is matched on the value.
+  const selected = useMemo(() => {
+    if (!wanted || byId.has(wanted)) return wanted;
+    return nodesData.find((n) => n.value === wanted)?.id ?? wanted;
+  }, [wanted, byId, nodesData]);
+  useEffect(() => {
+    if (selected && nodesData.length && !byId.has(selected)) setPin(selected);
+  }, [selected, nodesData, byId]);
   /** display names, computed once per fetch instead of once per edge per render */
   const nameById = useMemo(() => new Map(nodesData.map((n) => [n.id, displayName(n)])), [nodesData]);
   const maxCount = useMemo(() => {
@@ -703,11 +742,13 @@ export function GraphScreen() {
   const activeFilters = (q ? 1 : 0) + types.length + rels.length + (minCount > 1 ? 1 : 0) + (minDegree > 1 ? 1 : 0) + (focus ? 1 : 0);
   // drop remembered ids that no longer exist in the pool (a deleted source), or the filter silently
   // narrows to nothing forever
+  const poolLoading = !!activeCase?.poolLoading;
   useEffect(() => {
-    if (!poolSources.length || !srcSel.length) return;
-    const live = new Set(poolSources.map((x) => x.id));
+    // a log that has not loaded yet is not a deleted one
+    if (poolLoading || !allSources.length || !srcSel.length) return;
+    const live = new Set(allSources.map((x) => x.id));
     if (srcSel.some((id) => !live.has(id))) setSrcSel(srcSel.filter((id) => live.has(id)));
-  }, [poolSources, srcSel, setSrcSel]);
+  }, [poolLoading, allSources, srcSel, setSrcSel]);
   const selectedNames = useMemo(() => {
     if (!srcSel.length) return 'the workspace';
     const names = poolSources.filter((x) => srcSel.includes(x.id)).map((x) => x.file);
@@ -837,20 +878,20 @@ export function GraphScreen() {
         </button>
         <span className="graph__filters-sep" />
         <label className="graph__num" title="Relationship strength. Hides every link supported by fewer than this many events, and any node left with no links. It does not filter how many events mention an entity.">
-          min link events <input type="number" min={1} value={minCount} onChange={(e) => setMinCount(Math.max(1, Number(e.target.value) || 1))} aria-describedby="graph-mincount-help" />
+          min link events <NumField min={1} max={1_000_000_000} value={minCount} onCommit={setMinCount} describedBy="graph-mincount-help" />
         </label>
         <span id="graph-mincount-help" className="graph__hint">links seen ≥ N times</span>
         <span className="graph__filters-sep" />
         <label className="graph__num" title="How CONNECTED an entity is. Hides every node with fewer than this many links in the graph being shown — the lone leaves hanging off a busy host. A different question from min link events: an IP seen once, linked to one busy host, survives any link-event threshold but not this one.">
-          min connections <input type="number" min={1} max={100} value={minDegree} onChange={(e) => setMinDegree(Math.max(1, Math.min(100, Number(e.target.value) || 1)))} aria-describedby="graph-mindeg-help" />
+          min connections <NumField min={1} max={100} value={minDegree} onCommit={setMinDegree} describedBy="graph-mindeg-help" />
         </label>
         <span id="graph-mindeg-help" className="graph__hint">
           nodes with ≥ N links{minDegree > 1 && stats?.hiddenByDegree ? ` · ${fmtInt(stats.hiddenByDegree)} hidden` : ''}
         </span>
         <span className="graph__filters-sep" />
-        <label className="graph__num" title="Caps how many nodes are drawn, ranked by detections, then links, then events.">max nodes <input type="number" min={10} max={2000} step={50} value={limit} onChange={(e) => setLimit(Math.min(2000, Math.max(10, Number(e.target.value) || DEFAULT_LIMIT)))} /></label>
+        <label className="graph__num" title="Caps how many nodes are drawn, ranked by detections, then links, then events.">max nodes <NumField min={10} max={2000} step={50} value={limit} onCommit={setLimit} /></label>
         <span className="graph__filters-sep" />
-        <label className="graph__num" title="Keeps the strongest N links by event count; analyst and AI links are never dropped. Fewer links draw faster.">max links <input type="number" min={100} max={200000} step={1000} value={maxEdges} onChange={(e) => setMaxEdges(Math.min(200000, Math.max(100, Number(e.target.value) || DEFAULT_MAX_EDGES)))} /></label>
+        <label className="graph__num" title="Keeps the strongest N links by event count; analyst and AI links are never dropped. Fewer links draw faster.">max links <NumField min={100} max={200_000} step={1000} value={maxEdges} onCommit={setMaxEdges} /></label>
         {focus && (
           <span className="graph__focus">
             {/* Naming only the focus was the whole of what this said, so a link that arrived about a
@@ -861,7 +902,7 @@ export function GraphScreen() {
               <> <span className="graph__focus-arrow">→</span> <b>{displayName(byId.get(selected) ?? ({ value: selected, type: 'other' } as GraphNode))}</b></>
             )}
             {' · '}
-            <label className="graph__num" style={{ marginLeft: 6 }}>hops <input type="number" min={1} max={4} value={hops} onChange={(e) => setHops(Math.min(4, Math.max(1, Number(e.target.value) || 1)))} /></label>
+            <label className="graph__num" style={{ marginLeft: 6 }}>hops <NumField min={1} max={4} value={hops} onCommit={setHops} /></label>
             <button className="btn btn--sm btn--ghost" onClick={() => setFocus(null)}>whole graph</button>
           </span>
         )}
@@ -1064,7 +1105,7 @@ export function GraphScreen() {
                       {detail.isLoading && <div className="muted" style={{ fontSize: 'var(--fs-sm)' }}><span className="spinner" style={{ width: 10, height: 10, display: 'inline-block', marginRight: 6 }} />counting by rule…</div>}
                       {detail.data && (detail.data.detectionRules ?? []).length === 0 && <div className="muted" style={{ fontSize: 'var(--fs-sm)' }}>No rule breakdown available for this node.</div>}
                       {(detail.data?.detectionRules ?? []).map((r) => {
-                        const q = `${detail.data?.query ?? `entity:"${sel.value.replace(/:/g, '\\:')}"`} detection:"${r.id}"`;
+                        const q = `${detail.data?.query ?? entityTerm(sel.value)} detection:"${r.id}"`;
                         return (
                           <button key={r.id} type="button" className="graph__det-row" title={`${r.id} — open these ${fmtInt(r.count)} events in Search`}
                             onClick={() => nav(`/search?q=${encodeURIComponent(q)}${srcSel.length ? `&sources=${encodeURIComponent(srcSel.join(','))}` : ''}`)}>
@@ -1090,7 +1131,7 @@ export function GraphScreen() {
                     UI the query — free text matched msg/raw/fields by SUBSTRING, so searching node
                     10.0.0.1 also returned 10.0.0.100 and every line that merely mentioned it. */}
                 <button className="btn btn--sm" title={`Search the ${fmtInt(sel.count)} events this entity appears in`}
-                  onClick={() => nav(`/search?q=${encodeURIComponent(detail.data?.query ?? `entity:"${sel.value.replace(/:/g, '\\:')}"`)}${srcSel.length ? `&sources=${encodeURIComponent(srcSel.join(','))}` : ''}`)}>
+                  onClick={() => nav(`/search?q=${encodeURIComponent(detail.data?.query ?? entityTerm(sel.value))}${srcSel.length ? `&sources=${encodeURIComponent(srcSel.join(','))}` : ''}`)}>
                   <Icon.Search />Search its {fmtInt(sel.count)} events
                 </button>
                 <button className={cx('btn btn--sm', pathFrom === sel.id && 'btn--accent')} onClick={() => setPathFrom(pathFrom === sel.id ? null : sel.id)} title="Then select another node to find the shortest chain between them">
@@ -1125,13 +1166,17 @@ export function GraphScreen() {
         <div className="panel panel--tight">
           <div className="sec" style={{ marginBottom: 0 }}>
             <div className="eyebrow">Relations</div>
-            {detail.data && <span className="sec__hint">{detail.data.neighbours.length}</span>}
+            {detail.data && (
+              <span className="sec__hint">
+                {detail.data.neighbours.length < NEIGHBOURS_MAX ? detail.data.neighbours.length : `strongest ${NEIGHBOURS_MAX}`}
+              </span>
+            )}
           </div>
           <div className="link-list">
             {!sel && <div className="muted" style={{ fontSize: 'var(--fs-base)' }}>—</div>}
             {sel && detail.isLoading && <Loading inline />}
             {sel && detail.data && detail.data.neighbours.length === 0 && proposedForNode.length === 0 && <div className="muted" style={{ fontSize: 'var(--fs-base)' }}>No relations extracted for this node.</div>}
-            {sel && [...proposedForNode.map((e) => ({ e, proposed: true })), ...(detail.data?.neighbours ?? []).map((e) => ({ e, proposed: false }))].slice(0, 60).map(({ e, proposed: isProp }) => {
+            {sel && [...proposedForNode.map((e) => ({ e, proposed: true })), ...(detail.data?.neighbours ?? []).map((e) => ({ e, proposed: false }))].map(({ e, proposed: isProp }) => {
               const other = e.source === sel.id ? e.target : e.source;
               const outgoing = e.source === sel.id;
               const on = byId.get(other);
@@ -1153,7 +1198,7 @@ export function GraphScreen() {
 
         {sel && detail.data && detail.data.timeline.length > 0 && (
           <div className="panel panel--tight">
-            <div className="sec" style={{ marginBottom: 4 }}><div className="eyebrow">Recent events</div><span className="sec__hint">{detail.data.timeline.length}</span></div>
+            <div className="sec" style={{ marginBottom: 4 }}><div className="eyebrow">Recent events</div><span className="sec__hint">{detail.data.timeline.length > 12 ? 'latest 12' : detail.data.timeline.length}</span></div>
             <div className="graph__tl">
               {detail.data.timeline.slice(-12).reverse().map((t) => (
                 <button key={t.eventId} className="graph__tl-row" onClick={() => nav(`/events/${encodeURIComponent(t.eventId)}`)}>

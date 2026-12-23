@@ -24,7 +24,7 @@ function safeUrl(raw: string): string | null {
 }
 
 /* code | image | link | bold | italic | strike */
-const INLINE = /(`+)([^`]+?)\1|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]*)\]\(([^)\s]+)\)|\*\*([\s\S]+?)\*\*|\*([^*\n]+)\*|~~([\s\S]+?)~~/g;
+const INLINE = /(`+)([^`]+?)\1|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]*)\]\(([^)\s]+)\)|\*\*([\s\S]+?)\*\*|\*(?!\s)([^*\n]*[^*\s])\*|~~([\s\S]+?)~~/g;
 
 /* ── smarter bolding ──
  * A model bolds whole sentences and whole paragraphs, and bold that covers everything sets nothing
@@ -128,7 +128,7 @@ const HEAD = /^(#{1,6})\s+(.*)$/;
 const RULE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const QUOTE = /^\s*>\s?(.*)$/;
 const BULLET = /^(\s*)[-*]\s+(.*)$/;
-const NUMBER = /^(\s*)\d+[.)]\s+(.*)$/;
+const NUMBER = /^(\s*)(\d+)[.)]\s+(.*)$/;
 const TABLE_SEP = /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/;
 /** `- [ ] still to do` / `- [x] done` — a checklist line, once its bullet marker has been eaten. */
 const TASK = /^\[([ xX])\]\s+(.*)$/;
@@ -140,7 +140,9 @@ function isTableStart(lines: string[], i: number): boolean {
 }
 
 function cells(line: string): string[] {
-  return line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  // `\|` is a pipe inside a cell; splitting on it moved every later cell under the wrong heading
+  const ESC = '\u0001';
+  return line.trim().replace(/\\\|/g, ESC).replace(/^\||\|$/g, '').split('|').map((c) => c.split(ESC).join('|').trim());
 }
 
 /** Column alignment declared by the separator row: `:--` left, `--:` right, `:-:` centre. */
@@ -160,14 +162,14 @@ function alignsOf(sep: string): Align[] {
  * indent, folded into a TREE, and rendered from it — so each level keeps its own ordered/unordered
  * kind (numbered evidence under a bulleted finding renders as <ol> inside <li>, not as another <ul>).
  */
-type Row = { indent: number; ordered: boolean; text: string };
+type Row = { indent: number; ordered: boolean; text: string; n?: number };
 type ListItem = { text: string; kids: ListTree[] };
-type ListTree = { ordered: boolean; items: ListItem[] };
+type ListTree = { ordered: boolean; items: ListItem[]; start?: number };
 
 function rowsOf(lines: string[]): Row[] {
   return lines.map((line) => {
     const n = NUMBER.exec(line);
-    if (n) return { indent: (n[1] ?? '').length, ordered: true, text: n[2] ?? '' };
+    if (n) return { indent: (n[1] ?? '').length, ordered: true, text: n[3] ?? '', n: Number(n[2]) };
     const b = BULLET.exec(line);
     return { indent: (b?.[1] ?? '').length, ordered: false, text: b?.[2] ?? line.trim() };
   });
@@ -175,7 +177,7 @@ function rowsOf(lines: string[]): Row[] {
 
 /** Fold the rows at `indent` (and everything deeper) into one tree; returns it and the next row. */
 function foldList(rows: Row[], from: number, indent: number): [ListTree, number] {
-  const tree: ListTree = { ordered: rows[from]!.ordered, items: [] };
+  const tree: ListTree = { ordered: rows[from]!.ordered, items: [], start: rows[from]!.n };
   let i = from;
   while (i < rows.length) {
     const r = rows[i]!;
@@ -219,7 +221,7 @@ function renderTree(t: ListTree, key: string): ReactNode {
     );
   });
   return t.ordered
-    ? <ol key={key}>{body}</ol>
+    ? <ol key={key} start={t.start}>{body}</ol>   // steps with a blank line between them are lists of one
     : <ul key={key} className={checklist ? 'md-checklist' : undefined}>{body}</ul>;
 }
 

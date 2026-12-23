@@ -33,7 +33,8 @@ const CASE_KEYS: readonly (readonly string[])[] = [
   ['graph'], ['graph-anomalies'], ['events'], ['event'], ['entity'],
 ];
 /** A rule or exclusion write re-runs the catalogue, so the detections change too. */
-const RULE_KEYS: readonly (readonly string[])[] = [['rules'], ['anomalies'], ['events'], ['event']];
+const RULE_KEYS: readonly (readonly string[])[] = [['rules'], ['exclusions'], ['anomalies'], ['graph-anomalies'],
+  ['events'], ['events-histogram'], ['event']];
 const RULE_TOOLS = /rule|exclusion/;
 
 const COALESCE_MS = 120;

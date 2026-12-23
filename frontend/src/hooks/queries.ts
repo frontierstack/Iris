@@ -1,6 +1,7 @@
+import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
-import type { DeepPartial, GraphQuery, Scope, Settings, Severity } from '../api/types';
+import type { DeepPartial, Event, GraphQuery, Scope, Settings, Severity } from '../api/types';
 import type { FieldFacetsQuery } from '../api/types';
 
 export const qk = {
@@ -43,7 +44,7 @@ export function useCase() {
       // can only change when the analyst asks for it, and that mutation invalidates this query, so
       // there is nothing to watch for: `outstanding` must never drive a permanent 2 s poll.
       const enriching = (c.enrichment?.pending ?? 0) > 0;
-      return parsing || enriching ? 2000 : 15000;
+      return parsing || enriching || c.enrichment?.detectionsRefreshing ? 2000 : 15000;
     },
   });
 }
@@ -164,11 +165,17 @@ export function useCaseDetail(id: string | undefined) {
 /** Invalidate everything derived from case data (after ingest / reset / demo / mapping). */
 export function useInvalidateCaseData() {
   const qc = useQueryClient();
-  return () => {
+  return useCallback(() => {
     void qc.invalidateQueries({ queryKey: qk.case });
     void qc.invalidateQueries({ queryKey: qk.timeline });
     void qc.invalidateQueries({ queryKey: qk.graph });
+    void qc.invalidateQueries({ queryKey: qk.timelineIocs });
+    void qc.invalidateQueries({ queryKey: ['graph-anomalies'] });
+    void qc.invalidateQueries({ queryKey: ['graph-node'] });
     void qc.invalidateQueries({ queryKey: ['events'] });
+    void qc.invalidateQueries({ queryKey: ['events-histogram'] });
+    void qc.invalidateQueries({ queryKey: ['case-timeline-picker'] });
+    void qc.invalidateQueries({ queryKey: ['source-records'] });
     void qc.invalidateQueries({ queryKey: ['event'] });
     void qc.invalidateQueries({ queryKey: ['entity'] });
     void qc.invalidateQueries({ queryKey: qk.caseSet });
@@ -180,7 +187,7 @@ export function useInvalidateCaseData() {
     void qc.invalidateQueries({ queryKey: ['iocs'] });
     void qc.invalidateQueries({ queryKey: qk.pendingMappings });
     void qc.invalidateQueries({ queryKey: qk.library });
-  };
+  }, [qc]);
 }
 
 export function useSaveSettings() {
@@ -195,15 +202,29 @@ export function useSaveSettings() {
   });
 }
 
+/** One event's case state, written into the pages of results already on screen. */
+interface CaseMark { id: string; inCase: boolean; labels: string[] }
+type EventRows = { rows?: Event[]; pages?: { rows: Event[] }[] };
+function markRows(d: EventRows | undefined, m: CaseMark): EventRows | undefined {
+  const mark = (rows: Event[]) => (rows.some((e) => e.id === m.id) ? rows.map((e) => (e.id === m.id ? { ...e, inCase: m.inCase, labels: m.labels } : e)) : rows);
+  if (Array.isArray(d?.pages)) return { ...d, pages: d.pages.map((p) => { const rows = mark(p.rows); return rows === p.rows ? p : { ...p, rows }; }) };
+  if (Array.isArray(d?.rows)) return { ...d, rows: mark(d.rows) };
+  return d;
+}
+
 /** Everything that changes when case-set membership changes (it now drives scoped analysis too). */
 function useInvalidateCaseSet() {
   const qc = useQueryClient();
-  return () => {
+  return (one?: CaseMark) => {
+    if (one) {
+      // One event changed: mark it in place. Re-reading every loaded page of a wide log was 27 MB a click.
+      qc.setQueriesData<EventRows>({ queryKey: ['events'] }, (d) => markRows(d, one));
+      void qc.invalidateQueries({ queryKey: ['events'], refetchType: 'none' });
+    } else void qc.invalidateQueries({ queryKey: ['events'] });
     void qc.invalidateQueries({ queryKey: qk.caseSet });
     void qc.invalidateQueries({ queryKey: qk.case });
     void qc.invalidateQueries({ queryKey: ['case-detail'] });
     void qc.invalidateQueries({ queryKey: qk.report });
-    void qc.invalidateQueries({ queryKey: ['events'] });
     void qc.invalidateQueries({ queryKey: ['event'] });
     void qc.invalidateQueries({ queryKey: qk.cases });
     // scope='case' results are now stale
@@ -217,7 +238,7 @@ export function useAddToCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[]; note?: string }) => api.addToCase(v.id, { labels: v.labels, note: v.note }),
-    onSuccess: invalidate,
+    onSuccess: (en) => invalidate({ id: en.eventId, inCase: true, labels: en.labels }),
   });
 }
 
@@ -225,7 +246,7 @@ export function useUpdateCaseEntry() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[]; note?: string }) => api.updateCaseEntry(v.id, { labels: v.labels, note: v.note }),
-    onSuccess: invalidate,
+    onSuccess: (en) => invalidate({ id: en.eventId, inCase: true, labels: en.labels }),
   });
 }
 
@@ -233,20 +254,20 @@ export function useAddSourceToCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (v: { id: string; labels?: string[] }) => api.addSourceToCase(v.id, v.labels),
-    onSuccess: invalidate,
+    onSuccess: () => invalidate(),
   });
 }
 
 export function useRemoveSourceFromCase() {
   const invalidate = useInvalidateCaseSet();
-  return useMutation({ mutationFn: (id: string) => api.removeSourceFromCase(id), onSuccess: invalidate });
+  return useMutation({ mutationFn: (id: string) => api.removeSourceFromCase(id), onSuccess: () => invalidate() });
 }
 
 export function useRemoveFromCase() {
   const invalidate = useInvalidateCaseSet();
   return useMutation({
     mutationFn: (id: string) => api.removeFromCase(id),
-    onSuccess: invalidate,
+    onSuccess: (_r, id) => invalidate({ id, inCase: false, labels: [] }),
   });
 }
 
@@ -254,7 +275,7 @@ export function useRemoveFromCase() {
 export function useEventFields(params: FieldFacetsQuery, enabled = true) {
   return useQuery({
     queryKey: ['events', 'fields', params] as const,
-    queryFn: () => api.eventFields(params),
+    queryFn: ({ signal }) => api.eventFields(params, signal),
     enabled,
     placeholderData: (prev) => prev,
     staleTime: 15_000,

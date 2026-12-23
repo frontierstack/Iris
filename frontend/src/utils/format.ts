@@ -20,8 +20,9 @@ export function fmtInt(n: number | undefined | null): string {
 /** compact number: 1.42M, 58.4k */
 export function fmtCompact(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '—';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 2).replace(/\.?0+$/, '')}M`;
-  if (n >= 10_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  // Number() drops trailing zeros after the point only: a regex here once turned 10,000,000 into "1M"
+  if (n >= 999_950) return `${Number((n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 2))}M`;
+  if (n >= 10_000) return `${Number((n / 1000).toFixed(1))}k`;
   return n.toLocaleString('en-US');
 }
 
@@ -71,25 +72,25 @@ export function parseTs(ts: string | undefined | null): Date | null {
 /** 2026-08-11 03:09:41 (UTC) */
 export function fmtTs(ts: string | undefined | null): string {
   const d = parseTs(ts);
-  if (!d) return ts ?? '—';
+  if (!d) return ts || '—';
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 }
 /** 03:09:41 */
 export function fmtClock(ts: string | undefined | null): string {
   const d = parseTs(ts);
-  if (!d) return ts ?? '—';
+  if (!d) return ts || '—';
   return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 }
 /** 03:09 */
 export function fmtHM(ts: string | undefined | null): string {
   const d = parseTs(ts);
-  if (!d) return ts ?? '—';
+  if (!d) return ts || '—';
   return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 /** 11 Aug 2026 */
 export function fmtDate(ts: string | undefined | null): string {
   const d = parseTs(ts);
-  if (!d) return ts ?? '—';
+  if (!d) return ts || '—';
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return `${d.getUTCDate()} ${months[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 }
@@ -97,7 +98,7 @@ export function fmtDate(ts: string | undefined | null): string {
  *  stamps, where a fixed width aligns; a sentence wants the date spelled. */
 export function fmtTsProse(ts: string | undefined | null): string {
   const d = parseTs(ts);
-  if (!d) return ts ?? '—';
+  if (!d) return ts || '—';
   return `${fmtDate(ts)} ${fmtClock(ts)} UTC`;
 }
 
@@ -120,7 +121,9 @@ export function fmtRange(range: [string, string] | null | undefined): string {
   const db = parseTs(b);
   if (!da || !db) return `${a} – ${b}`;
   const sameDay = da.toISOString().slice(0, 10) === db.toISOString().slice(0, 10);
-  return sameDay ? `${fmtHM(a)} – ${fmtHM(b)}` : `${fmtTs(a).slice(5, 16)} – ${fmtTs(b).slice(5, 16)}`;
+  if (sameDay) return `${fmtHM(a)} – ${fmtHM(b)}`;
+  const from = da.getUTCFullYear() === db.getUTCFullYear() ? 5 : 0;
+  return `${fmtTs(a).slice(from, 16)} – ${fmtTs(b).slice(from, 16)}`;
 }
 export function fmtRelative(ts: string | undefined | null): string {
   const d = parseTs(ts);
@@ -188,7 +191,7 @@ export function errMsg(e: unknown): string {
 export function toLocalInputValue(iso: string): string {
   const d = parseTs(iso);
   if (!d) return '';
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return `${String(d.getUTCFullYear()).padStart(4, '0')}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 export function fromLocalInputValue(v: string): string {
   if (!v) return '';
