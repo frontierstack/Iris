@@ -27,6 +27,7 @@ import lzma
 import re
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Optional
@@ -259,6 +260,10 @@ def _looks_like_archive(name: str, data: bytes) -> bool:
                 or _is_tar(data))
 
 
+def _is_container(data: bytes) -> bool:
+    return data[:8].startswith((ZIP_MAGIC, GZIP_MAGIC, BZIP2_MAGIC, XZ_MAGIC, SEVENZ_MAGIC)) or _is_tar(data)
+
+
 def _is_tar(data: bytes) -> bool:
     return len(data) > 262 and data[257:262] == b"ustar"
 
@@ -460,8 +465,11 @@ def open_member_stream(path, member: str):
         codec = single_codec(head)
         if not codec or _compressed_tar(head):
             return None
+        with open_single(path, codec) as fh:
+            if _is_container(fh.read(SNIFF_BYTES)):
+                return None             # logs.zip.gz: the stream is the zip, and the member is inside it
         return open_single(path, codec)
-    except OSError:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error):
         return None
 
 
@@ -533,9 +541,12 @@ def _read_one(fh, want: str) -> Optional[bytes]:
             fh.seek(0)
             blob = _decompress_single(fh.read())
             # the payload may itself be a container (a zipped log inside a .gz): keep walking
-            if blob.startswith(ZIP_MAGIC) or _is_tar(blob):
-                return _read_one(io.BytesIO(blob), want)
-            return blob
+            if not _is_container(blob):
+                return blob
+            found = _read_one(io.BytesIO(blob), want)
+            if found is None and (want.lower().endswith(PACKAGE_EXTENSIONS) or is_document(want, blob)):
+                return blob                         # report.xlsx.gz: the document itself is the member
+            return found
     with tarfile.open(fileobj=fh, mode="r:*") as tf:
         return _read_tar_member(tf, want)
 

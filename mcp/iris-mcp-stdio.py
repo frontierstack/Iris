@@ -15,10 +15,10 @@ Configure it like this (Cursor ~/.cursor/mcp.json, or claude_desktop_config.json
     {"mcpServers": {"iris": {
        "command": "python",
        "args": ["/absolute/path/to/Iris/mcp/iris-mcp-stdio.py"],
-       "env": {"IRIS_URL": "http://localhost:8000", "IRIS_MCP_TOKEN": ""}}}}
+       "env": {"IRIS_URL": "http://127.0.0.1:8000", "IRIS_MCP_TOKEN": ""}}}}
 
 Environment:
-    IRIS_URL        base URL of the running app       (default http://localhost:8000)
+    IRIS_URL        base URL of the running app       (default http://127.0.0.1:8000)
     IRIS_MCP_TOKEN  bearer token, if one is set in Settings → MCP server
     IRIS_MCP_TIMEOUT seconds to wait for one tool call (default 180 — a search over a million
                     events is legitimately slow, and a bridge that times out first reports a

@@ -30,7 +30,7 @@ a model does write is attributed (`AI assistant (MCP: cursor)`, `addedBy:'ai'`) 
 
 ## 2. Requirements
 
-* Iris running and reachable **from the client machine**. Same machine → `http://localhost:8000`.
+* Iris running and reachable **from the client machine**. Same machine → `http://127.0.0.1:8000`.
   Another machine → that host's address, and set a token.
 * Evidence already ingested. The tools read the workspace pool; an empty pool answers
   "no events", which is a true answer, not an error.
@@ -51,7 +51,7 @@ Cursor reads **the same config in the editor and in the terminal CLI**:
 {
   "mcpServers": {
     "iris": {
-      "url": "http://localhost:8000/api/mcp"
+      "url": "http://127.0.0.1:8000/api/mcp"
     }
   }
 }
@@ -63,7 +63,7 @@ With a token:
 {
   "mcpServers": {
     "iris": {
-      "url": "http://localhost:8000/api/mcp",
+      "url": "http://127.0.0.1:8000/api/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
   }
@@ -80,7 +80,7 @@ Then:
    sources it appears in."*
 
 **Not showing up?** The JSON must be valid (a trailing comma is the usual culprit), the URL must be
-reachable from that machine (`curl -X POST http://localhost:8000/api/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' -H 'content-type: application/json'`),
+reachable from that machine (`curl -X POST http://127.0.0.1:8000/api/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' -H 'content-type: application/json'`),
 and the server must be enabled in Settings — a disabled server answers **404** on purpose.
 
 ---
@@ -88,9 +88,9 @@ and the server must be enabled in Settings — a disabled server answers **404**
 ## 4. Claude Code
 
 ```bash
-claude mcp add --transport http iris http://localhost:8000/api/mcp
+claude mcp add --transport http iris http://127.0.0.1:8000/api/mcp
 # with a token:
-claude mcp add --transport http iris http://localhost:8000/api/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http iris http://127.0.0.1:8000/api/mcp --header "Authorization: Bearer <token>"
 ```
 
 `claude mcp list` verifies it; `/mcp` inside a session lists the tools. Add `--scope project` to write
@@ -110,7 +110,7 @@ dumb pipe with no dependencies, and it never parses logs itself, so there is sti
       "command": "python",
       "args": ["/absolute/path/to/Iris/mcp/iris-mcp-stdio.py"],
       "env": {
-        "IRIS_URL": "http://localhost:8000",
+        "IRIS_URL": "http://127.0.0.1:8000",
         "IRIS_MCP_TOKEN": ""
       }
     }
