@@ -25,7 +25,9 @@ a search over a million events would otherwise stall every other request on the 
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
+import json
 import os
 import re
 import time
@@ -59,6 +61,10 @@ TOOL_SECONDS_DEFAULT = 90     # wall clock one tool call may take before it must
 TOOL_SECONDS_CAP = 600
 DERIVED_WAIT_DEFAULT = 60     # of that, how long a tool may WAIT for a derived structure to build
 DERIVED_POLL = 0.25           # how often a wait re-checks the value AND the stop flag
+QUERY_MAX = 8000              # characters of query one call may carry; longer is refused, never cut
+# With no search index a full count walks the pool in Python (~15 us an event). Past this many events
+# it would eat the call's whole budget, so the count is given as a floor and says so.
+RECOUNT_SCAN_MAX = 1_000_000
 
 
 def _env_seconds(name: str, default: int, cap: int) -> int:
@@ -317,14 +323,60 @@ class Tool:
 
 REGISTRY: dict[str, Tool] = {}
 
+# String arguments whose value is a comma-separated list, so a JSON array means the same thing.
+_CSV_ARGS = frozenset({"sources", "sev", "include", "types", "relations"})
+# Lists whose entries are queries or sentences: a single string is ONE entry, commas and all.
+_TEXT_LISTS = frozenset({"queries", "searchRefs", "done", "next"})
+_TRUE, _FALSE = frozenset({"true", "yes", "1", "on"}), frozenset({"false", "no", "0", "off", ""})
+
+
+def coerce_args(properties: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments in the types the schema declares, or a ToolError when a value cannot mean one.
+
+    Models mix the shapes up constantly, and Python accepts every mix quietly: a list of source ids
+    became the text "['a']" and matched nothing, a string of entities was read letter by letter, and
+    "false" was true. A wrong type must give the intended answer or a refusal, never a different one.
+    """
+    out = dict(args)
+    for key, spec in properties.items():
+        v = out.get(key)
+        if v is None:
+            continue
+        want = spec.get("type")
+        if want in ("array", "object") and isinstance(v, str) and v.lstrip()[:1] in ("[", "{"):
+            try:
+                parsed = json.loads(v)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list if want == "array" else dict):
+                v = out[key] = parsed
+        if want == "array" and isinstance(v, str) and (spec.get("items") or {}).get("type") == "string":
+            parts = [v] if key in _TEXT_LISTS else v.split(",")
+            out[key] = [p.strip() for p in parts if p.strip()]
+        elif want == "string" and isinstance(v, (list, tuple, dict)):
+            flat = not isinstance(v, dict) and all(isinstance(x, (str, int, float)) for x in v)
+            if flat and (key in _CSV_ARGS or len(v) <= 1):
+                out[key] = ",".join(str(x) for x in v)
+            else:
+                raise ToolError(f"{key} must be one string, not a {type(v).__name__}.")
+        elif want == "boolean" and not isinstance(v, bool):
+            word = str(v).strip().lower()
+            if word not in _TRUE and word not in _FALSE:
+                raise ToolError(f"{key} must be true or false, not {v!r}.")
+            out[key] = word in _TRUE
+    return out
+
 
 def tool(name: str, description: str, properties: dict[str, Any], required: Optional[list[str]] = None,
          writes: bool = False, budget_factor: float = 1.0,
          solo: bool = False) -> Callable[[Callable], Callable]:
     def deco(fn: Callable[[dict[str, Any], RunContext], dict[str, Any]]) -> Callable:
-        REGISTRY[name] = Tool(name, description, properties, required or [], writes, fn,
+        @functools.wraps(fn)
+        def run(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
+            return fn(coerce_args(properties, args), ctx)
+        REGISTRY[name] = Tool(name, description, properties, required or [], writes, run,
                               budget_factor, solo)
-        return fn
+        return run
     return deco
 
 
@@ -448,7 +500,7 @@ def _prose(v: Any, limit: int = MAX_TEXT) -> str:
 def _int(args: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
     try:
         n = int(args.get(key, default))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, n))
 
@@ -966,6 +1018,57 @@ def validate_query(q: str) -> str:
     return s
 
 
+def _query(args: dict[str, Any]) -> str:
+    """The query, checked. One too long is refused: cut short it is a different question."""
+    q = str(args.get("query") or "")
+    if len(q) > QUERY_MAX:
+        raise ToolError(f"the query is too long ({len(q):,} characters, the limit is {QUERY_MAX:,}). Split it "
+                        "into several calls; batch_query takes up to twelve at once.")
+    return validate_query(q)
+
+
+def _sources(args: dict[str, Any]) -> str:
+    """The `sources` filter, with every entry known to exist.
+
+    The filter matches a source id, a file name or a parser label, and an entry that is none of those
+    matches nothing: "0 events" would then be a statement about a typing mistake, not about the logs.
+    """
+    from .. import search as search_engine
+    wanted = [x.strip() for x in str(args.get("sources") or "").split(",") if x.strip()]
+    if not wanted:
+        return ""
+    store = _store()
+    with store.lock:
+        srcs = list(store.sources.items())
+        events, ts, version = store.events, store.ts, store.version
+    known = {sid for sid, _s_ in srcs} | {s.file for _sid, s in srcs}
+    bad = [x for x in wanted if x not in known and not search_engine.search(
+        events, ts, version, "", 0, len(events), {x}, set(), 0, 1)["total"]]
+    if bad:
+        have = ", ".join(f"{sid} ({s.file})" for sid, s in srcs[:20])
+        raise ToolError(f"no source called {', '.join(map(repr, bad[:5]))}. `sources` takes source ids; the "
+                        f"sources here are: {have or 'none'}" + (" ..." if len(srcs) > 20 else "") + ".")
+    return ",".join(wanted)
+
+
+def _window(args: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """The `from`/`to` bounds. One that does not parse is refused: ignored, it answers for all time."""
+    from ..normalize import parse_ts
+    got: list[Optional[str]] = []
+    at = []
+    for key in ("from", "to"):
+        v = str(args.get(key) or "").strip()
+        dt = parse_ts(v) if v else None
+        if v and dt is None:
+            raise ToolError(f"{key}={v!r} is not a time Iris can read. Use ISO-8601 UTC, e.g. "
+                            "2026-08-21T10:14:00Z (workspace_overview gives the window of the logs).")
+        got.append(v or None)
+        at.append(dt)
+    if at[0] and at[1] and at[1] < at[0]:
+        raise ToolError(f"to={got[1]} is before from={got[0]}, so the window is empty. Swap them.")
+    return got[0], got[1]
+
+
 def _filters(args: dict[str, Any]) -> tuple:
     """(events, ts, version, lo, hi, src_set, sev_set) for the same filter set GET /api/events takes.
 
@@ -973,9 +1076,9 @@ def _filters(args: dict[str, Any]) -> tuple:
     never disagree about what "the result set" is.
     """
     from ..routers.events import _search_filters
-    return call_route(_search_filters, sources=_s(args.get("sources"), 500), sev=_s(args.get("sev"), 100),
-                      from_=_s(args.get("from"), 64) or None, to=_s(args.get("to"), 64) or None,
-                      scope=_scope(args))
+    frm, to = _window(args)
+    return call_route(_search_filters, sources=_sources(args), sev=_s(args.get("sev"), 100),
+                      from_=frm, to=to, scope=_scope(args))
 
 
 def _uninterpreted_sources() -> list[dict[str, Any]]:
@@ -999,22 +1102,46 @@ def _uninterpreted_sources() -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: -r["events"])
 
 
-def _matching(args: dict[str, Any], *, cap: int = 0, positions: bool = False) -> dict[str, Any]:
+def _matching(args: dict[str, Any], *, cap: int = 0, positions: bool = False,
+              count: bool = True) -> dict[str, Any]:
     """Every event matching the query — the backend does the work, the model never counts rows itself.
 
     `search_engine.search` is the same code path the search screen uses (vector/CUDA index when the pool
     is big enough, exact predicate confirmation), so an aggregate is exact, not sampled.
+
+    `cap` returns only the first `cap` rows. The engine then stops counting 10,000 matches past them and
+    reports a floor, so the total is counted out here: these tools promise the model exact numbers.
+    Where that is not worth it (`count=False`, or a scan too long for one call) `totalExact` stays False
+    and `_floor` says so next to the number.
     """
     from .. import search as search_engine
-    q = validate_query(_s(args.get("query"), 2000))
+    q = _query(args)
     events, ts, version, lo, hi, src_set, sev_set = _filters(args)
-    limit = cap if cap else max(1, len(events))
-    res = search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, limit, desc=False,
-                               whole_pool=_s(args.get("scope"), 8) != "case", positions=positions)
+
+    def run(limit: int) -> dict[str, Any]:
+        return search_engine.search(events, ts, version, q, lo, hi, src_set, sev_set, 0, limit, desc=False,
+                                    whole_pool=_scope(args) != "case", positions=positions)
+
+    everything = max(1, len(events))
+    res = run(cap or everything)
+    if cap and count and not res.get("totalExact", True) and (
+            (res.get("index") or {}).get("used") or len(events) <= RECOUNT_SCAN_MAX):
+        full = run(everything)
+        res["total"], res["totalExact"] = full["total"], True
+        res["tookMs"] = round((res.get("tookMs") or 0) + (full.get("tookMs") or 0), 1)
     if positions:
         # The epoch array of the SAME snapshot the positions index - see `_epochs_of`.
         res["ts"] = ts
     return res
+
+
+def _floor(res: dict[str, Any]) -> dict[str, Any]:
+    """What to print beside a total that is only a lower bound; nothing when it is exact."""
+    if res.get("totalExact", True):
+        return {}
+    return {"atLeast": True,
+            "totalNote": f"at least {res['total']:,}: counting stopped there because the search index is not "
+                         "ready and the full count would take too long. Ask again later for the exact number."}
 
 
 # ------------------------------------------------------- what fields each source actually carries
@@ -1181,8 +1308,7 @@ def explain_zero(args: dict[str, Any]) -> Optional[dict[str, Any]]:
     lives only in RAW sources, which carry no parsed fields at all. Only ever computed for a 0, and every
     count it reports is an exact search, never the sample.
     """
-    q = _s(args.get("query"), 2000)
-    atoms = _field_atoms(q)[:3]
+    atoms = _field_atoms(str(args.get("query") or ""))[:3]
     if not atoms:
         return None
     cat = field_catalog()
@@ -1197,14 +1323,16 @@ def explain_zero(args: dict[str, Any]) -> Optional[dict[str, Any]]:
         vv = v.replace("*", "").strip()
         if vv:
             try:
-                ft = _matching({**args, "query": f'"{vv}"'}, cap=1)["total"]
-                item["freeTextMatches"] = ft
-                if ft:
-                    item["tryFreeText"] = f'"{vv}"'
-                kv = _matching({**args, "query": f'"{f}={vv}"'}, cap=1)["total"]
-                if kv:
-                    item["rawKeyValueMatches"] = kv
-                    item["tryRawKeyValue"] = f'"{f}={vv}"'
+                ft = _matching({**args, "query": _phrase(vv)}, cap=1)
+                item["freeTextMatches"] = ft["total"]
+                if ft["total"]:
+                    item["tryFreeText"] = _phrase(vv)
+                kv = _matching({**args, "query": _phrase(f"{f}={vv}")}, cap=1)
+                if kv["total"]:
+                    item["rawKeyValueMatches"] = kv["total"]
+                    item["tryRawKeyValue"] = _phrase(f"{f}={vv}")
+                if _floor(ft) or _floor(kv):
+                    item["atLeast"] = True
             except ToolError:
                 pass
         items.append(item)
@@ -1415,16 +1543,18 @@ def _cost(res: dict[str, Any]) -> dict[str, Any]:
       ["query"])
 def _search_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.events import list_events
-    validate_query(_s(args.get("query"), 2000))
+    q = _query(args)
     limit = _int(args, "limit", 20, 1, MAX_ROWS)
     want = _include(args)
-    res = call_route(list_events, q=_s(args.get("query"), 2000), sources=_s(args.get("sources"), 500),
-                     sev=_s(args.get("sev"), 100), from_=_s(args.get("from"), 64) or None,
-                     to=_s(args.get("to"), 64) or None, limit=limit, offset=_int(args, "offset", 0, 0, 100000),
+    frm, to = _window(args)
+    res = call_route(list_events, q=q, sources=_sources(args), sev=_s(args.get("sev"), 100), from_=frm,
+                     to=to, limit=limit, offset=_int(args, "offset", 0, 0, 1 << 40),
                      scope=_scope(args), sort="ts_desc" if str(args.get("sort")) == "ts_desc" else "ts_asc")
+    if not res.get("totalExact", True):
+        res = {**res, **{k: v for k, v in _matching(args, cap=1).items() if k in ("total", "totalExact")}}
     rows = res["rows"]
     raw_cap, field_cap = _detail_caps(len(rows))
-    out = {"total": res["total"], "returned": len(rows), "engine": res.get("engine"),
+    out = {"total": res["total"], **_floor(res), "returned": len(rows), "engine": res.get("engine"),
            "tookMs": res.get("tookMs"),
            "rows": [_row(r, want, raw_cap, field_cap) for r in rows]}
     if not res["total"]:
@@ -1476,7 +1606,8 @@ def _checkpoint(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["query"])
 def _count_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     res = _matching(args, cap=1)
-    out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "total": res["total"], **_cost(res)}
+    out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "total": res["total"], **_floor(res),
+           **_cost(res)}
     if not res["total"]:
         hint = explain_zero(args)
         if hint:
@@ -1855,15 +1986,20 @@ def _list_detections(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "limit": {"type": "integer", "description": "fields to return, 1-40 (default 20)"}})
 def _list_fields(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.events import list_fields
-    validate_query(_s(args.get("query"), 2000))
+    frm, to = _window(args)
     # every omitted parameter gets its REAL default here — see call_route. The filters were NOT passed
     # through before, so `list_event_fields(sources=…)` silently answered over the whole pool: a facet
     # about the wrong evidence, which is the one kind of wrong answer this tool layer must not give.
-    res = call_route(list_fields, q=_s(args.get("query"), 2000), scope=_scope(args),
-                     sources=_s(args.get("sources"), 500), sev=_s(args.get("sev"), 100),
-                     from_=_s(args.get("from"), 64) or None, to=_s(args.get("to"), 64) or None,
+    res = call_route(list_fields, q=_query(args), scope=_scope(args),
+                     sources=_sources(args), sev=_s(args.get("sev"), 100), from_=frm, to=to,
                      limit=_int(args, "limit", 20, 1, 40))
-    return {"events": res["events"], "sampled": res["sampled"],
+    # The facets read a bounded number of events and the route stops counting soon after them, so once
+    # they are a sample the number of matches is asked for on its own.
+    n = _matching(args, cap=1) if res["sampled"] else {"total": res["events"]}
+    return {"events": n["total"], **_floor(n), "sampled": res["sampled"],
+            **({"scanned": res["scanned"],
+                "sampledNote": f"field counts and values are from the newest {res['scanned']:,} of those events; "
+                               "aggregate_events counts one field over all of them"} if res["sampled"] else {}),
             "fields": [{"name": f["name"], "count": f["count"],
                         "topValues": f["topValues"][:6]} for f in res["fields"]]}
 
@@ -1891,7 +2027,7 @@ def _build_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     store = _store()
     scope = _scope(args)
     gb = _graph(ctx, scope)             # bounded wait: never parks the run on a multi-minute build
-    sids = [x.strip() for x in _s(args.get("sources"), 500).split(",") if x.strip()]
+    sids = [x.strip() for x in str(args.get("sources") or "").split(",") if x.strip()]
     files: Optional[set[str]] = None
     unknown: list[str] = []
     if sids:
@@ -2175,15 +2311,16 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     # Iris knows this entity IS, the mention count is every line the string appears in (which also
     # matches 10.0.0.100 when you meant 10.0.0.1, and any line that merely quotes it).
     coverage: dict[str, Any] = {}
+    phrase = _phrase(value)
+    raw_sources = _uninterpreted_sources()
     try:
-        raw_sources = _uninterpreted_sources()
-        mention = _matching({**args, "query": f'"{value}"', "scope": scope})
+        mention = _matching({**args, "query": phrase, "scope": scope})
         m_groups, _d = _count_by(mention["rows"], "source")
         coverage = {
             "exactEntityMatches": res["total"],
             "textMentions": mention["total"],
             "mentionsBySource": [{"value": v, "count": n} for v, n in m_groups[:12]],
-            "mentionQuery": f'"{value}"',
+            "mentionQuery": phrase,
         }
         if raw_sources:
             coverage["uninterpretedSources"] = [
@@ -2193,7 +2330,7 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                 f"lines only). They have no extracted entities and no parsed fields, so entity:\"…\" and "
                 f"field:value CANNOT match them — free text can, and does: `textMentions` is the count "
                 f"over the WHOLE pool. Use the mention query for coverage claims, read the lines with "
-                f"search_events(query='\"{value}\"', include='raw') and cite those ids. Never report the "
+                f"search_events(query='{phrase}', include='raw') and cite those ids. Never report the "
                 f"exact-entity count as the total for the workspace while sources are uninterpreted.")
         elif mention["total"] > res["total"]:
             coverage["note"] = (
@@ -2225,11 +2362,14 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         if mentions:
             # The case the analyst hit: nothing extracted, thousands of lines. Absence of an EXTRACTED
             # entity is not absence of evidence, and reporting it as such would be the silent-omission bug.
+            why = ("Some sources are still raw (not interpreted) and carry no extracted entities at all."
+                   if raw_sources else
+                   "Every source is interpreted, so Iris read those lines and does not treat this value as "
+                   "an entity (it may be a field value, part of a longer one, or text in a message).")
             out["note"] = (
                 f"no event carries {value!r} as an EXTRACTED entity — but {mentions:,} log line(s) contain "
-                f"the string. Those sources are raw (not interpreted), which is why the extraction is "
-                f"empty. This is NOT absence of evidence: answer from the mentions, read them with "
-                f"search_events(query='\"{value}\"', include='raw') and cite those ids.")
+                f"the string. {why} This is NOT absence of evidence: answer from the mentions, read them "
+                f"with search_events(query='{phrase}', include='raw') and cite those ids.")
         else:
             out["note"] = (f"no event in this workspace carries {value!r} as an extracted entity, and no log "
                            "line contains the string either — it is genuinely not in the ingested logs, "
@@ -2509,7 +2649,7 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             results.append({"label": f"#{i + 1}", "error": "each entry must be an object with a `query`"})
             continue
         label = _s(item.get("label"), 120) or f"#{i + 1}"
-        q = _s(item.get("query"), 2000)
+        q = str(item.get("query") or "")
         group = _s(item.get("groupBy"), 80).strip()
         try:
             call = {**shared, "query": q}
@@ -2525,7 +2665,7 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                         entry[k] = g[k]
             else:
                 res = _matching(call, cap=1)
-                entry = {"label": label, "query": q, "total": res["total"], **_cost(res)}
+                entry = {"label": label, "query": q, "total": res["total"], **_floor(res), **_cost(res)}
             if not res["total"]:
                 hint = explain_zero(call)
                 if hint:
@@ -2533,13 +2673,14 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             results.append(entry)
         except ToolError as exc:
             # A malformed query is the common case and it must not cost the other eleven answers.
-            results.append({"label": label, "query": q, "error": str(exc)})
+            results.append({"label": label, "query": _s(q, 300), "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            results.append({"label": label, "query": q, "error": f"{type(exc).__name__}: {exc}"})
+            results.append({"label": label, "query": _s(q, 300), "error": f"{type(exc).__name__}: {exc}"})
     hits = [r for r in results if r.get("total")]
     return {"queries": len(results), "withMatches": len(hits),
             "results": results,
-            "note": "counts are exact over every match, not sampled. A query with total 0 matched "
+            "note": "counts are exact over every match, not sampled (one marked atLeast is a lower bound). "
+                    "A query with total 0 matched "
                     "nothing — check it is not a raw-source coverage problem before calling it absence "
                     "(see workspace_overview → coverage)."}
 
@@ -2573,10 +2714,15 @@ def _entity_row(value: str, args: dict[str, Any], samples: int) -> dict[str, Any
     # subset, and reporting it as the total is the silent-omission bug this project keeps fighting.
     mention = _matching({**args, "query": _phrase(value)}, cap=1)
     row["mentions"] = mention["total"]
+    if _floor(mention):
+        row["mentionsAtLeast"] = True
     if mention["total"] > exact["total"]:
+        why = ("the difference can be sources that are still raw, or longer values that contain it"
+               if _uninterpreted_sources() else
+               "every source is interpreted, so the rest are longer values or messages that contain it")
         row["coverageNote"] = (f"{mention['total']} lines MENTION this value but only "
-                               f"{exact['total']} have it as an extracted entity — the difference is "
-                               "in sources that are still raw. Use the free-text form for coverage.")
+                               f"{exact['total']} have it as an extracted entity — {why}. Use the "
+                               "free-text form for coverage.")
     return row
 
 
@@ -2753,7 +2899,7 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
 
 TRACE_HOPS_MAX = 3
 TRACE_BRANCH_MAX = 6
-TRACE_ROW_CAP = 2500      # events sampled per expansion; the TOTAL is always exact (search reports it)
+TRACE_ROW_CAP = 2500      # events sampled per expansion
 TRACE_NODES_MAX = 60      # nodes one trace may report
 TRACE_EDGE_IDS = 6        # citations kept per connection
 TRACE_HUB_DEGREE = 24     # distinct co-occurring entities past which a node is treated as infrastructure
@@ -3044,7 +3190,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             call: dict[str, Any] = {"query": _entity_query(value), "scope": scope}
             if frm:
                 call["from"], call["to"] = frm, to
-            res = _matching(call, cap=TRACE_ROW_CAP)
+            # up to 80 of these per call, so a total past the engine's look-ahead stays a floor and says so
+            res = _matching(call, cap=TRACE_ROW_CAP, count=False)
             expansions += 1
             engine = engine or str(res.get("engine") or "")
             took += int(res.get("tookMs") or 0)
@@ -3052,6 +3199,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             total = int(res.get("total") or len(rows))
             node = note_node(value, hop - 1)
             node["events"] = total
+            if not res.get("totalExact", True):
+                node["eventsAtLeast"] = True
             node["expanded"] = True
             node["sampled"] = len(rows) < total
             if rows:
@@ -3192,9 +3341,9 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     if sampled:
         out["samplingNote"] = (
             f"{len(sampled)} node(s) have more events than the {TRACE_ROW_CAP} this walk read "
-            f"({', '.join(sampled[:5])}): their event COUNTS are exact, but the connections were "
-            f"scored on the earliest {TRACE_ROW_CAP} events in the window. Narrow windowMinutes for "
-            f"an unsampled view of a specific period.")
+            f"({', '.join(sampled[:5])}): the connections were scored on the earliest {TRACE_ROW_CAP} events "
+            f"in the window. Event counts are exact unless a node says eventsAtLeast. Narrow windowMinutes "
+            f"for an unsampled view of a specific period.")
     # What the walk FOUND, before anything is shed to fit one tool result. The two figures are the
     # honest ones and they are stated first: a trace that quietly returned half its connections
     # would read as "these are the connections".
@@ -4371,7 +4520,7 @@ def _preview_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, 
 def _list_graph_findings(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import graph_findings
     scope = "case" if _s(args.get("scope"), 8).strip().lower() == "case" else "all"
-    limit = max(1, min(100, int(args.get("limit") or 20)))
+    limit = _int(args, "limit", 20, 1, 100)
     want = {x.strip().lower() for x in _s(args.get("sev"), 80).split(",") if x.strip()}
     # The graph is the expensive part and it may still be building. _await_derived is the same bounded
     # wait every other graph tool takes: it ends, and it refuses with what is still building rather than
@@ -4660,21 +4809,19 @@ def _create_chart(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _require_case("a chart")
     from .. import charts as chart_build
     store = _store()
-    qs = [_s(q, 2000) for q in (args.get("queries") or [])]
-    # `validate_query` RAISES the correction and returns the cleaned query — a malformed query must
+    # `_query` RAISES the correction and returns the cleaned query — a malformed query must
     # never reach the chart, because the DSL is forgiving and a broken one parses to "matches
     # nothing", which as a line graph is a flat line an analyst reads as a fact about the evidence.
-    for q in qs:
-        validate_query(q)
+    qs = [_query({"query": q}) for q in (args.get("queries") or [])]
+    frm, to = _window(args)
     try:
         chart = chart_build.build(
             store, title=_s(args.get("title"), 200), kind=_s(args.get("kind"), 20) or "line",
             mode=_s(args.get("mode"), 20) or "time", queries=qs,
             labels=[_s(x, 60) for x in (args.get("labels") or [])],
             group_by=_s(args.get("groupBy"), 80), bucket=_s(args.get("bucket"), 20) or "auto",
-            points=_int(args, "points", 60, 8, 240), sources=_s(args.get("sources"), 400),
-            sev=_s(args.get("sev"), 80), frm=_s(args.get("from"), 40) or None,
-            to=_s(args.get("to"), 40) or None, scope=_scope(args), note=_prose(args.get("note"), 600),
+            points=_int(args, "points", 60, 8, 240), sources=_sources(args),
+            sev=_s(args.get("sev"), 80), frm=frm, to=to, scope=_scope(args), note=_prose(args.get("note"), 600),
             created_by=f"AI assistant ({ctx.model})" if getattr(ctx, "model", "") else "AI assistant",
             run_id=ctx.run_id)
     except ValueError as exc:
