@@ -162,7 +162,8 @@ R = {
         "SIGMA-WIN-0104", "Audit log cleared", "high",
         description="The Windows security log was wiped. Whatever it held is gone — the wipe itself is now the "
                     "evidence.",
-        trigger="Security event 1102.",
+        trigger="Event 1102 from the Security log or the event log service. An event that names neither its log nor "
+                "its provider counts too.",
         mechanism="fields"),
     "WIN-0120": Rule(
         "SIGMA-WIN-0120", "Local user account created", "medium",
@@ -563,7 +564,8 @@ R = {
         "SIGMA-WIN-0235", "Event log cleared (non-security)", "high",
         description="A log other than Security was wiped. SIGMA-WIN-0104 covers the Security log; this covers "
                     "System, Application and PowerShell, which is where the tooling actually leaves traces.",
-        trigger="A Windows event whose EventID is 104 (log file cleared) on any channel.",
+        trigger="A Windows event whose EventID is 104 (log file cleared), on any channel, from the event log service "
+                "or naming no provider.",
         mechanism="fields"),
     "WIN-0250": Rule(
         "SIGMA-WIN-0250", "Administrative share accessed", "high",
@@ -1099,6 +1101,8 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     ),
     "SIGMA-WIN-0104": (
         P("eventId", "Event ID", "text", "1102", "EventID", "Windows Security event id for 'audit log cleared'."),
+        P("origins", "Log or provider", "values", "Security, Microsoft-Windows-Eventlog", "Channel",
+          "Other software uses the same number: an event that names its Channel or Provider must name one of these."),
     ),
     "SIGMA-WIN-0120": (
         P("eventId", "Event ID", "text", "4720", "EventID", "Windows Security event id for 'user account created'."),
@@ -1364,6 +1368,8 @@ PARAMS: dict[str, tuple[Param, ...]] = {
     ),
     "SIGMA-WIN-0235": (
         P("eventId", "Event ID", "text", "104", "EventID", "Event id logged when a channel other than Security is cleared."),
+        P("provider", "Provider", "text", "Microsoft-Windows-Eventlog", "Provider",
+          "Other software uses the same number: an event that names its Provider must name this one."),
     ),
     "SIGMA-WIN-0250": (
         P("eventIds", "Event IDs", "values", "5140, 5145", "EventID", "Network share access event ids."),
@@ -2551,6 +2557,7 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     w91_id, w91_privs = _pt("SIGMA-WIN-0091", "eventId"), _pl("SIGMA-WIN-0091", "privileges", lower=False)
     w91_ignore = set(_pl("SIGMA-WIN-0091", "ignoreAccounts")) | _SYSTEM_ACCOUNTS
     w104_id, w120_id = _pt("SIGMA-WIN-0104", "eventId"), _pt("SIGMA-WIN-0120", "eventId")
+    w104_origins = _pl("SIGMA-WIN-0104", "origins")
     w133_id = _pt("SIGMA-WIN-0133", "eventId")
     w150_ids, w150_groups = _pl("SIGMA-WIN-0150", "eventIds", lower=False), _pl("SIGMA-WIN-0150", "groups")
     rx_susp_proc = _prx("SIGMA-WIN-0133", "pattern", _SUSP_PROC)
@@ -2579,7 +2586,9 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
             if user.lower() not in w91_ignore and not user.endswith("$") and any(p in privs for p in w91_privs):
                 _tag(e, R["WIN-0091"])
         if eid == w104_id:
-            _tag(e, R["WIN-0104"])
+            named = [v.lower() for k in ("Channel", "Provider") if (v := e.fields.get(k, ""))]
+            if not named or any(v in w104_origins for v in named):
+                _tag(e, R["WIN-0104"])
         if eid == w120_id:
             _tag(e, R["WIN-0120"])
         if eid == w133_id and i in in_command.get("WIN-0133", ()):
@@ -3048,7 +3057,7 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
     rx_ps = _prx("SIGMA-WIN-0220", "pattern", _PS_SCRIPT)
     w225_id, w225_types = _pt("SIGMA-WIN-0225", "eventId"), _pl("SIGMA-WIN-0225", "logonTypes", lower=False)
     w230_ids = _pl("SIGMA-WIN-0230", "eventIds", lower=False)
-    w235_id = _pt("SIGMA-WIN-0235", "eventId")
+    w235_id, w235_provider = _pt("SIGMA-WIN-0235", "eventId"), _pt("SIGMA-WIN-0235", "provider").lower()
     w250_ids = _pl("SIGMA-WIN-0250", "eventIds", lower=False)
     rx_share = _prx("SIGMA-WIN-0250", "pattern", _ADMIN_SHARE)
     w255_ids = _pl("SIGMA-WIN-0255", "eventIds", lower=False)
@@ -3087,7 +3096,7 @@ def run_rules(events: list[Event], ts: np.ndarray, disabled: Optional[set[str]] 
                 attackers.setdefault(f.get("IpAddress", ""), "remote desktop logon")
         if eid in w230_ids:
             _tag(e, R["WIN-0230"])
-        if eid == w235_id:
+        if eid == w235_id and f.get("Provider", "").lower() in ("", w235_provider):
             if _tag(e, R["WIN-0235"]):
                 e.set_field_default("tactic", "defense evasion")
         if eid in w250_ids and rx_share.search(f.get("ShareName", "") or f.get("RelativeTargetName", "")):
