@@ -22,6 +22,8 @@ from itertools import accumulate
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
 
+import numpy as np
+
 from .parsers import archives
 
 CHUNK = 1 << 20
@@ -269,7 +271,8 @@ def _whole_lines(blocks: Iterable[tuple[int, bytes]], start: int) -> Iterator[tu
     """The same blocks, cut only after a line end (the last one may have none)."""
     held: list[bytes] = []
     for _, block in blocks:
-        cut = max(block.rfind(b"\n"), block.rfind(b"\r")) + 1
+        cut = block.rfind(b"\n") + 1
+        cut = max(cut, block.rfind(b"\r", cut) + 1)
         if not cut:
             held.append(block)
             continue
@@ -282,10 +285,13 @@ def _whole_lines(blocks: Iterable[tuple[int, bytes]], start: int) -> Iterator[tu
 
 
 def _ends(block: bytes) -> int:
-    n = block.count(b"\n")
+    data = np.frombuffer(block, np.uint8)       # bytes.count takes ten times as long for one byte
+    lf = data == 10
+    n = np.count_nonzero(lf)
     if b"\r" in block:
-        n += block.count(b"\r") - block.count(b"\r\n")
-    return n
+        cr = data == 13
+        n += np.count_nonzero(cr) - np.count_nonzero(cr[:-1] & lf[1:])
+    return int(n)
 
 
 def _body(line: bytes) -> bytes:
@@ -415,7 +421,7 @@ class Find:
             # the two characters whose lower case is an ASCII letter: the Kelvin sign and dotted I.
             if needle.isascii() and not (("k" in needle and b"\xe2\x84\xaa" in block)
                                          or ("i" in needle and b"\xc4\xb0" in block)):
-                low = block.lower()
+                low = block.lower() if raw.upper() != raw else block        # an address has no case
                 hits = [i for i, l in enumerate(low.splitlines(True)) if raw in l] if raw in low else []
             elif needle in block.decode("utf-8", "replace").lower():
                 hits = [i for i, l in enumerate(block.splitlines(True))
