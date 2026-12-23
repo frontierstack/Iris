@@ -127,8 +127,7 @@ def build(store: Any, *, title: str, kind: str = "line", mode: str = "time",
     hi = float(max(float(t.max()) for t in live))
     size = _bucket_for(hi - lo, want, bucket)
     origin = float(int(lo // size) * size)
-    n = int((hi - origin) // size) + 1
-    n = max(1, min(MAX_POINTS, n))
+    n = int((hi - origin) // size) + 1      # at most MAX_POINTS + 1: _bucket_for saw to the size
     grid = [_iso(origin + i * size) for i in range(n)]
     series: list[ChartSeries] = []
     for i, t in enumerate(times):

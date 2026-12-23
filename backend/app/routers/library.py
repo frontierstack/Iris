@@ -798,6 +798,12 @@ def delete_unattached(file_name: str) -> dict:
     p = _library_path(file_name)
     if not p.is_file():
         raise HTTPException(404, f"{file_name} is not in the library")
+    try:
+        gone = uploads.set_aside(p)
+    except PermissionError as exc:
+        shown = str((_library_index().get(p.name) or {}).get("file") or p.name)
+        raise HTTPException(409, f"{shown} was not deleted: another program has it open. Nothing was "
+                                 "changed, try again in a moment.") from exc
     # the staged file is also a source in the pool — drop its events too, or search would keep hitting a
     # file that no longer exists (delete_file=False: the bytes are removed here, once)
     with STORE.lock:
@@ -806,7 +812,7 @@ def delete_unattached(file_name: str) -> dict:
     # ONE pass over the pool for the whole container, not one per member: each removal rebuilds the
     # event list, the id index and the timestamp array, which is O(pool) however few events go.
     STORE.delete_sources(sids, delete_file=False)
-    p.unlink(missing_ok=True)
+    gone.unlink(missing_ok=True)
     forget_staged(p.name)
     STORE.clear_pool_skip(p.name)  # a file that no longer exists is not "missing from search" any more
     return {"ok": True}

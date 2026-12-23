@@ -9,6 +9,7 @@ which nothing else reads: a file is only seen by the library once it is whole.
 from __future__ import annotations
 
 import errno
+import os
 import re
 import shutil
 import time
@@ -44,15 +45,33 @@ class Incoming:
         """Into `folder` under a name of its own. A rename, so it costs nothing whatever the size."""
         folder.mkdir(parents=True, exist_ok=True)
         dest = folder / f"{uuid.uuid4().hex[:8]}_{disk_name(self.name)}"
-        for wait in (0.05, 0.2, 0.5, 0):
-            try:
-                shutil.move(self.path, dest)        # copies only when `folder` is on another disk
-                break
-            except PermissionError:         # Windows: a virus scanner still has the new file open
-                if not wait:
-                    raise
-                time.sleep(wait)
+        _move(self.path, dest)
         return dest
+
+
+def _move(src: Path, dest: Path) -> None:
+    for wait in (0.05, 0.2, 0.5, 0):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:         # Windows: a virus scanner still has the file open
+            if not wait:
+                raise
+            time.sleep(wait)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            shutil.move(src, dest)      # the library is mounted from another disk: a copy
+            return
+
+
+def set_aside(path: Path) -> Path:
+    """Take a file out of the library in one step, before anything about it is forgotten. Raises, with
+    the file still in place, when another program has it open."""
+    incoming_dir().mkdir(parents=True, exist_ok=True)
+    gone = incoming_dir() / uuid.uuid4().hex
+    _move(path, gone)
+    return gone
 
 
 def disk_name(original: str) -> str:
