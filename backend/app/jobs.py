@@ -508,7 +508,8 @@ class JobRegistry:
             was_buried = job.stale
             self._revive_locked(job)
             job.received = max(job.received, min(int(received or 0), job.size or int(received or 0)))
-            job.state = "uploading"
+            if job.state != "parsing":       # the tab's last report can land after the parse began
+                job.state = "uploading"
             self._touch(job)
             if was_buried or job.updated_ts - self._progress_saved_ts >= PROGRESS_SAVE_SEC:
                 self._progress_saved_ts = job.updated_ts
