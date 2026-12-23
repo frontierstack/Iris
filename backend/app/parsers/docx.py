@@ -89,7 +89,7 @@ class DocxParser(BaseParser):
 
     def parse_bytes(self, data: bytes) -> Iterator[ParsedEvent]:
         if not available():
-            raise RuntimeError("lxml is not installed (it comes with python-docx)")
+            raise RuntimeError("lxml is not installed: pip install lxml")
         try:
             pkg = Package(data)
             main = pkg.main("word/document.xml")
