@@ -355,6 +355,14 @@ def raw_hash(raw: str) -> str:
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _why(exc: BaseException, name: str) -> str:
+    """What an ERROR source shows. `str(MemoryError())` is empty, so it named nothing at all."""
+    if isinstance(exc, MemoryError):
+        return (f"{name} did not fit in the memory that is free, so it is not loaded. Free some memory "
+                f"or give Iris more, then load it again.")
+    return f"{type(exc).__name__}: {exc}"
+
+
 class Store:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -486,6 +494,8 @@ class Store:
         # sid -> the number its first event id was assigned from. See `_assign_ids`; persisted so a
         # reload reproduces the ids a case set already cites.
         self.source_id_base: dict[str, int] = {}
+        self._library_loading = self._library_again = False      # see load_library
+        self._remapping: dict[str, tuple[list[str], list[Optional[str]]]] = {}   # ids and lines before a remap
         # >0 while a BULK load (restore / library restore) is running: per-source detection re-runs and
         # index warms are suppressed, because both are O(whole pool) and doing them once per file made
         # restoring 40 library files quadratic (100% CPU for minutes with the API still unreachable).
@@ -695,6 +705,7 @@ class Store:
                         path.unlink(missing_ok=True)
                     except OSError:
                         pass
+            self._drop_pending(self.sources.keys() - keep)
             self.sources = {k: v for k, v in self.sources.items() if k in keep}
             self.source_paths = {k: v for k, v in self.source_paths.items() if k in keep}
             self.source_member = {k: v for k, v in self.source_member.items() if k in keep}
@@ -1176,9 +1187,12 @@ class Store:
         kw = {"sid": sid, "path": path, "library_name": library}
         try:
             data, member, codec = self._saved_bytes(src, sid, path, opened)
-        except (OSError, LookupError, ValueError) as exc:
-            why = config.safe_os_error(exc) if isinstance(exc, OSError) else str(exc.args[0] if exc.args else exc)
-            why = why if why == src.get("error") else f"{src['file']}: {why}"
+        except (OSError, LookupError, ValueError, MemoryError) as exc:
+            if isinstance(exc, MemoryError):
+                why = _why(exc, src["file"])
+            else:
+                why = config.safe_os_error(exc) if isinstance(exc, OSError) else str(exc.args[0] if exc.args else exc)
+                why = why if why == src.get("error") else f"{src['file']}: {why}"
             got = self._failed_source(filename=src["file"], message=why, size=int(src.get("size") or 0), **kw)
         else:
             got = self._add_member(src["file"], data, background_ok=False, member=member, stream_codec=codec,
@@ -1542,6 +1556,13 @@ class Store:
             return None
         from .parsers.registry import parser_by_name
 
+        # Decided before anything is registered: giving up half way would leave the earlier members listed
+        # with a count and no events.
+        for src, evs, _errors, _member in members:
+            if (evs or src.events or src.state != "ERROR") and parser_by_name(src.parser) is None:
+                print(f"[iris] pool cache: {name} was parsed by {src.parser!r}, which this build does "
+                      f"not have; parsing it again")
+                return None
         out: list[Source] = []
         events: list[Event] = []
         for src, evs, errors, member in members:
@@ -1564,12 +1585,6 @@ class Store:
                 out.append(src)
                 continue
             parser = parser_by_name(src.parser)
-            if parser is None:
-                # The parser that produced these events is not in this build. Re-parse rather than
-                # serve events nothing can now explain, remap or re-enrich.
-                print(f"[iris] pool cache: {name} was parsed by {src.parser!r}, which this build does "
-                      f"not have; parsing it again")
-                return None
             with self.lock:
                 if src.id in self.sources:
                     continue
@@ -1739,9 +1754,34 @@ class Store:
         and cases.startup() runs inside the FastAPI lifespan, so parsing inline there meant /api/health
         never answered and the container went `unhealthy`. Anything over LIBRARY_SYNC_LIMIT therefore
         loads in a daemon thread while the API serves requests; `pool_loading` / `pool_pending` report it.
+
+        ONE load at a time. Opening a case asks for this too, and a second loader beside the startup one
+        read the file the first was in the middle of as well: every line of it was in the pool twice. The
+        running load is told to look again when it is through.
         """
+        with self.lock:
+            if self._library_loading:
+                self._library_again = True
+                return True
+            self._library_loading, self._library_again = True, False
+        try:
+            return self._load_library(background_ok)
+        except BaseException:
+            self._library_done()
+            raise
+
+    def _library_done(self) -> None:
+        """The load is over; start the one that was asked for meanwhile, if files are still missing."""
+        with self.lock:
+            self._library_loading = False
+            again, self._library_again = self._library_again, False
+        if again:
+            self.load_library()
+
+    def _load_library(self, background_ok: bool) -> bool:
         rows = self._library_todo()
         if not rows:
+            self._library_done()
             return False
         budget = pool_budget_bytes()
         total = 0
@@ -1811,11 +1851,18 @@ class Store:
                 # catalogue on the way in.
                 self._refresh_detections_async(resave_cache=True, full=True)
 
+        def run_and_finish() -> None:
+            try:
+                run()
+            finally:
+                self._library_done()
+
         if background_ok and total > LIBRARY_SYNC_LIMIT:
             print(f"[iris] loading {len(rows)} library file(s) ({total / 1e6:.0f} MB) in the background")
-            threading.Thread(target=run, daemon=True).start()
+            threading.Thread(target=run_and_finish, daemon=True).start()
             return True
         run()
+        self._library_done()
         return False
 
     def load_pool_file(self, name: str, display: str = "") -> list[Source]:
@@ -2045,7 +2092,7 @@ class Store:
         except Exception as exc:
             traceback.print_exc()
             print(f"[iris] ingest: {name}: {type(exc).__name__}: {exc}")
-            return self._failed_source(sid, name, f"{type(exc).__name__}: {exc}",
+            return self._failed_source(sid, name, _why(exc, name),
                                        size=len(blob) if blob is not None else 0,
                                        path=kw.get("path"), origin=kw.get("origin", "case"),
                                        library_name=kw.get("library_name", ""), member=kw.get("member", ""))
@@ -2511,7 +2558,7 @@ class Store:
                 PARSE_PROGRESS.start(sid, src.file, len(data))
                 PARSE_PROGRESS.advance(sid, done=0, phase="enriching")
             except Exception as exc:  # OSError/KeyError/ValueError, but also BadZipFile, ReadError, MemoryError
-                msg = str(exc) or type(exc).__name__
+                msg = _why(exc, src.file) if isinstance(exc, MemoryError) else str(exc) or type(exc).__name__
                 with self.lock:
                     src.enrich, src.enrichError = "error", msg  # type: ignore[assignment]
                     src.state, src.error = "ERROR", msg  # type: ignore[assignment]
@@ -2530,7 +2577,7 @@ class Store:
             self._tail(sid, "finishing", 100)
         except Exception as exc:
             PARSE_PROGRESS.finish(sid)
-            msg = f"{type(exc).__name__}: {exc}"
+            msg = _why(exc, src.file)
             with self.lock:
                 # The parse failing in phase 2 is still THE PARSE FAILING, and every screen reads
                 # Source.state to say so. The raw lines stay in the pool and stay searchable — that is
@@ -2583,7 +2630,7 @@ class Store:
             # POST /enrich/skip refuses it, so the workspace banner counts down work that will never
             # finish. An id-assignment change did exactly that. Fail it properly — `error` is retryable.
             PARSE_PROGRESS.finish(sid)
-            msg = f"{type(exc).__name__}: {exc}"
+            msg = _why(exc, src.file)
             with self.lock:
                 src.enrich, src.enrichError = "error", msg  # type: ignore[assignment]
                 src.state, src.error = "ERROR", msg  # type: ignore[assignment]
@@ -2966,14 +3013,18 @@ class Store:
         # on a log inside a zip used to fill the pool with the zip's own bytes.
         data = self.source_bytes(sid)
         parser = DelimitedParser(fields=fields, delimiter=delimiter, family=self._family_for_delimited(src.file))
+        ids = self._raw_ids_in_record_order(sid)
+        self._remapping[sid] = (ids, [e.raw if (e := self.event(i)) else None for i in ids])
         with self.lock:
             self.source_parsers[sid] = parser
             src.parser = parser.name
             src.delimiter = delimiter
             src.guessedFields = list(fields)
             src.state = "PARSING"
-        self._remove_events_of(sid)
+        self._remove_events_of_many({sid}, keep_curation=True)
         self._parse_source(sid, data, "READY", 0.95)
+        self._remapping.pop(sid, None)
+        self._reanchor_case_set()
         return self.sources[sid]
 
     def _parse_source(self, sid: str, data: Optional[bytes], state: str, confidence: float) -> None:
@@ -2998,7 +3049,7 @@ class Store:
             except Exception as exc:  # OSError, a missing member, a MemoryError on a multi-GB capture
                 with self.lock:
                     src.state = "ERROR"
-                    src.error = f"could not read the file back: {type(exc).__name__}: {exc}"
+                    src.error = f"could not read the file back: {_why(exc, src.file)}"
                 self.bump()
                 return
         PARSE_PROGRESS.start(sid, src.file, len(data))
@@ -3016,7 +3067,7 @@ class Store:
                 cur = self.sources.get(sid)
                 if cur is not None:
                     cur.state = "ERROR"
-                    cur.error = f"{type(exc).__name__}: {exc}"
+                    cur.error = _why(exc, src.file)
             self.bump()
 
     def _parse_source_body(self, sid: str, src: Source, parser: BaseParser, data: bytes,
@@ -3029,7 +3080,7 @@ class Store:
             PARSE_PROGRESS.finish(sid)
             with self.lock:
                 src.state = "ERROR"
-                src.error = f"{type(exc).__name__}: {exc}"
+                src.error = _why(exc, src.file)
             self.bump()
             return
         PARSE_PROGRESS.advance(sid, done=len(data), phase="finishing", stage_pct=0)
@@ -3134,6 +3185,12 @@ class Store:
             # enrichment assigns them itself: the whole point is to reuse the ids the raw phase handed
             # out, which are already cited by case sets, notes and indicators
             return events, skew, unmapped
+        ids, raws = self._remapping.get(sid, ((), ()))
+        if ids and len(ids) == len(events) and all(e.raw == r for e, r in zip(events, raws)):
+            # a remap that reads the same lines: whatever cites one of them stays true
+            for ev, eid in zip(events, ids):
+                ev.id = eid
+            return _sort_events(events), skew, unmapped
         with self.lock:
             prefix = self.source_prefix.get(sid, "")
             base = self._event_seq
@@ -3171,6 +3228,12 @@ class Store:
         if batch:
             self._merge_into_pool(batch)
 
+    def _drop_pending(self, sids: set[str]) -> None:
+        """Forget what a bulk load has read of these sources and not merged yet."""
+        with self._pending_lock:
+            if self._pending:
+                self._pending = [e for e in self._pending if e.sourceId not in sids]
+
     def _append_events(self, events: list[Event], sid: str = "") -> None:
         """Publish a source's events into the pool.
 
@@ -3195,13 +3258,15 @@ class Store:
         self._merge_into_pool(events, sid)
 
     def _merge_into_pool(self, events: list[Event], sid: str = "") -> None:
+        sids = {e.sourceId for e in events}
         while True:
             base, base_ts, base_index = self._pool_now()
             if sid:
                 self._tail(sid, "merging", 10)
             merged, ts, index, pure = pool.merge(base, base_ts, base_index, events)
             with self.lock:
-                if self.events is base:
+                dead = sids - self.sources.keys()
+                if self.events is base and not dead:
                     # Stamped in the same critical section as the swap, so it always describes the
                     # list that is now live. `bump()` consumes it; anything else that reaches
                     # `bump` finds None and invalidates the index as before.
@@ -3209,6 +3274,11 @@ class Store:
                     self.events = merged
                     self.event_index = index
                     self.ts = ts
+                    return
+            if dead:
+                # deleted or cleared while these lines were on their way: they may not come back
+                events, sids = [e for e in events if e.sourceId not in dead], sids - dead
+                if not events:
                     return
 
     def _reindex(self) -> None:
@@ -3467,13 +3537,16 @@ class Store:
     def _remove_events_of(self, sid: str) -> None:
         self._remove_events_of_many({sid})
 
-    def _remove_events_of_many(self, sids: set[str]) -> None:
+    def _remove_events_of_many(self, sids: set[str], keep_curation: bool = False) -> None:
         """Drop these sources' events from the pool in ONE pass. Must be FAST — a click, not a job.
+
+        `keep_curation`: the same lines are about to come back (a remap), so what was curated stays.
 
         A SET because deleting a staged ARCHIVE deletes every member it expanded to, in one pass. Each
         survivor already carries the detections it matched, so the only thing that can change is a windowed
         BURST rule whose neighbours left: that is re-evaluated in the background and bumps again when it lands.
         """
+        self._drop_pending(sids)
         while True:
             base, base_ts, base_index = self._pool_now()
             kept, ts, index, gone = pool.remove(base, base_ts, base_index, sids)
@@ -3490,7 +3563,7 @@ class Store:
                 self.events = kept
                 self.event_index = index
                 self.ts = ts
-                if self.case_set:
+                if self.case_set and not keep_curation:
                     before = len(self.case_set)
                     self.case_set = OrderedDict((k, v) for k, v in self.case_set.items()
                                                 if (at := base_index.get(k)) is None or not gone[at])
@@ -3550,8 +3623,10 @@ class Store:
         """
         # A pass that writes the cache back is correcting a stamp an OLDER catalogue produced, and
         # only the whole catalogue can do that — a correction keeps every per-event stamp it finds.
-        full = full or resave_cache
         with self.lock:
+            # kept where the running thread will see them: it may be in the middle of a mere correction
+            self._detect_full = getattr(self, "_detect_full", False) or full or resave_cache
+            self._detect_resave = getattr(self, "_detect_resave", False) or resave_cache
             if getattr(self, "_detect_busy", False):
                 self._detect_again = True
                 return
@@ -3570,9 +3645,11 @@ class Store:
                     with self.lock:
                         self._detect_again = False
                         self._detect_started = time.time()
+                        whole, resave = self._detect_full, self._detect_resave
+                        self._detect_full = self._detect_resave = False
                     self._detect_pct = 0.0
                     with self._detect_lock:
-                        changed = self._run_detections(progress=tick, correction=not full)
+                        changed = self._run_detections(progress=tick, correction=not whole)
                     with self.lock:
                         if changed:
                             self.bump()
@@ -3580,7 +3657,7 @@ class Store:
                     # must not keep serving the old detections for the length of a cache rewrite.
                     # `_detect_busy` stays set across the rewrite, so "refreshing" covers the whole
                     # job and `wait_detections` waits for all of it.
-                    if changed and resave_cache:
+                    if changed and resave:
                         self._resave_pool_cache()
                     with self.lock:
                         if not self._detect_again:
