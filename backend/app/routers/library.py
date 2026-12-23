@@ -876,6 +876,11 @@ class PruneResult(BaseModel):
     deleted: bool
 
 
+# A file this new may still be on its way into the case: its bytes land before case.json names it, and a
+# big archive or log takes minutes in between.
+PRUNE_MIN_AGE_SEC = 3600
+
+
 def _orphans() -> tuple[list[PruneItem], list[str]]:
     """Upload files no case.json references, plus case folders with nothing in them.
 
@@ -885,9 +890,14 @@ def _orphans() -> tuple[list[PruneItem], list[str]]:
     """
     items: list[PruneItem] = []
     empty_dirs: list[str] = []
+    with STORE.lock:
+        in_use = {Path(str(p)).name for p in STORE.source_paths.values() if p}
     for cid in cases.case_ids():
-        meta = cases._read_meta(cid)
-        referenced = set()
+        try:
+            meta = cases._load_meta(cid)
+        except cases.CaseUnreadable:
+            continue        # it cannot say what it references, so nothing in it is known to be unreferenced
+        referenced = set(in_use) if cid == STORE.case_id else set()
         for s in meta.get("sources", []) or []:
             base = str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]
             if base:
@@ -901,9 +911,12 @@ def _orphans() -> tuple[list[PruneItem], list[str]]:
             if p.name in referenced:
                 continue
             try:
-                size = p.stat().st_size
+                st = p.stat()
             except OSError:
-                size = 0
+                continue
+            if time.time() - st.st_mtime < PRUNE_MIN_AGE_SEC:
+                continue
+            size = st.st_size
             items.append(PruneItem(caseId=cid, fileName=p.name, displayName=_display_name(p.name, {}),
                                    size=size, reason="not referenced by this case"))
         # a case folder with no case.json AND no uploads is leftover scaffolding
@@ -982,6 +995,15 @@ def attach(body: AttachBody) -> list[Source]:
             src_path = config.upload_dir(item.caseId) / Path(item.fileName).name
             if not src_path.is_file():
                 raise HTTPException(404, f"{item.fileName} not found in {item.caseId}")
+            if item.caseId == STORE.case_id:
+                # Already in this case: ingesting it again would double every one of its events.
+                with STORE.lock:
+                    mine = [STORE.sources[s] for s, p in STORE.source_paths.items()
+                            if s in STORE.sources and STORE.source_origin.get(s) == "case"
+                            and Path(str(p)).name == src_path.name]
+                if mine:
+                    added.extend(mine)
+                    continue
             known = cases._read_meta(item.caseId)
             display = _display_name(item.fileName, {
                 str(s.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]: str(s.get("file") or "")
