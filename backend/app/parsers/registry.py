@@ -266,7 +266,7 @@ def fingerprint(filename: str, data: bytes) -> Fingerprint:
                            sample=f"<{hinted.name}: {len(data):,} bytes>", scores={hinted.name: conf})
     if is_binary(data[:8192]):
         p = MemdumpParser()
-        conf = float(p.sniff([], filename, data[:64]))
+        conf = float(p.sniff([], filename, data[:8192]))
         return Fingerprint(parser=p, confidence=round(conf, 3), state=state_for(conf, p),
                            sample=f"<binary: {len(data):,} bytes>", scores={p.name: conf})
     lines = sample_lines(data)

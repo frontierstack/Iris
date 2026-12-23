@@ -45,8 +45,10 @@ from .tabular import line_event
 
 IMAGE_MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"), (b"GIF87a", "gif"), (b"GIF89a", "gif"),
-    (b"BM", "bmp"), (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"),
+    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"),
 )
+# "BM" alone is also how a log about a BMC starts, so the size of the second header is checked too.
+BMP_HEADER_SIZES = (12, 16, 40, 52, 56, 64, 108, 124)
 EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif")
 OCR_UNAVAILABLE = "OCR unavailable: install tesseract-ocr"
 
@@ -92,6 +94,8 @@ def image_magic(head: bytes) -> Optional[str]:
             return kind
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "webp"
+    if head[:2] == b"BM" and int.from_bytes(head[14:18], "little") in BMP_HEADER_SIZES:
+        return "bmp"
     return None
 
 

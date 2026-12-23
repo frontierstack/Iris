@@ -5,10 +5,9 @@ import io
 from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Optional
 
-from .base import BaseParser, ParsedEvent, clean, ooxml_error
+from .base import OLE2_MAGIC as XLS_MAGIC, BaseParser, ParsedEvent, clean, describe_ole2, ooxml_error
 from .tabular import ColumnRoles, looks_like_header
 
-XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # OLE2 compound document
 XLS_ERROR = "legacy .xls needs the 'xlrd' package (pip install xlrd) - or save the workbook as .xlsx"
 
 
@@ -51,6 +50,8 @@ class XlsxParser(BaseParser):
 
     def parse_bytes(self, data: bytes) -> Iterator[ParsedEvent]:
         if data.startswith(XLS_MAGIC):
+            if describe_ole2(data):
+                raise ooxml_error(data, "xlsx", ValueError("not a workbook"))
             yield from self._parse_xls(data)
             return
         try:

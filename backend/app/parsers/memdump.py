@@ -53,12 +53,27 @@ _REPEAT_RE = re.compile(r"^(.)\1+$")
 _TWO_REPEAT_RE = re.compile(r"^(..)\1{2,}$")
 
 
+_NUL_RUN = re.compile(rb"\x00+")
+_CONTROL = re.compile(rb"[\x01-\x08\x0e-\x1a\x1c-\x1f\x7f]")
+
+
+def _log_with_holes(head: bytes) -> bytes:
+    """The text of a log with a few runs of zeros in it, or b'' when this is not one. A machine that lost
+    power leaves such a hole, and so does a log truncated while its writer still had it open."""
+    text, holes = _NUL_RUN.subn(b"", head)
+    if text.count(b"\n") < max(3, holes * 4) or _CONTROL.search(text):
+        return b""
+    return text
+
+
 def is_binary(head: bytes) -> bool:
     """True if the first bytes don't look like text (NULs, >30% non-printable, or invalid UTF-8)."""
     if not head:
         return False
     if b"\x00" in head:
-        return True
+        head = _log_with_holes(head)
+        if not head:
+            return True
     try:
         head.decode("utf-8")
     except UnicodeDecodeError:
@@ -109,12 +124,9 @@ class MemdumpParser(BaseParser):
     extensions = EXTENSIONS
 
     def sniff(self, sample: list[str], filename: str = "", head: bytes = b"") -> float:
-        lower = filename.lower()
-        if lower.endswith(EXTENSIONS):
-            return 0.95 if is_binary(head) else 0.6
         if is_binary(head):
-            return 0.9
-        return 0.0
+            return 0.95 if filename.lower().endswith(EXTENSIONS) else 0.9
+        return 0.0            # text, whatever it is called: a `.dat` or `.raw` log is still a log
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         data = "\n".join(lines).encode("utf-8", errors="replace")

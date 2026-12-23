@@ -22,6 +22,7 @@ from ..ai.mapping import suggest_mapping
 from ..jobs import REGISTRY
 from ..models import Source
 from ..parsers import archives
+from ..parsers.memdump import is_binary
 from ..store import STORE
 from .library import each_upload, invalidate_library_cache, stage_files
 
@@ -388,7 +389,9 @@ def source_raw(sid: str, offset: int = Query(0, ge=0), limit: int = Query(500, g
             "limit": limit, "q": q, "lines": [], "truncatedLine": False, "binary": False, "hint": None}
     with _reading(src):
         log = lineindex.log_for(path, member)
-        if _is_binary_name(path, src.file, member) or b"\x00" in log.head():
+        parser = STORE.source_parsers.get(sid)      # a text log called .dat or .raw has lines to show
+        named = (parser is None or parser.binary) and _is_binary_name(path, src.file, member)
+        if named or (b"\x00" in log.head() and is_binary(log.head())):
             return {**page, "binary": True, "hint": _BINARY_HINT}
         # four bytes a character at most, and a little over so that a cut line is known to be longer
         total, matches, got = log.page(offset, limit, 4 * _RAW_LINE_MAX + 4, q)

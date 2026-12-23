@@ -161,6 +161,8 @@ def describe_zip(data: bytes) -> tuple[str, str]:
             names = set(z.namelist())
             if "xl/workbook.xml" in names:
                 return "xlsx", "Excel workbook"
+            if "xl/workbook.bin" in names:
+                return "xlsb", "binary Excel workbook (.xlsb)"
             if "word/document.xml" in names:
                 return "docx", "Word document"
             if "ppt/presentation.xml" in names:
@@ -179,8 +181,27 @@ def describe_zip(data: bytes) -> tuple[str, str]:
         return "corrupt", "an unreadable ZIP container"
 
 
+OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def describe_ole2(data: bytes) -> str:
+    """'encrypted' | 'doc' | '' for a compound file: the stream names stand in its directory as UTF-16."""
+    if data.startswith(OLE2_MAGIC):
+        for stream, kind in (("EncryptedPackage", "encrypted"), ("WordDocument", "doc")):
+            if stream.encode("utf-16-le") in data:
+                return kind
+    return ""
+
+
 def ooxml_error(data: bytes, expected: str, exc: BaseException) -> RuntimeError:
     """The message an analyst gets when an Office parser is handed something that is not that format."""
+    ole = describe_ole2(data)
+    if ole == "encrypted":
+        return RuntimeError("this Office file is protected with a password, so its contents cannot be read. "
+                            "Open it with the password, save a copy without one, and upload that.")
+    if ole == "doc":
+        return RuntimeError(f"this file is a Word 97-2003 document (.doc) despite the .{expected} name. "
+                            f"Open it in Word, save it as .docx, then re-upload.")
     kind, what = describe_zip(data)
     if kind == expected:
         # Right container, still unreadable: keep the library's reason, it is the informative part.
