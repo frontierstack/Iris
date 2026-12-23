@@ -390,15 +390,21 @@ def _candidates(events: list[Event], rx: "SafePattern", field: str, source_filte
         return
     field = (field or "any").strip()
     source_ok = _from_source(source_filter)
+    telling = True
     for part in blocks(len(events)):
         mine = [i for i in part if source_ok(events[i])]
+        if not telling:             # the words are in most lines, so looking for them decides nothing
+            yield from mine
+            continue
         if field == "any":
             texts = ["\x1f".join((e.msg, e.raw, *e.fields.values())) for e in map(events.__getitem__, mine)]
         elif field in FIXED_FIELDS:
             texts = [getattr(events[i], field) or "" for i in mine]
         else:
             texts = [events[i].fields.get(field) or "" for i in mine]
-        yield from (mine[k] for k in LineScan(texts).with_any(words))
+        found = LineScan(texts).with_any(words)
+        telling = 2 * len(found) <= len(mine)
+        yield from (mine[k] for k in found)
 
 
 def _matcher(rx: "SafePattern", field: str, source_filter: str) -> Callable[[Event], bool]:
