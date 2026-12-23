@@ -53,7 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 import numpy as np
 
 from .models import SEV_ORDER
-from .pool_store import _no_gc
+from .eventpack import gc_paused
 
 # Approximate resident cost of one spawn worker once the app is imported, plus a chunk in flight.
 WORKER_MB = 300
@@ -175,7 +175,7 @@ def pack(events: list, idx: Iterable[int]) -> list:
 def extract_chunk(rows: list) -> tuple:
     """`graph.aggregate` over the rows, flattened to a partial."""
     from . import graph
-    with _no_gc():
+    with gc_paused():
         shims = [_Row(*r) for r in rows]
         nodes: dict[str, Any] = {}
         edges: dict[tuple[str, str, str], Any] = {}
@@ -198,7 +198,7 @@ def _chunk_bytes(rows: list) -> bytes:
     return pickle.dumps(extract_chunk(rows), protocol=pickle.HIGHEST_PROTOCOL)
 
 
-@_no_gc()
+@gc_paused()
 def _unpacked(blob: bytes) -> tuple:
     return pickle.loads(blob)
 
@@ -215,7 +215,7 @@ class _Acc:
         self.nodes: dict[str, list] = {}
         self.edges: dict[tuple[str, str, str], list] = {}
 
-    @_no_gc()
+    @gc_paused()
     def fold(self, partial: tuple, head_cap: Optional[int] = None, tail_cap: Optional[int] = None) -> None:
         edge_cap = None if head_cap is None else EDGE_EVENTS
         node_rows, edge_rows = partial
@@ -268,7 +268,7 @@ class _Acc:
                 del cur[6][edge_cap:]
             cur[7].update(files)
 
-    @_no_gc()
+    @gc_paused()
     def partial(self) -> tuple:
         node_rows = [(nid, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11])
                      for nid, v in self.nodes.items()]
@@ -296,7 +296,7 @@ class Positions(dict):
         return sorted(at)
 
 
-@_no_gc()
+@gc_paused()
 def materialise(acc: _Acc, index: dict, nodes: dict, edges: dict) -> None:
     """The final fold into `_NodeAgg` / `_EdgeAgg`, resolving ids to the CURRENT pool's indices."""
     from .graph import _EdgeAgg, _HEAD, _NodeAgg, _TAIL
@@ -464,7 +464,7 @@ def build(events: list, nodes: dict, edges: dict, *,
         for sid, idx in groups:
             check()
             sig = sigs.get(sid, "")
-            with _no_gc():
+            with gc_paused():
                 part = cache.get(sid, sig) if (cache is not None and sig) else None
             if part is not None:
                 hits += 1

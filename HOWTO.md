@@ -509,7 +509,7 @@ into `.wslconfig` from the machine's real hardware; `setup.ps1` prints both side
 | `IRIS_AUTO_ENRICH` | `0` (off) | Seeds `settings.ingest.autoEnrich` on first run. `0` = a log lands as raw searchable lines and phase 2 (timestamps, fields, entities, detections) never starts on its own — see *Two-phase ingest* below. Like every `IRIS_*` variable it only seeds settings the first time; after that Settings wins. |
 | `IRIS_PARSE_WORKERS` | **derived** (see *Automatic sizing*) | Parallel parse workers for files over `IRIS_PARSE_MIN_MB`. `1` disables parallel parsing. |
 | `IRIS_ENRICH_WORKERS` | **derived**, at most half the parse count | Lanes that interpret SMALL sources in parallel during phase 2. `1` = one at a time. |
-| `IRIS_PARSE_MIN_MB` | 32 | File size above which parallel parsing kicks in. |
+| `IRIS_PARSE_MIN_MB` | 16 | File size above which parallel parsing kicks in. Set, it is also the size up to which queued files are shared out whole (32 otherwise). |
 | `IRIS_PARSE_CHUNK_MB` | 4 | Byte-range chunk size per worker, in MB. |
 | `IRIS_GRAPH_WORKERS` | **derived** (see *Automatic sizing*) | Entity-extraction workers. `1` disables parallel graph building. |
 | `IRIS_GRAPH_PARALLEL_MIN` | 50 000 | Events below which the graph is built in-process. |

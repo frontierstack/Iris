@@ -1,4 +1,4 @@
-"""Kubernetes audit log parser (JSON lines, audit.k8s.io/v1 Event)."""
+"""Kubernetes audit log parser: audit.k8s.io/v1 Events, one per line or in an EventList."""
 from __future__ import annotations
 
 from typing import Iterable, Iterator
@@ -7,6 +7,7 @@ import orjson
 
 from ..normalize import parse_ts
 from .base import BaseParser, ParsedEvent, flatten
+from .jsonl import json_documents, unfinished
 
 # A kube-apiserver audit log is one audit Event per line, so the audit keys are on essentially every
 # line. The floor below is 0.55 and plain text tops out at 0.5, so a single JSON line carrying "verb"
@@ -16,10 +17,25 @@ from .base import BaseParser, ParsedEvent, flatten
 MIN_MATCH_RATIO = 0.5
 
 
+def _records(lines: Iterable[str]) -> Iterator[tuple[object, str]]:
+    """Every audit event with its text. An EventList is what an audit webhook is sent, and what exports hold."""
+    for obj, raw in json_documents(lines):
+        items = obj.get("items") if isinstance(obj, dict) else None
+        if isinstance(items, list):
+            for item in items:
+                yield item, orjson.dumps(item).decode()
+        else:
+            yield obj, raw
+
+
 class K8sAuditParser(BaseParser):
     name = "k8s audit v1"
     family = "k8s.audit"
     chunkable = True
+
+    @staticmethod
+    def unfinished(lines: list[str]) -> int:
+        return unfinished(lines)
 
     def sniff(self, sample: list[str], filename: str = "", head: bytes = b"") -> float:
         lines = [l for l in sample if l.strip()][:200]
@@ -36,18 +52,18 @@ class K8sAuditParser(BaseParser):
                     strong += 1
         ratio = hits / len(lines)
         if ratio < MIN_MATCH_RATIO:
+            # an indented document has its keys on lines of their own
+            first, text = lines[0].strip(), "\n".join(lines)
+            if first.startswith("{") and not first.endswith("}") and '"audit.k8s.io/' in text \
+                    and ('"EventList"' in text or '"auditID"' in text):
+                return 0.95
             return 0.0
         conf = 0.55 + 0.35 * ratio + (0.1 * strong / len(lines))
         return round(min(1.0, conf), 3)
 
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
-        for line in lines:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = orjson.loads(s)
-            except orjson.JSONDecodeError:
+        for obj, s in _records(lines):
+            if obj is None:
                 yield ParsedEvent(raw=s, msg=s[:200], fields={"parse_error": "json"})
                 continue
             if not isinstance(obj, dict):

@@ -240,7 +240,7 @@ def trial_error_ratio(parser: BaseParser, lines: list[str]) -> Optional[float]:
     """
     try:
         probe = type(parser)()
-        if isinstance(probe, (JsonlParser, CloudTrailParser, EvtxParser)):
+        if isinstance(probe, (JsonlParser, CloudTrailParser, K8sAuditParser, EvtxParser)):
             # a document the sample cuts off is not a document the parser failed on
             lines = lines[:len(lines) - probe.unfinished(lines)]
     except Exception:

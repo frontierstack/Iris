@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
-from . import jobs, resources
+from . import eventpack, jobs, resources
 from .models import Event
 from .normalize import leading_ts
 
@@ -197,6 +197,7 @@ class OutOfMemoryForSource(MemoryError):
             f"then load it again.")
 
 
+@eventpack.gc_paused()
 def _raw_events(sid: str, filename: str, family: str, chunks: Iterable[bytes], total: int, prefix: str,
                 first_id: int, progress: Optional[Callable[[int, int], None]]) -> list[Event]:
     out: list[Event] = []
@@ -452,29 +453,39 @@ class EnrichQueue:
             time.sleep(0.01)
 
     def _peel_small(self, first: str, store: "Store") -> list[str]:
-        """Take the run of small queued sources (the current one included) for parallel parsing."""
+        """Take the run of small queued sources (the current one included) for parallel parsing, or nothing
+        when together they are too little work to start processes for."""
         try:
             from .graph_parts import workers_by_memory
-            from .parsers.parallel import min_parallel_bytes
+            from .parsers.parallel import WHOLE_FILE_BYTES, min_parallel_bytes, whole_file_bytes
             width = small_parallel_max()
             cap = min(width, workers_by_memory(width))
         except Exception:
             return []
         if cap < 2:
             return []
-        limit = min_parallel_bytes()
+        limit = whole_file_bytes()
 
-        def small(sid: str) -> bool:
+        def small(sid: str) -> int:
+            """Its size, or 0 when it is not one to share out (or was deleted meanwhile)."""
             src = getattr(store, "sources", {}).get(sid)
-            return src is not None and 0 < src.size < limit and src.enrich in ("queued", "raw", "error")
+            ok = src is not None and 0 < src.size < limit and src.enrich in ("queued", "raw", "error")
+            return src.size if ok else 0
 
-        if not small(first):
+        out, total = [first], small(first)
+        if not total:
             return []
-        out = [first]
         with self._lock:
-            while self._q and len(out) < cap and small(self._q[0]):
-                out.append(self._q.pop(0))
-        return out if len(out) >= 2 else []
+            for sid in self._q[:PEEL_MAX - 1]:
+                size = small(sid)
+                if not size or total + size > cap * WHOLE_FILE_BYTES:
+                    break
+                out.append(sid)
+                total += size
+            if len(out) < 2 or total < min_parallel_bytes():
+                return []
+            del self._q[:len(out) - 1]
+        return out
 
     def _parse_small_parallel(self, sids: list[str], store: "Store", batching) -> None:
         """Parse `sids` in worker processes; commit each in the parent, in completion order."""
@@ -701,6 +712,7 @@ class EnrichQueue:
 # long batch trades one kind of waiting for another.
 BATCH_MAX = 25
 BATCH_SECONDS = 30.0
+PEEL_MAX = 100          # small files parsed side by side for one merge
 # Small sources are parsed in PARALLEL processes (one file per worker) and committed here in order.
 # Big ones keep the chunked pool. Bound is the memory-aware worker count, never more than this.
 PARALLEL_SMALL_MAX = 6

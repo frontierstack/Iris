@@ -11,8 +11,8 @@ shares the first:
 
 Why processes and not threads: parsing is pure-Python and CPU bound (measured on a 67 MB CSV: 7.8 s
 tokenizing, 25.3 s building Events — regex entity extraction is the single biggest item), so the GIL
-makes ``threading`` strictly slower. Processes cost a pickle round trip of the resulting Events
-(measured ~15 s per million events on the parent side), but that overlaps with the workers.
+makes ``threading`` strictly slower. Processes cost a round trip of the resulting Events (`eventpack`,
+~4 s per million on the parent side), and that overlaps with the workers.
 
 The file is never held whole. The parent reads it a block at a time (from disk, or out of the
 decompressor), cuts it where no record is open, and hands the pieces to the workers.
@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from multiprocessing import get_context
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
+from .. import blockcodec, eventpack
 from ..models import Event
 from ..normalize import decodes_field, extract_entities, infer_severity, pct_decode, to_iso
 from .base import BaseParser, ParsedEvent
@@ -61,8 +62,12 @@ HEAD_LINES = 400
 # Small chunks on purpose: a chunk's events live in the worker AND as a pickled blob in flight, so the
 # chunk size is what bounds the transient memory of the parallel path (~27x the chunk in Event objects).
 CHUNK_BYTES = 4 * 1024 * 1024
-# Below this the process startup + pickle round trip costs more than the parse it saves.
-MIN_PARALLEL_BYTES = 32 * 1024 * 1024
+# A medium file is cut finer than that, so that the workers all have something to do until the end.
+MIN_CHUNK_BYTES = 1024 * 1024
+# Below this starting the processes costs about what they save: a 10 MB log takes as long either way.
+MIN_PARALLEL_BYTES = 16 * 1024 * 1024
+# Several files queued together keep the workers busier with a whole one each, up to this size.
+WHOLE_FILE_BYTES = 32 * 1024 * 1024
 MAX_WORKERS = 6
 
 
@@ -122,6 +127,10 @@ def min_parallel_bytes() -> int:
     return _mb_env("IRIS_PARSE_MIN_MB", MIN_PARALLEL_BYTES)
 
 
+def whole_file_bytes() -> int:
+    return _mb_env("IRIS_PARSE_MIN_MB", WHOLE_FILE_BYTES)
+
+
 def chunk_bytes() -> int:
     return max(64 * 1024, _mb_env("IRIS_PARSE_CHUNK_MB", CHUNK_BYTES))
 
@@ -147,6 +156,21 @@ class Batch:
     max_back: float = 0.0                   # largest backward jump inside the chunk, seconds
     unmapped: int = 0
     nbytes: int = 0                         # source bytes this chunk covered (progress accounting)
+    count: int = 0                          # how many events `block` holds
+    block: bytes = b""                      # `events` as bytes (eventpack): how they leave a worker
+    size: int = 0                           # of `block`, unpacked
+
+    def pack(self) -> "Batch":
+        self.count = len(self.events)
+        self.block, self.size = eventpack.pack(self.events)
+        self.events = []
+        return self
+
+    def unpack(self) -> "Batch":
+        """The events again; `block` stays, for the parsed-file cache."""
+        with eventpack.gc_paused():
+            self.events = eventpack.unpack(blockcodec.decompress(self.block, self.size))
+        return self
 
 
 # Values at or under this length are ALWAYS shared: short enough that the dict entry is worth it
@@ -214,6 +238,7 @@ def _shared_long(v: str, key: str, cache: dict[str, str], stat: dict[str, list[i
     return v
 
 
+@eventpack.gc_paused()
 def normalize_batch(parsed: list[ParsedEvent], sid: str, filename: str, family: str) -> Batch:
     """ParsedEvents -> Events for ONE slice. `parsed` is consumed entry by entry (see below)."""
     n = len(parsed)
@@ -223,19 +248,28 @@ def normalize_batch(parsed: list[ParsedEvent], sid: str, filename: str, family: 
         t = parsed[i].ts
         if t is not None:
             last = t
-        times[i] = None if t is None and parsed[i].undated else last
-    lead_blank = 0
-    while lead_blank < n and times[lead_blank] is None and not parsed[lead_blank].undated:
-        lead_blank += 1
-    first_ts = times[lead_blank] if lead_blank < n else None
+        elif getattr(parsed[i], "undated", False):
+            continue                # it has no time and says so: it does not take its neighbour's
+        times[i] = last
+    first_ts = next((t for t in times if t is not None), None)
     last_ts = last
+    lead_blank = 0
+    while lead_blank < n and times[lead_blank] is None and not getattr(parsed[lead_blank], "undated", False):
+        lead_blank += 1
+    for i in range(lead_blank, n):              # `merge_batches` fills a run at the start, not past such a record
+        if times[i] is not None:
+            break
+        if not getattr(parsed[i], "undated", False):
+            times[i] = first_ts
     # Skew estimate: the largest backward jump. The leading blank run is skipped because every one of
     # those records ends up at the same filled value, which is also times[lead_blank] — no jump there.
     max_back = 0.0
     prev: Optional[datetime] = None
     for i in range(lead_blank, n):
         t = times[i]
-        if prev is not None and t is not None and t < prev:
+        if t is None:
+            continue
+        if prev is not None and t < prev:
             back = (prev - t).total_seconds()
             if back > max_back:
                 max_back = back
@@ -416,14 +450,15 @@ def _head(buf: bytes, parser: BaseParser) -> Optional[tuple[list[str], bytes]]:
 # ------------------------------------------------------------------------------------- the workers
 def _run_piece(parser: bytes, piece: bytes, sid: str, filename: str, family: str) -> Batch:
     """Worker entry point. Module level and picklable so it works under `spawn` (Windows AND Linux)."""
-    lines = piece.decode("utf-8", errors="replace").splitlines()
-    batch = normalize_batch(list(pickle.loads(parser).resume(lines)), sid, filename, family)
-    batch.nbytes = len(piece)
-    return batch
+    with eventpack.gc_paused():
+        lines = piece.decode("utf-8", errors="replace").splitlines()
+        batch = normalize_batch(list(pickle.loads(parser).resume(lines)), sid, filename, family)
+        batch.nbytes = len(piece)
+        return batch.pack()
 
 
 def parse_whole(path, member: str, parser: BaseParser, sid: str, filename: str, family: str) -> list:
-    """WORKER ENTRY POINT: parse one WHOLE small file and return its normalized batches.
+    """WORKER ENTRY POINT: parse one WHOLE small file and return its normalized batches, packed.
 
     The chunked path above splits a big file across processes. This is the other shape of the
     problem: a queue of many small files, each parsed in a second, one after another on the single
@@ -435,22 +470,25 @@ def parse_whole(path, member: str, parser: BaseParser, sid: str, filename: str, 
     from . import archives
     p = _P(path)
     data = archives.read_member(p, member) if member else p.read_bytes()
-    parsed = list(parser.parse_bytes(data))
-    del data
-    return [normalize_batch(parsed, sid, filename, family)]
+    with eventpack.gc_paused():
+        parsed = list(parser.parse_bytes(data))
+        del data
+        return [normalize_batch(parsed, sid, filename, family).pack()]
 
 
 def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, family: str,
-                 progress: Optional[Callable[[int, int], None]] = None) -> Optional[list[Batch]]:
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 keep: Optional[Callable[[Batch], None]] = None) -> Optional[list[Batch]]:
     """Parse `log` in pieces across processes. Returns batches in FILE ORDER, or None for "use one
     worker", with `parser` untouched. On success `parser` has read the head, so the store finds
     `guessed`/`delimiter` on it exactly as in the single-worker path. `progress` gets (bytes done, workers).
+    `keep` sees every batch in file order while it still has its `block`.
     """
     callers = parser
     workers = parallel_workers()
     if workers < 2 or not parser.chunkable or len(log) < min_parallel_bytes():
         return None
-    size = chunk_bytes()
+    size = min(chunk_bytes(), max(MIN_CHUNK_BYTES, len(log) // (workers * 4)))
     workers = min(workers, -(-len(log) // size))
     if workers < 2:
         return None
@@ -460,7 +498,10 @@ def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, fami
     inflight: deque = deque()
     out: list[Batch] = []
     try:
-        buf = next(blocks, b"").removeprefix(codecs.BOM_UTF8)
+        buf = next(blocks, b"")
+        while len(buf) < chunk_bytes() and (extra := next(blocks, b"")):    # long lines: the head needs hundreds
+            buf += extra
+        buf = buf.removeprefix(codecs.BOM_UTF8)
         warm = _head(buf, parser)
         if warm is None:
             return None
@@ -470,6 +511,9 @@ def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, fami
         first = normalize_batch(list(parser.parse(head)), sid, filename, family)
         first.nbytes = sum(map(len, head))
         out.append(first)
+        if keep is not None:
+            keep(first.pack().unpack())
+            first.block = b""
         blob = pickle.dumps(parser)
         moves = type(parser).advance is not BaseParser.advance
         done, more = first.nbytes, True
@@ -495,7 +539,10 @@ def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, fami
                         parser.advance(piece)
                         blob = pickle.dumps(parser)
             if inflight:
-                batch = inflight.popleft().result()
+                batch = inflight.popleft().result().unpack()
+                if keep is not None:
+                    keep(batch)
+                batch.block = b""
                 out.append(batch)
                 done += batch.nbytes
                 if progress is not None:
@@ -510,5 +557,4 @@ def run_parallel(parser: BaseParser, log: LogFile, sid: str, filename: str, fami
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
     callers.__dict__.update(parser.__dict__)
-    return out
     return out

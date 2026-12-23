@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import config, sealed
-from .pool_store import _no_gc
+from .eventpack import gc_paused
 
 GRAPH_FORMAT = 7          # bump when _NodeAgg/_EdgeAgg fields or extraction rules change
                           # 4: domains/emails/urls read the percent-decoded line (no more `40gmail.com`)
@@ -339,7 +339,7 @@ PARTS = Parts()
 
 
 # --------------------------------------------------------------------------- save
-@_no_gc()
+@gc_paused()
 def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
     """Write the builder's aggregate. Never raises — a cache write that fails is just a cache miss later."""
     if not enabled():
@@ -385,7 +385,7 @@ def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
 
 
 # --------------------------------------------------------------------------- load
-@_no_gc()
+@gc_paused()
 def load(store: Any, scope: str, sig: str, index: Any = None) -> Optional[tuple[dict, dict]]:
     """(nodes, edges) for the events `index` gives the positions of (the pool's when None), or None on
     any mismatch. Never raises."""
