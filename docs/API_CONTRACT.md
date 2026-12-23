@@ -1438,7 +1438,8 @@ interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPage
 - `POST /api/ai/investigate/{runId}/stop` → `{ok:boolean, runId}` — ask a live run to stop. Checked before every
    step and after every tool call, so a stop lands within one tool call. `ok:false` means there is no live run with
    that id (already finished, or never started). Pass your own `runId` on the request if you want to be able to stop
-   it before the first byte arrives. Closing the stream also ends the run.
+   it before the first byte arrives. A `runId` that already exists is a 409: starting over it would
+   replace that conversation and what Revert needs. Closing the stream also ends the run.
 - **Saved system prompts** (`app/ai/system_prompts.py`, `$IRIS_DATA_DIR/ai/system_prompts.json` — CONFIGURATION,
    kept by clear-all like rules.json). `SystemPrompt {id, name, text, createdAt, updatedAt}` — ADDITIONAL instructions
    for a kind of investigation, always appended to the built-in investigator prompt under an "ADDITIONAL INSTRUCTIONS"

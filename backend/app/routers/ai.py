@@ -95,6 +95,9 @@ async def investigate_stream(body: InvestigateBody) -> StreamingResponse:
     Reconnect with `GET /api/ai/runs/{id}?since=…`, or stop it with `/investigate/{id}/stop`.
     """
     run_id = (body.runId or "").strip() or ai_runs.new_id()
+    if body.runId and ai_runs.get(run_id) is not None:
+        # starting over an existing id replaces its record: the conversation and what Revert needs
+        raise HTTPException(409, f"run {run_id} already exists; send a new runId")
     # The objective stays exactly what the analyst typed; `focus` is passed separately so the stored
     # transcript shows their words, not their words plus a machine-appended parenthetical.
     objective = body.prompt.strip()
