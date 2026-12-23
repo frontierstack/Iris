@@ -209,10 +209,23 @@ def pool_headroom_bytes() -> int:
 _COMPRESSED_GUESS = 6     # bz2 / xz carry no cheap size field; a text log compresses about this much
 
 
+def _zstd_content_size(path: Path) -> int:
+    """What the first frame of a .zst says it holds (RFC 8878, 3.1.1.1), 0 when it does not say."""
+    with open(path, "rb") as fh:
+        head = fh.read(18)
+    if head[:4] != b"\x28\xb5\x2f\xfd" or len(head) < 6:
+        return 0
+    flags = head[4]
+    single = flags >> 5 & 1                 # one segment: no window size, and a size is always written
+    at = 6 - single + (0, 1, 2, 4)[flags & 3]
+    width = (single, 2, 4, 8)[flags >> 6]
+    return int.from_bytes(head[at:at + width], "little") + (256 if width == 2 else 0)
+
+
 def source_bytes_estimate(path: Path) -> int:
-    """Bytes of LOG in a staged file: uncompressed for .gz (its trailer) and .zip (its directory),
-    a conservative multiple for .bz2/.xz, the file size for everything else. Never below the size on
-    disk, and never raises — an unreadable file is the caller's to report."""
+    """Bytes of LOG in a staged file: uncompressed for .gz (its trailer), .zst (its header) and .zip (its
+    directory), a conservative multiple for .bz2/.xz, the file size for everything else. Never below the
+    size on disk, and never raises — an unreadable file is the caller's to report."""
     try:
         size = path.stat().st_size
     except OSError:
@@ -234,6 +247,9 @@ def source_bytes_estimate(path: Path) -> int:
             import zipfile
             with zipfile.ZipFile(path) as zf:
                 return max(size, sum(i.file_size for i in zf.infolist()))
+        if low.endswith(".zst"):
+            said = _zstd_content_size(path)
+            return said if said >= size else size * _COMPRESSED_GUESS     # less than the file: there are more frames
         if low.endswith((".bz2", ".xz", ".tbz2", ".txz")):
             return size * _COMPRESSED_GUESS
     except Exception:  # noqa: BLE001 — an estimate may never fail a load
