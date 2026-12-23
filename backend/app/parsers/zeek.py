@@ -38,10 +38,13 @@ class ZeekParser(BaseParser):
             self.unset |= {value}
 
     def advance(self, chunk: bytes) -> None:
-        # logs of two kinds joined into one file: what follows has the columns of the last `#fields`
-        i = chunk.rfind(b"\n#fields")
-        if i >= 0:
-            self._directive(chunk[i + 1:].split(b"\n", 1)[0].decode("utf-8", "replace").rstrip("\r"))
+        # logs of two kinds joined into one file: what follows is read the way the last header says
+        chunk = b"\n" + chunk
+        at = chunk.find(b"\n#")
+        while at >= 0:
+            end = chunk.find(b"\n", at + 1)
+            self._directive(chunk[at + 1:end if end >= 0 else None].decode("utf-8", "replace").rstrip("\r"))
+            at = chunk.find(b"\n#", at + 1)
 
     def resume(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         for line in lines:
