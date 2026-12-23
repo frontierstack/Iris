@@ -31,9 +31,12 @@ import json
 import os
 import re
 import time
+from collections import Counter, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain, repeat
+from operator import attrgetter, methodcaller
 from typing import Any, Callable, Optional
 
 from . import eventids
@@ -1380,168 +1383,128 @@ def _raw_kv_regex(field: str) -> "re.Pattern[str]":
     return re.compile(r'(?<![\w.\-])' + re.escape(field) + r'=(?:"([^"]*)"|([^\s,;"]+))', re.I)
 
 
-def _aggregate_raw_kv(rows: list[Any], field: str) -> Optional[tuple[list[dict[str, Any]], int, int]]:
-    """`_aggregate`'s answer read from `field=value` text in each row's RAW line, or None if no row has it.
+def _raw_kv_column(field: str) -> Callable[[list[Any]], tuple[list[Any], None]]:
+    """The `field=value` text in each event's RAW line; the first occurrence in a line is the one read."""
+    find = _raw_kv_regex(field).search
+    literal = field.lower() + "="
 
-    Used ONLY when no matched row carries a parsed field of that name, so it never changes an answer the
-    parsed fields could give — it replaces "every event is withoutField" (which reads as a dead end) with
-    the breakdown the analyst could see by eye in the lines. Exact over every matched row, like
-    `_aggregate`; the first `field=` occurrence in a line is the one counted.
-    """
-    rx = _raw_kv_regex(field)
-    counts: dict[str, dict[str, Any]] = {}
-    missing = 0
-    for e in rows:
-        m = rx.search(e.raw or "")
-        if not m:
-            missing += 1
-            continue
-        v = m.group(1) if m.group(1) is not None else m.group(2)
-        if not v:
-            missing += 1
-            continue
-        g = counts.get(v)
-        if g is None:
-            counts[v] = {"value": _s(v, 200), "count": 1, "first": e.ts, "last": e.ts}
-        else:
-            g["count"] += 1
-            if e.ts < g["first"]:
-                g["first"] = e.ts
-            if e.ts > g["last"]:
-                g["last"] = e.ts
-    if not counts:
-        return None
-    ordered = sorted(counts.values(), key=lambda g: (-g["count"], g["value"]))
-    return ordered, len(ordered), missing
+    def column(events: list[Any]) -> tuple[list[Any], None]:
+        out: list[Any] = []
+        for e in events:
+            raw = e.raw or ""
+            # the regex tries every position of every line; most lines do not even hold the literal
+            m = find(raw) if literal in raw.lower() or not raw.isascii() else None
+            out.append((m.group(1) if m.group(1) is not None else m.group(2)) if m else None)
+        return out, None
+    return column
 
 
-def _grouped(rows: list[Any], field: str, *, need_span: bool) -> dict[str, Any]:
-    """Group-by with the two fallbacks a model needs: raw `key=value` text when the field is not parsed,
-    and a did-you-mean when it is neither. `need_span` keeps first/last per group (aggregate_events);
-    the others take the one-C-pass `_count_by` path, which `_aggregate` is pinned equal to."""
-    if need_span:
-        groups, distinct, missing = _aggregate(rows, field)
-    else:
-        pairs, distinct = _count_by(rows, field)
-        groups = [{"value": v, "count": c} for v, c in pairs]
-        missing = _missing_for(rows, field)
-    out: dict[str, Any] = {"groups": groups, "distinct": distinct, "missing": missing}
-    if rows and missing == len(rows) and field not in _GROUP_FIXED:
-        kv = _aggregate_raw_kv(rows, field)
-        if kv is not None:
-            g2, d2, m2 = kv
-            out.update(groups=g2 if need_span else [{"value": g["value"], "count": g["count"]} for g in g2],
-                       distinct=d2, missing=m2,
-                       groupedFrom=f"raw text: no matched event has a PARSED field `{field}`, so the groups "
-                                   f"are the `{field}=value` pairs written in the log lines themselves "
-                                   "(exact over every match; the first occurrence per line)")
+def _grouped(rows: list[Any], field: str, top: int, *, need_span: bool) -> dict[str, Any]:
+    """The `top` groups, with the two fallbacks a model needs: raw `key=value` text when the field is not
+    parsed, and a did-you-mean when it is neither. `need_span` keeps first/last per group."""
+    t = _tally(rows, _column(field), span=need_span)
+    out: dict[str, Any] = {}
+    if rows and t["missing"] == len(rows) and field not in _GROUP_FIXED:
+        kv = _tally(rows, _raw_kv_column(field), span=need_span)
+        if kv["counts"]:
+            t = kv
+            out["groupedFrom"] = (f"raw text: no matched event has a PARSED field `{field}`, so the groups "
+                                  f"are the `{field}=value` pairs written in the log lines themselves "
+                                  "(exact over every match; the first occurrence per line)")
         else:
             sug = suggest_fields(field)
             out["fieldHint"] = (f"none of the {len(rows):,} matched events carries a field `{field}` (parsed, "
                                 f"or as `{field}=value` in the raw line)"
                                 + (f". Known fields with a similar name: {', '.join(sug)}" if sug else
                                    ". Call list_event_fields with the same query to see the real names"))
-    return out
-
-
-def _missing_for(rows: list[Any], field: str) -> int:
-    """Events with no value for `field`, exactly as `_aggregate` counts them."""
-    if field in _COUNT_ATTRS:
-        return sum(1 for e in rows if not getattr(e, field))
-    if field == "detection":
-        return sum(1 for e in rows if not e.detections)
-    if field == "entity":
-        return sum(1 for e in rows if not any(e.entities))
-    return sum(1 for e in rows if e.fields.get(field) in (None, ""))
-
-
-_GROUP_FIXED = {"source": lambda e: [e.source], "sourceId": lambda e: [e.sourceId], "file": lambda e: [e.file],
-                "host": lambda e: [e.host], "user": lambda e: [e.user], "sev": lambda e: [e.sev],
-                "detection": lambda e: [d.id for d in e.detections],
-                "entity": lambda e: list(e.entities)}
-
-
-def _group_values(e: Any, field: str) -> list[str]:
-    fn = _GROUP_FIXED.get(field)
-    if fn is not None:
-        return [v for v in fn(e) if v]
-    v = e.fields.get(field)
-    return [str(v)] if v not in (None, "") else []
-
-
-def _aggregate(rows: list[Any], field: str) -> tuple[list[dict[str, Any]], int, int]:
-    """(groups sorted by count desc, distinct group count, events with no value for the field)."""
-    counts: dict[str, dict[str, Any]] = {}
-    missing = 0
-    for e in rows:
-        vals = _group_values(e, field)
-        if not vals:
-            missing += 1
-            continue
-        for v in vals:
-            g = counts.get(v)
-            if g is None:
-                counts[v] = {"value": _s(v, 200), "count": 1, "first": e.ts, "last": e.ts}
-            else:
-                g["count"] += 1
-                if e.ts < g["first"]:
-                    g["first"] = e.ts
-                if e.ts > g["last"]:
-                    g["last"] = e.ts
-    ordered = sorted(counts.values(), key=lambda g: (-g["count"], g["value"]))
-    return ordered, len(ordered), missing
+    return {"groups": _group_rows(t, top, need_span), "distinct": len(t["counts"]), "missing": t["missing"], **out}
 
 
 _COUNT_ATTRS = frozenset({"source", "sourceId", "file", "host", "user", "sev"})
+_GROUP_FIXED = _COUNT_ATTRS | {"detection", "entity"}
+_TALLY_CHUNK = 50_000        # events read at once: a pool of millions never holds every value of a column
 
 
-def _count_by(rows: list[Any], field: str) -> tuple[list[tuple[str, int]], int]:
-    """([(value, count)] in `_aggregate`'s order, distinct values) - for callers that want ONLY that.
-
-    `_aggregate` also keeps each group's first and last timestamp, which is two string comparisons
-    and a dict-of-dicts update per event, in Python. `source_profile` asks it four questions over
-    every event of a source (severity, detections, hosts, users) and reads nothing but the value and
-    the count - 306 ms at 150,000 rows, most of which was maintaining timestamps nobody looked at.
-    A `Counter` over an attribute is one C pass: the same four answers in ~25 ms.
-
-    The ORDER and the values are `_aggregate`'s exactly - groups keyed by the raw value, shown
-    clipped, empty values dropped, sorted by count descending then by the shown value, ties left in
-    first-seen order by a stable sort - and `tests/test_ai_source_profile_fast.py` holds the two
-    against each other. Anything that needs first/last keeps calling `_aggregate`.
-
-    Two more things are in C here than the first version had, and `tests/test_ai_tool_speed.py`
-    pins both against `_aggregate` on randomised rows:
-      * a PARSED field is counted with `Counter(map(get, map(fields, rows)))` - no generator, no
-        per-event `if` - and the two empties (`None`, `""`) are popped off the Counter afterwards,
-        which is the same filter `v not in (None, "")` applied once per distinct value instead of
-        once per event. A non-string value (an int a parser left in) is `str()`'d after counting,
-        merging with any string spelling of it exactly as `str(v)` per event did;
-      * the sort has no key function: value ascending, then count descending, both stable and both
-        `itemgetter` - which is the (-count, value) order because a stable sort keeps the earlier
-        pass's order within a tie. Measured on 32,178 rows and a 30,000-value column: 74 -> 50 ms.
-    """
-    from collections import Counter
-    from itertools import chain
-    from operator import attrgetter, itemgetter, methodcaller
+def _column(field: str) -> Callable[[list[Any]], tuple[list[Any], Optional[list[Any]]]]:
+    """A reader of one column: events -> (their values, and for a many-valued column each event's list)."""
     if field in _COUNT_ATTRS:
-        c: Any = Counter(map(attrgetter(field), rows))
-    elif field == "detection":
-        c = Counter(map(attrgetter("id"), chain.from_iterable(map(attrgetter("detections"), rows))))
-    elif field == "entity":
-        c = Counter(chain.from_iterable(map(attrgetter("entities"), rows)))
-    else:
-        c = Counter(map(methodcaller("get", field), map(attrgetter("fields"), rows)))
-        c.pop(None, None)
-        c.pop("", None)
-        if any(not isinstance(k, str) for k in c):
-            merged: Any = Counter()
-            for k, n in c.items():
-                merged[str(k)] += n
-            c = merged
-    ordered = [(_s(v, 200), n) for v, n in c.items() if v]
-    ordered.sort(key=itemgetter(0))
-    ordered.sort(key=itemgetter(1), reverse=True)
-    return ordered, len(ordered)
+        attr = attrgetter(field)
+        return lambda events: (list(map(attr, events)), None)
+    if field in ("detection", "entity"):
+        many = attrgetter("detections" if field == "detection" else "entities")
+
+        def column(events: list[Any]) -> tuple[list[Any], list[Any]]:
+            lists = list(map(many, events))
+            flat = chain.from_iterable(lists)
+            return list(map(attrgetter("id"), flat) if field == "detection" else flat), lists
+        return column
+    parsed, get = attrgetter("fields"), methodcaller("get", field)
+    return lambda events: (list(map(get, map(parsed, events))), None)
+
+
+def _tally(rows: list[Any], column: Callable[[list[Any]], tuple[list[Any], Optional[list[Any]]]],
+           span: bool = False) -> dict[str, Any]:
+    """{counts: value -> events, missing: events with no value, first/last: value -> timestamp}.
+
+    One implementation for every tool that counts, so two of them can never disagree. `rows` are in
+    pool order - by timestamp, unstamped events last - so a group's first and last timestamp are those
+    of the first and the last stamped event that carries the value, and need no comparison. Everything
+    per event happens inside dict and Counter, in C; the Python is per chunk.
+    """
+    counts: Counter = Counter()
+    first: dict[Any, str] = {}
+    last: dict[Any, str] = {}
+    missing, many = 0, False
+    for a in range(0, len(rows), _TALLY_CHUNK):
+        events = rows[a:a + _TALLY_CHUNK]
+        values, lists = column(events)
+        counts.update(values)
+        if lists is not None:
+            many = True
+            missing += len(events) - sum(map(any, lists))
+        if not span or not values:
+            continue
+        ts: Any = list(map(attrgetter("ts"), events))
+        if lists is not None:
+            ts = list(chain.from_iterable(map(repeat, ts, map(len, lists))))
+        if not ts[-1]:
+            stamped = [(v, t) for v, t in zip(values, ts) if t]
+            values, ts = [v for v, _t in stamped], [t for _v, t in stamped]
+        latest = dict(zip(values, ts))
+        last.update(latest)
+        new = latest.keys() - first.keys()
+        if len(new) <= 16:
+            for v in new:
+                first[v] = ts[values.index(v)]
+        else:
+            deque(map(first.setdefault, values, ts), maxlen=0)
+    none = counts.pop(None, 0) + counts.pop("", 0)
+    for v in [v for v in counts if not isinstance(v, str)]:      # an int a parser left in, beside its text
+        s = str(v)
+        counts[s] += counts.pop(v)
+        if v in last:
+            first[s], last[s] = min(first.pop(v), first.get(s, "~")), max(last.pop(v), last.get(s, ""))
+    return {"counts": counts, "first": first, "last": last, "missing": missing if many else none}
+
+
+def _group_rows(t: dict[str, Any], top: int, span: bool) -> list[dict[str, Any]]:
+    from ..routers.events import _top_values
+    return [{"value": _s(v, 200), "count": n,
+             **({"first": t["first"].get(v, ""), "last": t["last"].get(v, "")} if span else {})}
+            for v, n in _top_values(t["counts"], top)]
+
+
+def _aggregate(rows: list[Any], field: str, top: int = 0) -> tuple[list[dict[str, Any]], int, int]:
+    """(groups by count desc then value, distinct group count, events with no value for the field)."""
+    t = _tally(rows, _column(field), span=True)
+    return _group_rows(t, top or len(t["counts"]), True), len(t["counts"]), t["missing"]
+
+
+def _count_by(rows: list[Any], field: str, top: int = 0) -> tuple[list[tuple[str, int]], int]:
+    """`_aggregate` without the timestamps: ([(value, events)], how many distinct values there are)."""
+    from ..routers.events import _top_values
+    counts = _tally(rows, _column(field))["counts"]
+    return [(_s(v, 200), n) for v, n in _top_values(counts, top or len(counts))], len(counts)
 
 
 def _cost(res: dict[str, Any]) -> dict[str, Any]:
@@ -1659,13 +1622,13 @@ def _aggregate_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     field = _s(args.get("groupBy"), 80).strip()
     if not field:
         raise ToolError("groupBy is required — name the field to count by, e.g. 'source'.")
-    res = _matching(args)
-    g = _grouped(res["rows"], field, need_span=True)
-    distinct = g["distinct"]
     top = _int(args, "top", 25, 1, MAX_GROUPS)
+    res = _matching(args)
+    g = _grouped(res["rows"], field, top, need_span=True)
+    distinct = g["distinct"]
     out = {"query": _s(args.get("query"), 2000), "scope": _scope(args), "groupBy": field,
            "total": res["total"], "distinctGroups": distinct, "withoutField": g["missing"],
-           "groups": g["groups"][:top], "truncated": distinct > top, **_cost(res)}
+           "groups": g["groups"], "truncated": distinct > top, **_cost(res)}
     for k in ("groupedFrom", "fieldHint"):
         if k in g:
             out[k] = g[k]
@@ -1689,12 +1652,12 @@ def _distinct_values(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     field = _s(args.get("field"), 80).strip()
     if not field:
         raise ToolError("field is required")
-    res = _matching(args)
-    g = _grouped(res["rows"], field, need_span=False)
-    distinct = g["distinct"]
     limit = _int(args, "limit", 50, 1, MAX_GROUPS)
+    res = _matching(args)
+    g = _grouped(res["rows"], field, limit, need_span=False)
+    distinct = g["distinct"]
     out = {"field": field, "total": res["total"], "distinct": distinct, "withoutField": g["missing"],
-           "values": g["groups"][:limit], "truncated": distinct > limit, **_cost(res)}
+           "values": g["groups"], "truncated": distinct > limit, **_cost(res)}
     for k in ("groupedFrom", "fieldHint"):
         if k in g:
             out[k] = g[k]
@@ -2268,18 +2231,14 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 
     scope = _scope(args)
     query = GraphBuilder.node_query(value)      # entity:"…" — the ONE query form that matches exactly
-    res = _matching({**args, "query": query, "scope": scope})
+    res = _matching({**args, "query": query, "scope": scope}, positions=True)
     rows = res["rows"]
 
     facets: dict[str, Any] = {}
-    # `_count_by`, not `_aggregate`: value and count are all this reads, and `_aggregate` keeps a
-    # first/last timestamp per group per event in Python (see `_count_by`'s note, and `source_profile`,
-    # where the same swap was measured 306 -> 25 ms at 150,000 rows).
     for field in ("source", "file", "host", "user", "sev", "detection"):
-        groups, distinct = _count_by(rows, field)
+        groups, distinct = _count_by(rows, field, 8)
         if groups:
-            facets[field] = {"distinct": distinct,
-                             "top": [{"value": v, "count": n} for v, n in groups[:8]]}
+            facets[field] = {"distinct": distinct, "top": [{"value": v, "count": n} for v, n in groups]}
 
     # The graph half: typed relations to other entities, which no amount of searching produces.
     #
@@ -2342,11 +2301,11 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     raw_sources = _uninterpreted_sources()
     try:
         mention = _matching({**args, "query": phrase, "scope": scope})
-        m_groups, _d = _count_by(mention["rows"], "source")
+        m_groups, _d = _count_by(mention["rows"], "source", 12)
         coverage = {
             "exactEntityMatches": res["total"],
             "textMentions": mention["total"],
-            "mentionsBySource": [{"value": v, "count": n} for v, n in m_groups[:12]],
+            "mentionsBySource": [{"value": v, "count": n} for v, n in m_groups],
             "mentionQuery": phrase,
         }
         if raw_sources:
@@ -2377,7 +2336,7 @@ def _entity_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         "value": value, "scope": scope, "query": query, "total": res["total"],
         "queryNote": "entity:\"…\" matches this entity EXACTLY, unlike free text.",
         "coverage": coverage,
-        "activity": _histogram(rows, "auto", PROFILE_BUCKETS),
+        "activity": _histogram(rows, "auto", PROFILE_BUCKETS, _epochs_of(res, rows)),
         "breakdown": facets,
         "graph": graph or {"available": True, "relations": [], "totalRelations": 0,
                            "note": "the entity graph IS built and this value is not a node in it — the "
@@ -2685,11 +2644,11 @@ def _batch_query(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
             call = {**shared, "query": q}
             if group:
                 res = _matching(call)
-                g = _grouped(res["rows"], group, need_span=False)
-                top = max(1, min(MAX_GROUPS, int(item.get("top") or 10)))
+                top = _int(item, "top", 10, 1, MAX_GROUPS)
+                g = _grouped(res["rows"], group, top, need_span=False)
                 entry = {"label": label, "query": q, "total": res["total"], "groupBy": group,
                          "distinctGroups": g["distinct"], "withoutField": g["missing"],
-                         "groups": g["groups"][:top], "truncated": g["distinct"] > top, **_cost(res)}
+                         "groups": g["groups"], "truncated": g["distinct"] > top, **_cost(res)}
                 for k in ("groupedFrom", "fieldHint"):
                     if k in g:
                         entry[k] = g[k]
@@ -2721,21 +2680,20 @@ def _entity_row(value: str, args: dict[str, Any], samples: int) -> dict[str, Any
     rows = exact["rows"]
     row: dict[str, Any] = {"value": value, "extractedEvents": exact["total"]}
     if rows:
-        # value + count only, so the one-C-pass `_count_by` rather than `_aggregate` (see `_count_by`)
-        srcs, _n = _count_by(rows, "source")
-        hosts, _n = _count_by(rows, "host")
-        users, _n = _count_by(rows, "user")
-        sevs, _n = _count_by(rows, "sev")
-        dets, ndet = _count_by(rows, "detection")
+        srcs, _n = _count_by(rows, "source", 4)
+        hosts, _n = _count_by(rows, "host", 4)
+        users, _n = _count_by(rows, "user", 4)
+        sevs, _n = _count_by(rows, "sev", 10)
+        dets, ndet = _count_by(rows, "detection", 4)
         stamped = [e.ts for e in rows if e.ts]
         row.update({
             "first": min(stamped) if stamped else None,
             "last": max(stamped) if stamped else None,
-            "sources": [{"value": v, "count": n} for v, n in srcs[:4]],
-            "hosts": [{"value": v, "count": n} for v, n in hosts[:4]],
-            "users": [{"value": v, "count": n} for v, n in users[:4]],
+            "sources": [{"value": v, "count": n} for v, n in srcs],
+            "hosts": [{"value": v, "count": n} for v, n in hosts],
+            "users": [{"value": v, "count": n} for v, n in users],
             "severity": dict(sevs),
-            "detections": [{"ruleId": v, "count": n} for v, n in dets[:4]],
+            "detections": [{"ruleId": v, "count": n} for v, n in dets],
             "detectionRules": ndet,
             "sampleEventIds": [e.id for e in rows[:samples]],
         })
@@ -2865,17 +2823,23 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
     call: dict[str, Any] = {"query": query, "scope": _scope(args)}
     if frm:
         call["from"], call["to"] = frm, to
-    res = _matching(call)
+    res = _matching(call, positions=True)
     rows = res["rows"]
     seed_ids = {e.id for e in seeds}
-    others = [e for e in rows if e.id not in seed_ids]
+    own = [i for i, e in enumerate(rows) if e.id in seed_ids]
+    others, epochs = rows, _epochs_of(res, rows)
+    if own:
+        import numpy as np
+        others = list(rows)
+        for i in reversed(own):
+            del others[i]
+        epochs = None if epochs is None else np.delete(epochs, own)
 
     def top(field: str, n: int = 6) -> list[dict[str, Any]]:
-        groups, _d = _count_by(others, field)          # value + count only: see `_count_by`
-        return [{"value": v, "count": n_} for v, n_ in groups[:n]]
+        return [{"value": v, "count": n_} for v, n_ in _count_by(others, field, n)[0]]
 
-    co, n_co = _count_by(others, "entity")
     pivot_set = set(pivots)
+    co, n_co = _count_by(others, "entity", 12 + len(pivot_set))
     limit = _int(args, "limit", 8, 0, 25)
     step = max(1, len(others) // limit) if limit and len(others) > limit else 1
     picked = others[::step][:limit] if limit else []
@@ -2884,13 +2848,13 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
         "window": {"from": frm, "to": to, "paddedByMinutes": minutes} if frm else
                   {"note": "the seed events have no parsed timestamp, so the whole pool was searched"},
         "query": query,
-        "relatedEvents": max(0, res["total"] - len(seed_ids & {e.id for e in rows})),
+        "relatedEvents": len(others),
         "bySource": top("source"), "byHost": top("host"), "byUser": top("user"),
-        "bySeverity": dict(_count_by(others, "sev")[0]),
+        "bySeverity": dict(_count_by(others, "sev", 10)[0]),
         "byDetection": top("detection", 5),
         "coOccurringEntities": [{"value": v, "count": n} for v, n in co if v not in pivot_set][:12],
         "distinctCoOccurring": max(0, n_co - len(pivot_set)),
-        "timeline": _histogram(others, "auto", 24) if others else None,
+        "timeline": _histogram(others, "auto", 24, epochs) if others else None,
         "sampleEventIds": [e.id for e in picked],
         **_cost(res),
     }
@@ -3242,7 +3206,7 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                 # `_aggregate` maintains a first/last timestamp per group per event in Python -
                 # 306 ms against 25 ms at 150,000 rows when `source_profile` measured it. A walk
                 # does this once per expansion, up to TRACE_MAX_EXPANSIONS times.
-                node["sources"] = [v for v, _n in _count_by(rows, "file")[0][:4]]
+                node["sources"] = [v for v, _n in _count_by(rows, "file", 4)[0]]
                 node["detections"] = sum(1 for r in rows if r.detections)
             if not rows:
                 continue
@@ -3426,12 +3390,10 @@ def _source_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     facets = call_route(list_fields, q="", sources=sid, limit=_int(args, "fields", 18, 1, 40), values=6)
     res = _matching({"query": "", "sources": sid}, positions=True)
     rows = res["rows"]
-    # value + count is all this tool reads, so it counts in C rather than maintaining per-group
-    # first/last timestamps over every event of the source four times - see `_count_by`.
-    sevs, _d = _count_by(rows, "sev")
-    dets, ndet = _count_by(rows, "detection")
-    hosts, nhost = _count_by(rows, "host")
-    users, nuser = _count_by(rows, "user")
+    sevs, _d = _count_by(rows, "sev", 10)
+    dets, ndet = _count_by(rows, "detection", 8)
+    hosts, nhost = _count_by(rows, "host", 8)
+    users, nuser = _count_by(rows, "user", 8)
     n = _int(args, "samples", 4, 0, 10)
     picked: list[Any] = []
     if n and rows:
@@ -3449,9 +3411,9 @@ def _source_profile(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                    for f in facets["fields"]],
         "fieldsSampled": facets["sampled"],
         "severity": {v: n for v, n in sevs},
-        "hosts": [{"value": v, "count": n} for v, n in hosts[:8]], "distinctHosts": nhost,
-        "users": [{"value": v, "count": n} for v, n in users[:8]], "distinctUsers": nuser,
-        "detections": [{"ruleId": v, "count": n} for v, n in dets[:8]],
+        "hosts": [{"value": v, "count": n} for v, n in hosts], "distinctHosts": nhost,
+        "users": [{"value": v, "count": n} for v, n in users], "distinctUsers": nuser,
+        "detections": [{"ruleId": v, "count": n} for v, n in dets],
         "detectionRules": ndet,
         "timeline": _histogram(rows, "auto", 24, _epochs_of(res, rows)) if rows else None,
         **_cost(res),
