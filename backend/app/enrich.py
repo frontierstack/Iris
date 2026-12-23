@@ -487,6 +487,7 @@ class EnrichQueue:
             t = store.enrich_task(sid)
             if t is not None:
                 tasks[sid] = t
+                self.last.pop(sid, None)      # an earlier run's result would hide that this one never ran
         if not tasks:
             return
         with self._lock:
