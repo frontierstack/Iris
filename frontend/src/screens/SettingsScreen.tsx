@@ -334,7 +334,7 @@ function AiAssistant({ settings }: { settings: Settings }) {
       footer={<>
         <button className="btn btn--primary" onClick={onSave} disabled={save.isPending || !dirty}>{save.isPending && <span className="btn__spinner" />}Save</button>
         {enabled && (
-          <button className="btn" onClick={() => testMut.mutate()} disabled={testMut.isPending || (!apiKey && !masked)}>{testMut.isPending && <span className="btn__spinner" />}Test connection</button>
+          <button className="btn" onClick={() => testMut.mutate()} disabled={testMut.isPending}>{testMut.isPending && <span className="btn__spinner" />}Test connection</button>
         )}
         {test && (
           <span className={cx('badge', test.ok ? 'badge--ok' : 'badge--bad')} title={test.message}>

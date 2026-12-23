@@ -297,10 +297,10 @@ export class GraphSim {
     nd.fy = y;
   }
   dragEnd(name: string, keepPinned: boolean): void {
-    const nd = this.byName.get(name);
-    if (!nd) return;
-    if (!keepPinned) { nd.fx = null; nd.fy = null; }
+    // cool first: the node may have left the graph during the drag, and the layout then never stopped
     this.cool();
+    const nd = this.byName.get(name);
+    if (nd && !keepPinned) { nd.fx = null; nd.fy = null; }
   }
   unpinAll(): void {
     for (const nd of this.nodes) { nd.fx = null; nd.fy = null; }

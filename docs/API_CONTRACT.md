@@ -660,7 +660,7 @@ interface GraphStats { hiddenEdges?:number; maxEdges?:number;  // edges dropped 
    dropped, never emitted dangling. A node PAIR is not an edge identity (two relations may join the same pair),
    so renderers must key elements off `edge.id`.
 - `GET /api/graph/node/{id}` → GraphNode & { neighbours:GraphEdge[]; timeline:{ts,eventId,msg,sev}[] /*≤ 50*/ }
-- `GET /api/graph/path?from=<id>&to=<id>&maxHops=4` → `{ found:boolean; path:GraphNode[]; edges:GraphEdge[] }`
+- `GET /api/graph/path?from=<id>&to=<id>&maxHops=4&scope=all|case` → `{ found:boolean; path:GraphNode[]; edges:GraphEdge[] }`
    shortest chain between two entities — "how does this IP get to that file?"
 - The old `/api/graph/{name}` (Entity by bare name) still answers for backwards compatibility.
 
@@ -1223,7 +1223,8 @@ type JobState = 'queued'|'uploading'|'parsing'|'ready'|'error';
 interface UploadJob { id:string; file:string; size:number; received:number; state:JobState;
   target:'case'|'library'; caseId:string /*'' for a library job*/; parser:string; confidence:number; events:number;
   error:string; interrupted:boolean /*the server restarted while it was in flight*/;
-  note?:string /*a sentence that is NOT a failure: a parse resumed from the staged library copy after a restart*/;
+  note?:string /*a sentence that is NOT a failure: a parse resumed from the staged library copy after a restart, or
+    the same file was already here. Shown on the transfer row*/;
   stale:boolean /*failed by the watchdog, not by the parser — a heartbeat or a byte revives it*/;
   sourceIds:string[];
   progress:ParseProgress|null /*live parse detail; non-null only while state === 'parsing'*/;
@@ -1358,6 +1359,15 @@ type AiRunEvent =
       autoDelegate?:boolean;                                  // true: Iris planned a delegation itself; false: it tried and skipped (the text says why)
       providerSerialised?:true;                               // said ONCE: the provider served the agents one at a time - see delegate_investigation's result
       parallelNudge?:number;                                  // N turns in a row asked for a single read - a reminder that independent reads go together
+      narrateNudge?:number;                                   // tool calls went out with no line of commentary
+      continueNudge?:number;                                  // the turn described a call and did not make it
+      openLeads?:number; recordCheck?:number;                 // about to finish: that many strong leads not followed / findings not on the case
+      unrecorded?:number;                                     // with recordNudge: strong findings not on the case yet
+      loopRecovery?:number;                                   // the Nth time a run of refused repeats was answered with a plan naming calls not made yet (≤ 2 per run)
+      loopRestart?:number;                                    // the loop guard tripped and the conversation was rebuilt from the run's record instead of ending (≤ 2)
+      reset?:number; compactions?:number; droppedMessages?:number; // the transcript was folded, or rebuilt from the run's record because folding could not fit
+      outputContinue?:number;                                 // a reply cut off at the output limit is being continued
+      autoSummary?:true;                                      // Iris filed the report as the case summary note
       toolsCompacted?:number }                                // the tool schemas were shortened to fit the window; that many tokens freed
   /** recordNudge = the "record as you go" nudge: N productive reads and nothing written to the case yet — record
       what is solid, then CONTINUE (never a request to finish; at most 3 per run). summaryCheck = the end-of-run
@@ -1385,8 +1395,9 @@ type AiRunEvent =
       all, so a fan-out can never race on case.json. TWO tasks is the MINIMUM the tool accepts - one agent
       is a slower way of making the call yourself - and the ceiling is settings.ai.agents (at least 2, at
       most 4). While the call runs, `status` events carry `agent` + `phase` as each agent starts and
-      finishes, plus a periodic `agents:true` roll-up naming what they are each doing; all of them are in
-      the persisted transcript, so a reloaded conversation says the same. The result carries one row per
+      finishes, and with `phase:'call'` every few seconds in between; all of them are in the persisted
+      transcript, so a reloaded conversation says the same. Two tasks sent with one name are told apart
+      ("auth", "auth 2"), because a client groups an agent's lines by it. The result carries one row per
       agent: `{agent, objective, report, eventIds, toolCalls, steps, tookMs, endedEarly?, droppedCitations?,
       error?}`. `report` is a MODEL's prose, not a tool result - every event id in it is verified against
       the live pool for the lead and the invented ones are listed in `droppedCitations`, never silently
@@ -1412,6 +1423,9 @@ type AiRunEvent =
       // a `status` with autoSummary:true precedes `done` when the model reached a report but never filed a
       // summary note: Iris posts the report as the case summary note itself (cited with verified ids)
       outputContinues:number;   // replies cut off at the model's output limit that were continued and joined (≤ 3)
+      cachedToolCalls:number;   // repeated reads answered from the run's own cache
+      textToolCalls:boolean;    // the provider never called a tool natively; Iris read the calls out of the model's text
+      unrecorded:number;        // strong findings that nothing on the case names
       ledger:{ calls:number; writes:number; open:number; followed:number; dismissed:number };
       openLeads:number;         // leads the evidence produced that nothing in the run went and looked at
       loopGuard:AiLoopGuard }
@@ -1422,6 +1436,9 @@ type AiRunEvent =
       until the ledger existed nothing could check it because a lead only ever lived inside a tool result.
       A run about to finish with strong leads outstanding is asked about them once (twice at most) - a
       `status` event carrying `openLeads:n` - and may decline in one line each. */
+  | { type:'error'; message:string; actions?:AiAction[] };
+/** `answer`: the report. The checks sent after it (open leads, findings not recorded, the summary note) are often
+    answered in a line or two; that line is added UNDER the report. Only a reply that is a report itself replaces it. */
 /** What the loop guard refused during the run, and why it ended the run if it did. Every refusal is ALSO a
     tool_result with ok:false whose summary says what to do instead, so the model and the analyst both see it.
     refusedRepeats: an identical call on its 3rd attempt (the 2nd is served from the run cache); refusedWrites:
@@ -1429,8 +1446,8 @@ type AiRunEvent =
     query (offset/limit/page/cursor alone changed); refusedTurnCap: calls past the 24th in one assistant message
     (every refused call still gets a tool result — a provider rejects an unanswered tool_call). tripped: '' or
     the sentence naming the streak that ended the run. */
-interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPages:number; refusedTurnCap:number; tripped:string }
-  | { type:'error'; message:string; actions?:AiAction[] };
+interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPages:number; refusedTurnCap:number;
+  recoveries:number /* plans given, see loopRecovery */; tripped:string }
 ```
 - `POST /api/ai/investigate` body `AiInvestigateRequest` → SSE (`text/event-stream`) of `AiRunEvent`. The response
    header `X-Iris-Run-Id` carries the run id, and the first event is always `run` with the same id and the limits in
@@ -1479,7 +1496,8 @@ interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPage
    conversation that run belongs to, oldest first, transcripts included. This is what the panel opens: showing
    one turn as if it were the conversation is the context loss threads exist to fix. Grouped by the stored
    `threadId`, never by walking `parentId` — a walk breaks the moment retention prunes a middle turn.
-- `DELETE /api/ai/runs/{id}` → `{ok:true, runId}` (404 unknown) — delete ONE conversation. The case artefacts it
+- `DELETE /api/ai/runs/{id}` → `{ok:true, runId}` (404 unknown) — delete ONE conversation. One that is still
+   running is asked to stop. The case artefacts it
    created are untouched; `/undo` is the tool for those. `DELETE /api/ai/runs` → `{ok:true, removed:number}` clears
    the whole history.
 - `GET  /api/ai/live` → SSE (`text/event-stream`), one stream for the WHOLE workspace, kept open for the app's

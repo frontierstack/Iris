@@ -156,6 +156,9 @@ function facetForm(text: string): ParsedSummary | null {
   return { kind: 'facets', headline, facets, scope, notes: notes.filter(Boolean), more: '' };
 }
 
+/** A line that is markdown structure (heading, list, quote, table, code fence), so never the headline. */
+const MD_LINE = /^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||```)/;
+
 /** Two or more `Key: value` lines (optionally bulleted or bold) make cards; everything else is kept. */
 const KV_LINE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([A-Za-z][A-Za-z0-9 /&'()-]{0,40}?)(?:\*\*)?\s*:(?:\*\*)?\s+(\S.*)$/;
 function keyValueForm(text: string): ParsedSummary | null {
@@ -170,7 +173,7 @@ function keyValueForm(text: string): ParsedSummary | null {
     else if (l.trim()) other.push(l);
   });
   // The first plain line is the headline; a heading only when there is nothing else to lead with.
-  const firstProse = other.findIndex((l) => !/^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(l));
+  const firstProse = other.findIndex((l) => !MD_LINE.test(l));
   let headline = '';
   if (firstProse >= 0) {
     const ss = sentences(other[firstProse]!.trim());
@@ -251,17 +254,18 @@ export function parseSummary(raw: string): ParsedSummary {
   if (!oneBlock) {
     // Markdown: lead with the first plain sentence; the rest renders as markdown behind the disclosure.
     const lines = text.split('\n');
-    const i = lines.findIndex((l) => l.trim() && !/^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||```)/.test(l));
+    const i = lines.findIndex((l) => l.trim() && !MD_LINE.test(l));
     if (i < 0) return { ...EMPTY, kind: 'markdown', more: text };
-    const ss = sentences(lines[i]!.trim());
-    const tail = ss.slice(1).join(' ');
-    lines.splice(i, 1, ...(tail ? [tail] : []));
+    const lead = lines[i]!.trim();
     // the facet shape can still be the first paragraph of a longer note
-    const f = facetForm(lines[i] ?? '');
-    if (f && !tail) {
+    const f = facetForm(lead);
+    if (f) {
       lines.splice(i, 1);
       return { ...f, more: lines.join('\n').trim() };
     }
+    const ss = sentences(lead);
+    const tail = ss.slice(1).join(' ');
+    lines.splice(i, 1, ...(tail ? [tail] : []));
     return { ...EMPTY, kind: 'markdown', headline: ss[0] ?? '', more: lines.join('\n').trim() };
   }
   const boxed = proseForm(text);

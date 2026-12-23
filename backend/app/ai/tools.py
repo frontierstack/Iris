@@ -3567,6 +3567,13 @@ def _delegate_investigation(args: dict[str, Any], ctx: RunContext) -> dict[str, 
         tasks.append({"name": _s(src.get("name"), 60).strip() or f"agent{i}",
                       "objective": objective,
                       "focus": _s(src.get("focus"), 400).strip()})
+    # the roster, the run's record and the reports all tell agents apart by name
+    taken: set[str] = set()
+    for t in tasks:
+        base, n = t["name"], 2
+        while t["name"].lower() in taken:
+            t["name"], n = f"{base} {n}", n + 1
+        taken.add(t["name"].lower())
     if raw and not tasks:
         # NAME THE KEY. Everything below reports "you sent 0 tasks", which a model reads as "this
         # tool is unavailable" rather than "you spelled the key wrong" - so it stops delegating and

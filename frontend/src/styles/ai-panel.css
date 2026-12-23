@@ -1347,6 +1347,10 @@ a.aic__pill { display: inline-block; text-decoration: none; }
 .pedit__form { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
 .pedit__text { min-height: 200px; resize: vertical; font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; }
 .pedit__confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   font-size: var(--fs-base);
   color: var(--muted);
   line-height: 1.5;

@@ -78,6 +78,7 @@ PROSE_ARG_KEYS = frozenset({"text", "summary", "why", "description", "note", "no
 MAX_PROSE_ARG = 6000
 MAX_THREAD_RUNS = 24          # turns of ONE conversation returned at once (see `thread()`)
 
+WRITE_TRIES = 40              # quarter-second tries of the background save before it says it failed
 FLUSH_EVERY = 1.0             # seconds — deltas arrive per token; the file is not rewritten per token
 
 TERMINAL = ("done", "stopped", "error")
@@ -97,13 +98,17 @@ def _clip_args(args: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
         return {}
     out: dict[str, Any] = {}
-    used = 0
+    used, prose = 0, 2 * MAX_PROSE_ARG       # prose has its own budget: a long note must not cost its ids
     for k, v in args.items():
-        if used >= MAX_ARGS_CHARS:
-            break
         if isinstance(v, str) and k in PROSE_ARG_KEYS:
-            sv: Any = _clip(v, MAX_PROSE_ARG)
-        elif isinstance(v, (str, int, float, bool)) or v is None:
+            if prose > 0:
+                out[k] = _clip(v, min(MAX_PROSE_ARG, prose))
+                prose -= len(out[k])
+            continue
+        if used >= MAX_ARGS_CHARS:
+            continue
+        sv: Any
+        if isinstance(v, (str, int, float, bool)) or v is None:
             sv = _clip(v, 200) if isinstance(v, str) else v
         elif isinstance(v, list):
             # A LIST OF OBJECTS IS NOT A LIST OF STRINGS. `_clip` calls str(), so the delegation's
@@ -141,6 +146,12 @@ class HistoryStore:
         self._writer: Optional[threading.Thread] = None
         self._wake = threading.Event()
         self._suppress_write = False          # set by clear_all; cleared by the next real save
+        # Saves are numbered when they are serialised and written one at a time, so an older one still
+        # on its way in the background writer can never replace a newer one (a finished run came back
+        # as "interrupted" after a restart).
+        self._io = threading.Lock()
+        self._save_no = 0
+        self._saved_no = 0
 
     # ------------------------------------------------------------- persistence
     @staticmethod
@@ -188,7 +199,7 @@ class HistoryStore:
             return None
 
     @staticmethod
-    def _write_blob(path: Path, blob: str) -> None:
+    def _write_blob(path: Path, blob: str) -> bool:
         # A PRIVATE tmp name, not the shared `history.tmp`: the background writer and a forced save can
         # both be in here at once, and on Windows `replace()` raises PermissionError while another
         # thread holds the same file — the library index learned this the expensive way.
@@ -197,12 +208,27 @@ class HistoryStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(blob, encoding="utf-8")
             tmp.replace(path)
+            return True
         except OSError:
             try:
                 tmp.unlink()
             except OSError:
                 pass
-            return
+            return False
+
+    def _numbered_locked(self) -> tuple[Optional[str], int]:
+        self._save_no += 1
+        return self._prune_locked(), self._save_no
+
+    def _write(self, path: Path, blob: str, number: int) -> bool:
+        """False only when the file could not be replaced (on Windows: something has it open)."""
+        with self._io:
+            if number <= self._saved_no:
+                return True
+            if self._write_blob(path, blob) is False:
+                return False
+            self._saved_no = number
+            return True
 
     def _writer_loop(self) -> None:
         """Drains the throttled save off the caller's thread, coalescing whatever landed while it wrote."""
@@ -210,10 +236,16 @@ class HistoryStore:
             self._wake.wait()
             self._wake.clear()
             with self.lock:
-                blob = None if self._suppress_write else self._prune_locked()
+                blob, number = (None, 0) if self._suppress_write else self._numbered_locked()
                 path = self._path()
-            if blob is not None:
-                self._write_blob(path, blob)
+            if blob is None:
+                continue
+            for _ in range(WRITE_TRIES):
+                if self._write(path, blob, number):
+                    break
+                time.sleep(0.25)
+            else:
+                print(f"[ai-history] could not save {path.name}: another program is holding it open")
 
     def _schedule_locked(self) -> None:
         if self._writer is None or not self._writer.is_alive():
@@ -241,10 +273,11 @@ class HistoryStore:
             self._dirty_since = time.time()   # stamped BEFORE, so the throttle holds while the write runs
             self._schedule_locked()
             return
-        blob = self._prune_locked()
+        blob, number = self._numbered_locked()
         if blob is None:
             return
-        self._write_blob(self._path(), blob)
+        if not self._write(self._path(), blob, number):
+            self._schedule_locked()           # the background writer retries; this thread must not wait
         self._dirty_since = time.time()
 
     def _touch_locked(self, rec: dict[str, Any]) -> None:
@@ -313,8 +346,9 @@ class HistoryStore:
     def _append_locked(self, rec: dict[str, Any], entry: dict[str, Any]) -> None:
         tr = rec["transcript"]
         if len(tr) >= MAX_ENTRIES:
+            # the OLDEST goes: the panel follows the end of a run, and the report is its last line
             rec["transcriptTruncated"] = True
-            return
+            del tr[: len(tr) - MAX_ENTRIES + 1]
         # bound every field BEFORE it lands: one tool call with a 200 kB argument blob must not be
         # able to push the whole file past its byte cap on its own
         if entry.get("kind") == "tool":
@@ -342,10 +376,18 @@ class HistoryStore:
             if rec is None or not text:
                 return
             tr = rec["transcript"]
-            if tr and tr[-1].get("kind") == "text" and len(tr[-1].get("text") or "") < MAX_TEXT:
-                tr[-1]["text"] = _clip((tr[-1].get("text") or "") + text, MAX_TEXT)
-            else:
-                self._append_locked(rec, {"kind": "text", "text": _clip(text, MAX_TEXT)})
+            # A line past MAX_TEXT continues in a new entry - at the next line break, so the panel does
+            # not show a word cut in two - and nothing is dropped.
+            while text:
+                have = len(tr[-1].get("text") or "") if tr and tr[-1].get("kind") == "text" else 0
+                if not have or have >= 2 * MAX_TEXT or (have >= MAX_TEXT and tr[-1]["text"].endswith("\n")):
+                    self._append_locked(rec, {"kind": "text", "text": text[:MAX_TEXT]})
+                    text = text[MAX_TEXT:]
+                    continue
+                cut = text.find("\n", max(0, MAX_TEXT - have)) + 1
+                take = min(cut or len(text), 2 * MAX_TEXT - have)
+                tr[-1]["text"] += text[:take]
+                text = text[take:]
             self._touch_locked(rec)
             self._save_locked(force=False)   # throttled: this is called once per token
 
@@ -555,8 +597,11 @@ class HistoryStore:
             self._ensure_loaded()
             if run_id not in self._runs:
                 return False
+            # A run still at work has to be stopped: without its record it can be neither stopped nor
+            # reverted, and it would go on writing to the case.
+            if not self.request_stop(run_id):
+                self._forget_stop_locked(run_id)
             del self._runs[run_id]
-            self._forget_stop_locked(run_id)
             self._save_locked()
             return True
 
@@ -570,14 +615,18 @@ class HistoryStore:
         with self.lock:
             self._ensure_loaded()
             n = len(self._runs)
-            self._runs = {}
             self._stop.clear()
             self._stop_order.clear()
+            for run_id in self._runs:
+                self.request_stop(run_id)       # as in delete(): it must not write into the empty workspace
+            self._runs = {}
             # A throttled save may already be in flight on the writer thread; without this it would
             # take the lock the moment this returns and write `{"runs": []}` straight back, leaving a
             # file behind that "clear all data" said it had removed.
             self._suppress_write = True
             self._wake.clear()
+            with self._io:
+                self._saved_no = self._save_no
             try:
                 self._path().unlink(missing_ok=True)
                 for tmp in self._dir().glob("history.*.tmp"):
@@ -631,7 +680,7 @@ def _blank(run_id: str) -> dict[str, Any]:
             "startedAt": "", "endedAt": "", "updatedAt": "", "state": "running", "reason": "",
             "steps": 0, "toolCalls": 0, "answer": "", "error": "", "interrupted": False,
             "actions": [], "unverifiedCitations": [], "transcript": [], "seq": 0,
-            "transcriptTruncated": False, "stop": False}
+            "transcriptTruncated": False, "stop": False, "checkpoint": None}
 
 
 def _copy(rec: dict[str, Any]) -> dict[str, Any]:

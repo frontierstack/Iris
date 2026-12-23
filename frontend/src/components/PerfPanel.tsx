@@ -33,23 +33,24 @@ function LineChart({ series, height = 84, ymax, unit, fill = true }: { series: S
         </g>
       ))}
       {series.map((s) => {
-        const pts: string[] = [];
         let d = '';
-        let open = false;
+        let area = '';
+        let from = '';   // where the current unbroken run began; '' between runs
+        let last = '';
+        const close = () => { if (from) area += ` L${last} ${y(0)} L${from} ${y(0)} Z`; from = ''; };
         s.values.forEach((v, i) => {
-          if (v == null) { open = false; return; }
-          const px = x(i + (n - s.values.length));
-          const py = y(v);
-          d += (open ? ' L' : ' M') + px.toFixed(1) + ' ' + py.toFixed(1);
-          pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
-          open = true;
+          if (v == null) { close(); return; }
+          const px = x(i + (n - s.values.length)).toFixed(1);
+          const step = `${from ? ' L' : ' M'}${px} ${y(v).toFixed(1)}`;
+          d += step;
+          area += step;
+          from ||= px;
+          last = px;
         });
-        const first = pts[0]?.split(',')[0];
-        const last = pts[pts.length - 1]?.split(',')[0];
-        const area = fill && first && last ? `${d} L${last} ${y(0)} L${first} ${y(0)} Z` : '';
+        close();
         return (
           <g key={s.key}>
-            {area && <path d={area} fill={s.color} opacity={0.12} />}
+            {fill && area && <path d={area} fill={s.color} opacity={0.12} />}
             <path d={d} fill="none" stroke={s.color} strokeWidth={1.6} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           </g>
         );
@@ -100,7 +101,7 @@ export function PerfPanel({ compact = false }: { compact?: boolean }) {
   const util = useMemo<Series[]>(() => [
     { key: 'gpu', label: 'GPU util', color: 'var(--accent)', values: samples.map((s) => gpu(s)?.util ?? null), unit: '%' },
     { key: 'mem', label: 'GPU mem bus', color: 'var(--sev-medium)', values: samples.map((s) => gpu(s)?.memUtil ?? null), unit: '%' },
-    { key: 'cpu', label: 'process CPU', color: 'var(--sev-high)', values: samples.map((s) => (s.cpuPct == null ? null : Math.min(100, s.cpuPct))), unit: '%' },
+    { key: 'cpu', label: 'process CPU', color: 'var(--sev-high)', values: samples.map((s) => s.cpuPct ?? null), unit: '%' },
   ], [samples]);
   const memMB = useMemo<Series[]>(() => [
     { key: 'vram', label: 'VRAM used', color: 'var(--accent)', values: samples.map((s) => gpu(s)?.memUsedMB ?? null) },
@@ -114,6 +115,11 @@ export function PerfPanel({ compact = false }: { compact?: boolean }) {
     { key: 'eps', label: 'events / s parsed', color: 'var(--accent)', values: samples.map((s) => s.eventsPerSec) },
   ], [samples]);
   const vramTotal = cur?.gpus[gpuIdx]?.memTotalMB ?? 0;
+  // Process CPU counts every core (400% = four busy) and process memory can exceed the card's, so both
+  // axes grow to hold the highest sample instead of drawing it flat along the top.
+  const peak = (pick: (s: MetricSample) => number | null | undefined) => Math.max(0, ...samples.map((s) => pick(s) ?? 0));
+  const cpuPeak = peak((s) => s.cpuPct);
+  const rssPeak = peak((s) => s.rssMB);
   const g0 = cur?.gpus[gpuIdx];
 
   return (
@@ -148,8 +154,8 @@ export function PerfPanel({ compact = false }: { compact?: boolean }) {
       </div>
 
       <div className="perf__grid">
-        <Chart title="Utilization" legend={util}><LineChart series={util} ymax={100} unit="%" /></Chart>
-        <Chart title="Memory (MB)" legend={memMB}><LineChart series={memMB} ymax={vramTotal > 0 ? vramTotal : undefined} /></Chart>
+        <Chart title="Utilization" legend={util}><LineChart series={util} ymax={cpuPeak > 100 ? niceCeil(cpuPeak) : 100} unit="%" /></Chart>
+        <Chart title="Memory (MB)" legend={memMB}><LineChart series={memMB} ymax={vramTotal > 0 && rssPeak <= vramTotal ? vramTotal : undefined} /></Chart>
         <Chart title="Thermal / power" legend={thermal}><LineChart series={thermal} fill={false} /></Chart>
         <Chart title="Parse throughput (events/s)" legend={thr}><LineChart series={thr} /></Chart>
       </div>

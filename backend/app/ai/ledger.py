@@ -56,7 +56,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-import orjson
 
 from . import eventids
 from .loopguard import call_key
@@ -166,6 +165,38 @@ class Lead:
 
 def _norm(value: Any) -> str:
     return _WS.sub(" ", str(value or "")).strip()
+
+
+_ESCAPED = re.compile(r"\\(.)")
+
+
+def _strings_in(args: Any, out: Optional[list[str]] = None) -> list[str]:
+    """Every string in an argument tree, lower-cased - and again with backslash escapes removed, because
+    a path or a DOMAIN\\user reaches a query escaped (`C\\:\\\\Temp`) and a note plain."""
+    if out is None:
+        out = []
+    if isinstance(args, dict):
+        for v in args.values():
+            _strings_in(v, out)
+    elif isinstance(args, (list, tuple)):
+        for v in args:
+            _strings_in(v, out)
+    elif isinstance(args, str) and args:
+        low = args.lower()
+        out.append(low)
+        if "\\" in low:
+            out.append(_ESCAPED.sub(r"\1", low))
+    return out
+
+
+def _mentions(value: str, texts: Iterable[str]) -> bool:
+    """Do these (lower-cased) texts name `value` ITSELF - `10.0.0.1`, not the start of `10.0.0.100`?"""
+    v = value.lower()
+    hits = [t for t in texts if v in t]
+    if not v or not hits:
+        return False
+    whole = re.compile(r"(?<![\w.-])" + re.escape(v) + r"(?![\w-]|\.\w)")
+    return any(whole.search(t) for t in hits)
 
 
 def _lead_key(kind: str, value: str) -> str:
@@ -382,8 +413,9 @@ class Ledger:
         self.shed_calls = 0
         self.shed_leads = 0
         self.shed_findings = 0
-        self._seen_values: set[str] = set()   # every value any call has ASKED about, lower-cased
-        self._written: set[str] = set()       # every value a WRITE has carried (args, or its summary)
+        # What every call has asked and every write has said, as texts (a dict is an ordered set)
+        self._asked: dict[str, None] = {}
+        self._written: dict[str, None] = {}
         self._cited: set[str] = set()         # every id a write has cited
         self.writers: frozenset[str] = frozenset(writers) if writers is not None else _WRITE_HINT
 
@@ -423,11 +455,11 @@ class Ledger:
             self.writes.append(line)
         # The summary names what was written ("recorded indicator domain:evil.fun"), so a finding
         # about that value is on the case — this is the only signal `from_records` has.
-        summary = str(action.get("summary") or "").lower()
-        if summary:
-            for f in self.findings.values():
-                if f.state == "open" and f.value.lower() in summary:
-                    f.state = "recorded"
+        summary = _strings_in(action.get("summary"))
+        self._written.update(dict.fromkeys(summary))
+        for f in self.findings.values():
+            if f.state == "open" and _mentions(f.value, summary):
+                f.state = "recorded"
 
     # ------------------------------------------------------------ findings
     def add_finding(self, kind: str, value: Any, hits: int, ids: list[str], tool: str,
@@ -445,8 +477,7 @@ class Ledger:
                 if i not in f.ids and len(f.ids) < 12:
                     f.ids.append(i)
             return
-        low = v.lower()
-        recorded = low in self._written or any(i in self._cited for i in ids)
+        recorded = _mentions(v, self._written) or any(i in self._cited for i in ids)
         self.findings[key] = Finding(key=key, kind=kind, value=v, hits=hits, ids=list(ids),
                                      tool=tool, step=step, weight=weight,
                                      state="recorded" if recorded else "open")
@@ -474,7 +505,7 @@ class Ledger:
             # Seen again by another call: it is more central than the first sighting suggested.
             self.leads[key].weight = max(self.leads[key].weight, weight)
             return
-        state = "followed" if v.lower() in self._seen_values else "open"
+        state = "followed" if _mentions(v, self._asked) else "open"
         self.leads[key] = Lead(key=key, kind=kind, value=v, why=why,
                                weight=weight * _KIND_WEIGHT.get(kind, 1.0), step=step, state=state,
                                closed_by="already looked at when it was first seen" if state == "followed" else "")
@@ -513,13 +544,12 @@ class Ledger:
             drop = len(self.checkpoints) - MAX_CHECKPOINTS
             self.checkpoints = self.checkpoints[drop:]
             self.shed_checkpoints += drop
-        text = " ".join(d).lower()
+        text = _strings_in(d)
         closed = 0
-        if text:
-            for lead in self.leads.values():
-                if lead.state == "open" and lead.value.lower() in text:
-                    lead.state, lead.closed_by = "followed", f"checkpoint #{self.checkpoint_seq}"
-                    closed += 1
+        for lead in self.leads.values():
+            if lead.state == "open" and _mentions(lead.value, text):
+                lead.state, lead.closed_by = "followed", f"checkpoint #{self.checkpoint_seq}"
+                closed += 1
         return {"saved": True, "checkpoint": self.checkpoint_seq, "closedLeads": closed}
 
     def done_items(self) -> list[str]:
@@ -531,12 +561,15 @@ class Ledger:
                     out.append(d)
         return out
 
-    def render_checkpoints(self, limit: int = RENDER_CHECKPOINTS) -> str:
+    def render_checkpoints(self, limit: int = RENDER_CHECKPOINTS, max_chars: int = 0) -> str:
         """The checkpoints section, or '' when the model has declared none.
 
         The DONE items of EVERY checkpoint are listed (they are short and they are the point — a
         finished line of enquiry must never fall out of the record), while only the LATEST
         checkpoint's NEXT list is shown: an older plan has been acted on or superseded.
+
+        Over `max_chars` the plan stays, then the newest DONE items, then the newest conclusions; what
+        was left out is counted.
         """
         if not self.checkpoints:
             return ""
@@ -547,14 +580,21 @@ class Ledger:
             lines.insert(0, f"- ({len(done) - 40} earlier finished item(s) not listed — also done)")
         if self.shed_checkpoints:
             lines.insert(0, f"- ({self.shed_checkpoints} older checkpoint(s) summarised away; their work is done)")
-        out = H_CHECKPOINTS + ("\n".join(lines) if lines else "- (no item marked done yet)")
-        known = [c.established for c in self.checkpoints[-limit:] if c.established]
-        if known:
-            out += "\nCONCLUDED:\n" + "\n".join(f"- {k}" for k in known)
-        if latest.next:
-            out += (f"\nYOUR PLAN AT CHECKPOINT #{latest.n} — resume HERE:\n"
-                    + "\n".join(f"{i + 1}. {x}" for i, x in enumerate(latest.next)))
-        return out
+        lines = lines or ["- (no item marked done yet)"]
+        known = [f"- {c.established}" for c in self.checkpoints[-limit:] if c.established]
+        h_plan = f"\nYOUR PLAN AT CHECKPOINT #{latest.n} — resume HERE:\n"
+        plan = [f"{i + 1}. {x}" for i, x in enumerate(latest.next)]
+        out = H_CHECKPOINTS + "\n".join(lines) + (H_KNOWN + "\n".join(known) if known else "")
+        tail = h_plan + "\n".join(plan) if plan else ""
+        if not max_chars or len(out) + len(tail) <= max_chars:
+            return out + tail
+        if plan:
+            tail = _squeeze(h_plan, plan, max_chars // 2)
+        room = max_chars - len(tail)
+        out = _squeeze(H_CHECKPOINTS, lines, room * 2 // 3 if known else room, newest=True)
+        if known and room - len(out) > 80:
+            out += _squeeze(H_KNOWN, known, room - len(out), newest=True)
+        return out + tail
 
     # ------------------------------------------------------------ prior answers
     def prior_call(self, name: str, args: dict[str, Any], state: str) -> Optional[Call]:
@@ -598,25 +638,30 @@ class Ledger:
                      "checkpoints": self.shed_checkpoints},
         }
 
-    def merge_state(self, state: Any, prior: str = "an earlier turn") -> None:
+    def merge_state(self, state: Any, prior: str = "an earlier turn", *, later: bool = False) -> None:
         """Fold a persisted snapshot in, every item marked as coming from `prior`.
 
         Never overwrites what this ledger already holds: a live observation is newer than any
-        snapshot. Malformed input is skipped item by item — the ledger is bookkeeping and may never
-        be the thing that fails a run (see `_rows`).
+        snapshot. `later` is the exception (`from_records`, oldest turn first): each turn starts from
+        the ledger of the ones before it, so its snapshot is the newer word on the same call, lead or
+        finding, and its checkpoints repeat theirs. Malformed input is skipped item by item — the
+        ledger is bookkeeping and may never be the thing that fails a run (see `_rows`).
         """
         if not isinstance(state, dict):
             return
         for c in state.get("calls") or []:
             try:
                 k = str(c["k"])
-                if k in self.calls:
+                held = self.calls.get(k)
+                if held is not None and not later:
                     continue
+                # asked again in that turn: its label. Only carried through it: the label it had.
+                label = held.prior if held is not None and c.get("prior") else str(c.get("prior") or prior)
                 self.calls[k] = Call(name=str(c.get("name") or "tool"), args=str(c.get("args") or ""),
                                      gist=str(c.get("gist") or ""), n=int(c.get("n") or 1),
                                      step=int(c.get("step") or 0), ok=c.get("ok") is not False,
                                      productive=c.get("productive") is not False,
-                                     state=str(c.get("state") or ""), prior=str(c.get("prior") or prior))
+                                     state=str(c.get("state") or ""), prior=label)
             except (KeyError, TypeError, ValueError):
                 continue
         self._shed_calls()
@@ -624,7 +669,7 @@ class Ledger:
             try:
                 kind, value = str(l["kind"]), _norm(l["value"])
                 key = _lead_key(kind, value)
-                if not value or key in self.leads:
+                if not value or (key in self.leads and not later):
                     continue
                 self.leads[key] = Lead(key=key, kind=kind, value=value, why=str(l.get("why") or ""),
                                        weight=float(l.get("weight") or 1.0), step=int(l.get("step") or 0),
@@ -637,7 +682,7 @@ class Ledger:
             try:
                 kind, value = str(f["kind"]), _norm(f["value"])
                 key = _lead_key(kind, value)
-                if not value or key in self.findings:
+                if not value or (key in self.findings and not later):
                     continue
                 self.findings[key] = Finding(key=key, kind=kind, value=value, hits=int(f.get("hits") or 0),
                                              ids=[str(i) for i in (f.get("ids") or [])][:12],
@@ -647,36 +692,37 @@ class Ledger:
             except (KeyError, TypeError, ValueError):
                 continue
         self._shed_findings()
-        for c in state.get("checkpoints") or []:
-            try:
-                self.checkpoint_seq += 1
-                self.checkpoints.append(Checkpoint(
-                    n=self.checkpoint_seq, step=int(c.get("step") or 0), done=_items(c.get("done")),
-                    next=_items(c.get("next")), established=_clip(c.get("established"), 600),
-                    prior=str(c.get("prior") or prior)))
-            except (TypeError, ValueError, AttributeError):
-                continue
+        rows = state.get("checkpoints") if isinstance(state.get("checkpoints"), list) else []
         shed = state.get("shed") if isinstance(state.get("shed"), dict) else {}
         try:
-            self.shed_checkpoints += max(0, int(shed.get("checkpoints") or 0))
+            theirs = len(rows) + max(0, int(shed.get("checkpoints") or 0))
         except (TypeError, ValueError):
-            pass
-        if len(self.checkpoints) > MAX_CHECKPOINTS:
-            drop = len(self.checkpoints) - MAX_CHECKPOINTS
-            self.checkpoints = self.checkpoints[drop:]
-            self.shed_checkpoints += drop
+            theirs = len(rows)
+        ever = max(theirs, len(self.checkpoints) + self.shed_checkpoints)
+        have = {(tuple(c.done), tuple(c.next), c.established) for c in self.checkpoints}
+        for c in rows:
+            try:
+                new = Checkpoint(n=self.checkpoint_seq + 1, step=int(c.get("step") or 0),
+                                 done=_items(c.get("done")), next=_items(c.get("next")),
+                                 established=_clip(c.get("established"), 600), prior=str(c.get("prior") or prior))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if (tuple(new.done), tuple(new.next), new.established) in have:
+                continue
+            self.checkpoint_seq = new.n
+            self.checkpoints.append(new)
+        ever = max(ever, len(self.checkpoints))
+        self.checkpoints = self.checkpoints[-MAX_CHECKPOINTS:]
+        self.shed_checkpoints = ever - len(self.checkpoints)
 
     def render_carry(self, max_chars: int = 3000) -> str:
         """What a FOLLOW-UP turn needs from the ledger that the transcript record cannot give it:
         the checkpoints, the findings not yet on the case, and the open leads. NOT the calls —
         `continuation._calls_of` already lists every one, and printing them twice is the cost the
         ledger exists to avoid."""
-        parts = [p for p in (self.render_checkpoints(), self.render_unrecorded(),
-                             self.render_leads()) if p]
-        if not parts:
-            return ""
-        block = H_CARRY + "\n".join(parts)
-        return block if len(block) <= max_chars else block[: max_chars - 1] + "…"
+        parts = self._share([self.render_checkpoints, self.render_unrecorded, self.render_leads],
+                            max_chars - len(H_CARRY))
+        return H_CARRY + "\n".join(parts) if parts else ""
 
     # ------------------------------------------------------------ rendering
     def render(self, *, max_chars: int = 4000, leads: int = RENDER_LEADS,
@@ -706,16 +752,42 @@ class Ledger:
         block = "\n".join(parts)
         if len(block) <= max_chars:
             return block
-        # The OPEN LEADS and the UNRECORDED FINDINGS are what the run does next, so they survive a
-        # squeeze and the call list is what gives way — shortened from the least informative end,
-        # never silently.
-        room = max(400, max_chars - len(H_LEDGER) - len(opened) - len(found) - len(marks) - 200)
-        work = self.render_work(calls, max_chars=room)
-        parts = ([H_LEDGER] + ([marks] if marks else []) + ([H_DONE + work] if work else [])
-                 + ([found] if found else []) + [opened or H_NO_LEADS])
-        return "\n".join(parts)[:max_chars]
+        # The call list gives way first (never below a quarter of the block), then the longest of the
+        # other sections. Every section keeps its place and says how much of it is not listed.
+        room = max_chars - len(H_LEDGER) - 4
+        keep = min(len(H_DONE) + len(work), max(400, room // 4)) if work else 0
 
-    def render_unrecorded(self, limit: int = RENDER_FINDINGS, floor: float = FINDING_WEIGHT_FLOOR) -> str:
+        def wrote(max_chars: int = 0) -> str:
+            rows = ["- " + w for w in self.writes[-30:]]
+            return _squeeze(H_WROTE, rows, max_chars or 1 << 30, newest=True) if rows else ""
+
+        rest = self._share([self.render_checkpoints, wrote, self.render_unrecorded,
+                            lambda max_chars=0: self.render_leads(leads, max_chars=max_chars) or H_NO_LEADS],
+                           room - keep)
+        if work:
+            left = room - sum(len(p) + 1 for p in rest) - len(H_DONE)
+            rest.insert(1 if marks else 0, H_DONE + self.render_work(calls, max_chars=max(200, left)))
+        return "\n".join([H_LEDGER] + rest)[:max_chars]
+
+    @staticmethod
+    def _share(sections: list[Any], room: int) -> list[str]:
+        """Render each section, the long ones cut back equally until the lot fits in `room`."""
+        full = [(f, f()) for f in sections]
+        full = [(f, text) for f, text in full if text]
+        room -= len(full)
+        if sum(len(text) for _f, text in full) <= room:
+            return [text for _f, text in full]
+        cap, left = room, room
+        by_size = sorted((len(text) for _f, text in full))
+        for i, size in enumerate(by_size):
+            cap = left // (len(by_size) - i)
+            if size > cap:
+                break
+            left -= size
+        return [text if len(text) <= cap else f(max_chars=cap) for f, text in full]
+
+    def render_unrecorded(self, limit: int = RENDER_FINDINGS, floor: float = FINDING_WEIGHT_FLOOR,
+                          max_chars: int = 0) -> str:
         """The FOUND BUT NOT YET ON THE CASE section, or nothing when everything found is written.
 
         STRONG findings only. A count or a breakdown over a query is already on its own line under
@@ -730,33 +802,30 @@ class Ledger:
         lines = [f"{i + 1}. {f.line()}" for i, f in enumerate(shown)]
         if len(open_) > len(shown):
             lines.append(f"… and {len(open_) - len(shown)} more.")
-        return H_UNRECORDED + "\n".join(lines)
+        return _squeeze(H_UNRECORDED, lines, max_chars or 1 << 30)
 
     def render_work(self, limit: int = RENDER_CALLS, max_chars: int = 0) -> str:
         if not self.calls:
             return ""
         ordered = sorted(self.calls.values(), key=lambda c: (-c.weight(), c.step))
         shown = ordered[:limit]
+        if max_chars:
+            left = max_chars - 160          # the note below
+            for n, c in enumerate(shown):
+                left -= len(c.line()) + 1
+                if left < 0:
+                    shown = shown[:n]
+                    break
         dropped = len(ordered) - len(shown)
         lines = [c.line() for c in sorted(shown, key=lambda c: c.step)]
-        if max_chars:
-            out: list[str] = []
-            used = 0
-            for line in lines:
-                if used + len(line) + 1 > max_chars:
-                    dropped += len(lines) - len(out)
-                    break
-                out.append(line)
-                used += len(line) + 1
-            lines = out
         if dropped > 0 or self.shed_calls:
-            names = sorted({c.name for c in ordered[len(lines):]})
+            names = sorted({c.name for c in ordered[len(shown):]})
             lines.append(f"({dropped + self.shed_calls} further call(s) not listed"
                          + (": " + ", ".join(names[:10]) if names else "")
                          + " — they were made and answered; ask something NEW.)")
         return "\n".join(lines)
 
-    def render_leads(self, limit: int = RENDER_LEADS) -> str:
+    def render_leads(self, limit: int = RENDER_LEADS, max_chars: int = 0) -> str:
         opened = self.open_leads()
         if not opened:
             return ""
@@ -766,29 +835,24 @@ class Ledger:
             lines.append(f"… and {len(opened) - len(shown)} more.")
         done = sum(1 for l in self.leads.values() if l.state != "open")
         tail = f"\n({done} lead(s) already followed or ruled out.)" if done else ""
-        return H_OPEN + "\n".join(lines) + tail
+        return _squeeze(H_OPEN, lines, (max_chars or 1 << 30) - len(tail)) + tail
 
     # ------------------------------------------------------------ internals
     def _close_from_args(self, name: str, args: dict[str, Any]) -> None:
         """A call that NAMES a value has looked at it — every lead about it is closed.
 
-        Matched against the whole serialised argument blob rather than against one parameter: the
-        value can arrive as `query='entity:"10.0.0.5"'`, as `entities:[...]`, as `sourceId`, or
-        inside a batch of twelve queries, and enumerating those per tool is a list that would go
-        out of date the first time a tool grew a parameter.
+        Every string in the arguments counts, not one parameter: the value can arrive as
+        `query='entity:"10.0.0.5"'`, as `entities:[...]`, as `sourceId`, or inside a batch of twelve
+        queries, and enumerating those per tool is a list that would go out of date the first time a
+        tool grew a parameter.
         """
-        try:
-            blob = orjson.dumps(args).decode().lower()
-        except TypeError:
-            blob = str(args).lower()
+        texts = _strings_in(args)
         for lead in self.leads.values():
-            if lead.state == "open" and lead.value.lower() in blob:
+            if lead.state == "open" and _mentions(lead.value, texts):
                 lead.state = "followed"
                 lead.closed_by = name
-        # Remember the values this run has asked about, so a lead HARVESTED later for something
-        # already investigated does not come back as open work.
-        for token in _values_in(args):
-            self._seen_values.add(token)
+        # Remembered, so a lead HARVESTED later for something already investigated is not open work.
+        self._asked.update(dict.fromkeys(texts))
 
     def _harvest(self, name: str, args: dict[str, Any], result: Any, step: int) -> None:
         if not isinstance(result, dict):
@@ -842,21 +906,13 @@ class Ledger:
 
     def _record_from_args(self, args: dict[str, Any]) -> None:
         """A write that LANDED names what it put on the case: every open finding whose value or ids
-        appear anywhere in its arguments is recorded. The whole serialised blob, for the same reason
-        `_close_from_args` reads it: the value arrives as `value`, inside a note's text, inside a
-        `why`, or as one id among twenty in `eventIds`."""
-        try:
-            blob = orjson.dumps(args).decode().lower()
-        except TypeError:
-            blob = str(args).lower()
-        for token in _values_in(args):
-            self._written.add(token)
-        for i in _ids_in(args):
-            self._cited.add(i)
+        appear anywhere in its arguments is recorded: the value arrives as `value`, inside a note's
+        text, inside a `why`, or as one id among twenty in `eventIds`."""
+        texts, ids = _strings_in(args), _ids_in(args)
+        self._written.update(dict.fromkeys(texts))
+        self._cited |= ids
         for f in self.findings.values():
-            if f.state != "open":
-                continue
-            if f.value.lower() in blob or any(i.lower() in blob for i in f.ids):
+            if f.state == "open" and (_mentions(f.value, texts) or any(i.lower() in ids for i in f.ids)):
                 f.state = "recorded"
 
     def _harvest_findings(self, name: str, args: dict[str, Any], result: Any, step: int) -> None:
@@ -937,12 +993,15 @@ class Ledger:
             label = ("the previous turn" if i == len(recs) - 1 else f"turn {i + 1}")
             snap = rec.get("checkpoint")
             if isinstance(snap, dict):
-                led.merge_state(snap, prior=label)
+                led.merge_state(snap, prior=label, later=True)
             for e in rec.get("transcript") or []:
                 if e.get("kind") != "tool":
                     continue
                 args = e.get("args") if isinstance(e.get("args"), dict) else {}
                 name = str(e.get("name") or "tool")
+                led._close_from_args(name, args)
+                if name in led.writers and e.get("ok") is True:
+                    led._record_from_args(args)
                 key = call_key(name, args)
                 if key in led.calls:
                     if not isinstance(snap, dict):
@@ -986,8 +1045,27 @@ H_UNRECORDED = ("\nFOUND BUT NOT YET ON THE CASE — came back with hits, nothin
 # Short: it rides in every fold, every restart and every follow-up's brief.
 H_CHECKPOINTS = ("\nCHECKPOINTS — lines of enquiry YOU declared finished. They are DONE: do not re-check, "
                  "re-count or re-search any of them; build on them:\n")
+H_KNOWN = "\nCONCLUDED:\n"
 H_CARRY = ("CARRIED FORWARD FROM THE EARLIER TURNS' CHECKPOINT (kept by Iris outside the conversation):")
 _HEADERS = (H_DONE, H_WROTE, H_UNRECORDED, H_OPEN, H_CHECKPOINTS)
+
+
+def _squeeze(header: str, lines: list[str], room: int, newest: bool = False) -> str:
+    """`header` and as many whole lines as fit in `room` (the newest ones, or the first ones), with a
+    count of the rest."""
+    full = header + "\n".join(lines)
+    if len(full) <= room:
+        return full
+    left = room - len(header) - 30
+    kept: list[str] = []
+    for line in (reversed(lines) if newest else lines):
+        left -= len(line) + 1
+        if left < 0:
+            break
+        kept.append(line)
+    more = f"({len(lines) - len(kept)} more, not listed)"
+    kept = [more] + kept[::-1] if newest else kept + [more]
+    return header + "\n".join(kept)
 
 
 def _ids_in(args: Any, out: Optional[set[str]] = None) -> set[str]:
@@ -1071,16 +1149,3 @@ def _node_value(node_id: Any) -> str:
     return s
 
 
-def _values_in(args: Any, out: Optional[set[str]] = None) -> set[str]:
-    """Every scalar string in an argument tree, lower-cased — what this call looked at."""
-    if out is None:
-        out = set()
-    if isinstance(args, dict):
-        for v in args.values():
-            _values_in(v, out)
-    elif isinstance(args, (list, tuple)):
-        for v in args:
-            _values_in(v, out)
-    elif isinstance(args, str) and 0 < len(args) <= 160:
-        out.add(args.lower())
-    return out

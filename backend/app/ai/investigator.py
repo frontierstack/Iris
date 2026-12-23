@@ -333,6 +333,15 @@ SUMMARY_TOOLS = ("add_note", "update_case")
 AUTO_SUMMARY_MIN_CHARS = 400
 
 
+def _join_report(report: str, text: str) -> str:
+    """The run's answer after a closing check. The checks are sent once the report is written and
+    accept a one-line reply, so a short reply is added to the report and only a full one replaces it."""
+    a, b = report.strip(), text.strip()
+    if not a or a in b or (len(b) >= AUTO_SUMMARY_MIN_CHARS and len(b) * 2 >= len(a)):
+        return text
+    return f"{a}\n\n{b}" if b and b not in a else report
+
+
 def _env_int(name: str, default: int, cap: int) -> int:
     try:
         v = int(os.environ.get(name, "") or default)
@@ -1429,6 +1438,7 @@ async def investigate(store: Any, objective: str, run_id: str,
     partial_answer = ""      # the pieces of a cut-off final reply, joined when it finishes
     text_mode = False        # the provider is not doing native tool calling; we parsed the text form
     answer = ""
+    report = ""              # what was written before the last closing check (see _join_report)
     reason = "complete"
     state = "done"
     error = ""
@@ -1892,7 +1902,7 @@ async def investigate(store: Any, objective: str, run_id: str,
             # was a sampling accident and not an escalating failure.
             arg_failures = 0
             if runs.stop_requested(run_id):
-                answer = final_msg.get("content") or "".join(buf)
+                answer = _join_report(report, final_msg.get("content") or "".join(buf))
                 reason, state = "stopped", "stopped"
                 break
             if not final_msg:
@@ -1953,7 +1963,8 @@ async def investigate(store: Any, objective: str, run_id: str,
                     continue
                 if partial_answer and piece.strip().upper() == "DONE":
                     piece = ""
-                answer = partial_answer + piece
+                said = partial_answer + piece
+                answer = _join_report(report, said)
                 partial_answer = ""
                 # THE CASE IS THE POINT. A run that investigated and wrote nothing down leaves the
                 # analyst to re-key every finding by hand — reported as "didn't interact with the case
@@ -1973,6 +1984,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                         and est() < ceiling):
                     strong = [l for l in ledger.open_leads() if l.weight >= LEAD_WEIGHT_FLOOR]
                     if strong:
+                        report = answer
                         lead_checks += 1
                         shown = strong[:LEAD_SHOW]
                         body = "\n".join(f"  {i + 1}. {l.line()}" for i, l in enumerate(shown))
@@ -1994,6 +2006,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                         # the wrap-up manages. Losing the answer to ask for a write-up is a much
                         # worse trade than finishing with an unwritten case.
                         and est() < ceiling):
+                    report = answer
                     documented = True
                     document_checks += 1
                     # ...naming what the ledger saw come back with hits, so the write-up can be
@@ -2020,6 +2033,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                         and not runs.stop_requested(run_id)
                         and elapsed() < lim["maxSeconds"] and step < lim["maxSteps"]
                         and est() < ceiling):
+                    report = answer
                     summarised = True
                     summary_checks += 1
                     body, strong = _findings_block(ledger)
@@ -2043,6 +2057,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                         and not runs.stop_requested(run_id)
                         and elapsed() < lim["maxSeconds"] and step < lim["maxSteps"]
                         and est() < ceiling):
+                    report = answer
                     wrapup_listed = True
                     for f in strong:
                         f.nudged = True
@@ -2057,7 +2072,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                 # update the case:" with no call attached. That half-sentence became the final report
                 # and the summary note was never written. Ask for the call; past the bound, take the
                 # wrap-up turn so the analyst gets a real report rather than the fragment.
-                if _promises_action(answer) and not runs.stop_requested(run_id):
+                if _promises_action(said) and not runs.stop_requested(run_id):
                     if continue_nudges < lim["maxContinueNudges"]:
                         continue_nudges += 1
                         messages.append({"role": "user", "content": CONTINUE_WORK})
@@ -2598,7 +2613,7 @@ async def investigate(store: Any, objective: str, run_id: str,
             # never let an empty wrap-up erase what the run had already established - and a wrap-up
             # that is only call markup is empty once the markup is stripped
             if wrapped and (parse_text_tool_calls(wrapped)[0].strip() or not answer.strip()):
-                answer = wrapped
+                answer = _join_report(report, wrapped)
 
         if has_tool_call_syntax(answer):
             answer, attempted = parse_text_tool_calls(answer)
@@ -2632,7 +2647,9 @@ async def investigate(store: Any, objective: str, run_id: str,
         if (state == "done" and answer and _case_open(store) and not _has_summary(ctx.actions)
                 and tool_calls >= DOCUMENT_MIN_CALLS and len(answer) >= AUTO_SUMMARY_MIN_CHARS
                 and not runs.stop_requested(run_id)):
-            cited = [i for i in eventids.find(answer) if i not in unverified][:20]
+            # the report itself, without the one-line reply to a closing check that follows it
+            filed = report if len(report) >= AUTO_SUMMARY_MIN_CHARS and answer.startswith(report.strip()) else answer
+            cited = [i for i in eventids.find(filed) if i not in unverified][:20]
             if not cited:
                 seen: list[str] = []
                 for m in messages:
@@ -2645,7 +2662,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                     if len(seen) >= 20:
                         break
                 cited = seen
-            ok, result = await _run_tool("add_note", {"text": answer, "kind": "summary",
+            ok, result = await _run_tool("add_note", {"text": filed, "kind": "summary",
                                                       "title": "Summary", "citedEventIds": cited}, ctx)
             if ok and isinstance(result, dict) and result.get("action"):
                 HISTORY.note_action(run_id, result["action"])

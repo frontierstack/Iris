@@ -1,9 +1,10 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { DerivedState, Severity } from '../api/types';
 import { cx, sevVar } from '../utils/format';
 import { Icon } from './icons';
 import { useEscape } from '../hooks/useEscape';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useToast } from '../hooks/useToast';
 
 /* ───── Severity ───── */
@@ -154,14 +155,12 @@ export function ConfirmDialog({ open, title, text, confirmLabel = 'Confirm', dan
   // already took it: typing a note used to land on the "Post note" button.
   const box = useRef<HTMLDivElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (open && !box.current?.contains(document.activeElement)) confirm.current?.focus();
-  }, [open]);
+  useFocusTrap(box, open, confirm);
   if (!open) return null;
   // On <body>, so no row or panel it was opened from can clip it. React still bubbles its clicks to
   // that parent, and a result row would take one as "open this event" and drop the note being typed.
   return createPortal(
-    <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={box} onClick={(e) => e.stopPropagation()}>
+    <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={box} tabIndex={-1} onClick={(e) => e.stopPropagation()}>
       <div className="overlay" onClick={onCancel} />
       <div className="modal__box">
         <div className="modal__body">
@@ -189,11 +188,13 @@ export function Drawer({ open, title, sub, wide, onClose, children, footer, acti
   actions?: ReactNode;
 }) {
   useEscape(open, onClose);
+  const box = useRef<HTMLElement>(null);
+  useFocusTrap(box, open);
   if (!open) return null;
   return (
     <>
       <div className="overlay" onClick={onClose} />
-      <aside className={cx('drawer', wide && 'drawer--wide')} role="dialog" aria-modal="true">
+      <aside ref={box} tabIndex={-1} className={cx('drawer', wide && 'drawer--wide')} role="dialog" aria-modal="true">
         <div className="drawer__head">
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="drawer__title">{title}</div>

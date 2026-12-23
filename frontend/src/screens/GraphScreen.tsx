@@ -9,7 +9,6 @@ import { DerivedPauseActions } from '../components/Enrichment';
 import { Icon } from '../components/icons';
 import { BuildingState, EmptyState, ErrorState, Loading } from '../components/ui';
 import { qk, useCase, useGraph } from '../hooks/queries';
-import { useDebounce } from '../hooks/useDebounce';
 import { useScope } from '../hooks/useScope';
 import { useToast } from '../hooks/useToast';
 import { GraphSim } from '../utils/forceLayout';
@@ -70,6 +69,46 @@ const REL_LABEL: Record<Relation, string> = {
 };
 
 interface View { x: number; y: number; k: number }
+
+/** The part of the address that says what to graph. */
+const FILTER_KEYS = ['q', 'types', 'rel', 'min', 'deg', 'limit', 'links', 'hops', 'sources', 'co'];
+const filterKey = (sp: URLSearchParams) => FILTER_KEYS.map((k) => sp.get(k) ?? '').join('\u0000');
+const list = (sp: URLSearchParams, key: string) => (sp.get(key) ?? '').split(',').filter(Boolean);
+const atLeast = (sp: URLSearchParams, key: string, min: number, def: number) => Math.max(min, Number(sp.get(key) ?? def) || def);
+function readFilters(sp: URLSearchParams) {
+  // The URL wins when it names sources (a shared link must show what it says); otherwise the last
+  // selection made on this browser is restored. Without that, every visit came back to "Choose the
+  // logs to graph", which read as the graph never populating.
+  let sources = list(sp, 'sources');
+  if (!sources.length) try { sources = JSON.parse(localStorage.getItem(GRAPH_SOURCES_KEY) ?? '[]') as string[]; } catch { /* private mode */ }
+  return {
+    q: sp.get('q') ?? '',
+    types: list(sp, 'types').filter((t): t is EntityType => (ENTITY_TYPES as string[]).includes(t)),
+    rels: list(sp, 'rel').filter((r): r is Relation => (RELATIONS as string[]).includes(r)),
+    minCount: atLeast(sp, 'min', 1, 1),
+    minDegree: atLeast(sp, 'deg', 1, 1),
+    limit: atLeast(sp, 'limit', 10, DEFAULT_LIMIT),
+    maxEdges: atLeast(sp, 'links', 100, DEFAULT_MAX_EDGES),
+    hops: Math.min(4, atLeast(sp, 'hops', 1, 1)),
+    sources,
+    co: sp.get('co') === '1',
+  };
+}
+function writeFilters(sp: URLSearchParams, f: ReturnType<typeof readFilters>): URLSearchParams {
+  const p = new URLSearchParams(sp);
+  const put = (key: string, v: string) => { if (v) p.set(key, v); else p.delete(key); };
+  put('q', f.q);
+  put('types', f.types.join(','));
+  put('rel', f.rels.join(','));
+  put('min', f.minCount > 1 ? String(f.minCount) : '');
+  put('deg', f.minDegree > 1 ? String(f.minDegree) : '');
+  put('limit', f.limit !== DEFAULT_LIMIT ? String(f.limit) : '');
+  put('links', f.maxEdges !== DEFAULT_MAX_EDGES ? String(f.maxEdges) : '');
+  put('hops', f.hops !== 1 ? String(f.hops) : '');
+  put('sources', f.sources.join(','));
+  put('co', f.co ? '1' : '');
+  return p;
+}
 
 /** Human-friendly node names: strip the type prefix, shorten hashes/paths, keep the tail of long values. */
 function displayName(n: GraphNode): string {
@@ -146,29 +185,27 @@ export function GraphScreen() {
   const noCase = !!activeCase?.pending;
 
   /* ── query state (URL-backed so a filtered graph is linkable) ── */
-  const [q, setQ] = useState(sp.get('q') ?? '');
-  const qDeb = useDebounce(q, 350);
-  const [types, setTypes] = useState<EntityType[]>(() => (sp.get('types') ?? '').split(',').filter((t): t is EntityType => (ENTITY_TYPES as string[]).includes(t)));
-  const [rels, setRels] = useState<Relation[]>(() => (sp.get('rel') ?? '').split(',').filter((r): r is Relation => (RELATIONS as string[]).includes(r)));
-  const [minCount, setMinCount] = useState(() => Math.max(1, Number(sp.get('min') ?? 1) || 1));
-  const [minDegree, setMinDegree] = useState(() => Math.max(1, Number(sp.get('deg') ?? 1) || 1));
-  const [limit, setLimit] = useState(() => Math.max(10, Number(sp.get('limit') ?? DEFAULT_LIMIT) || DEFAULT_LIMIT));
+  const [first] = useState(() => readFilters(sp));
+  const [q, setQ] = useState(first.q);
+  const [qDeb, setQDeb] = useState(first.q);
+  useEffect(() => {
+    const id = window.setTimeout(() => setQDeb(q), 350);
+    return () => window.clearTimeout(id);
+  }, [q]);
+  const [types, setTypes] = useState(first.types);
+  const [rels, setRels] = useState(first.rels);
+  const [minCount, setMinCount] = useState(first.minCount);
+  const [minDegree, setMinDegree] = useState(first.minDegree);
+  const [limit, setLimit] = useState(first.limit);
   // The node cap alone let 113,457 edges through for 2,000 nodes: a 37 MB answer drawn at 1 fps. The
   // strongest N edges are kept server-side and the cut is reported next to the count.
-  const [maxEdges, setMaxEdges] = useState(() => Math.max(100, Number(sp.get('links') ?? DEFAULT_MAX_EDGES) || DEFAULT_MAX_EDGES));
+  const [maxEdges, setMaxEdges] = useState(first.maxEdges);
   const focus = sp.get('focus');
-  const [hops, setHops] = useState(() => Math.min(4, Math.max(1, Number(sp.get('hops') ?? 1) || 1)));
+  const [hops, setHops] = useState(first.hops);
   // Which log files the graph is drawn from. NOTHING is selected by default: a graph of every source at
   // once is a hairball, and the first question about any entity is "in which log did this happen".
   // Empty = draw nothing and ask, which is also why the expensive request is skipped until you choose.
-  // The URL wins when it names sources (a shared link must show what it says); otherwise the last
-  // selection made on this browser is restored. Without that, every visit — and every refresh — came
-  // back to "Choose the logs to graph", which read as the graph never populating.
-  const [srcSel, setSrcSelState] = useState<string[]>(() => {
-    const fromUrl = (sp.get('sources') ?? '').split(',').filter(Boolean);
-    if (fromUrl.length) return fromUrl;
-    try { return JSON.parse(localStorage.getItem(GRAPH_SOURCES_KEY) ?? '[]') as string[]; } catch { return []; }
-  });
+  const [srcSel, setSrcSelState] = useState(first.sources);
   const setSrcSel = useCallback((next: string[] | ((cur: string[]) => string[])) => {
     setSrcSelState((cur) => {
       const v = typeof next === 'function' ? next(cur) : next;
@@ -180,7 +217,7 @@ export function GraphScreen() {
   // `co_occurred` ("seen with") is not a relationship — it is "these two turned up in the same event",
   // which is true of almost every pair in a busy log and produces most of the edges on the canvas. It is
   // hidden by default and one chip away, because a hairball is not a finding.
-  const [showCoOccur, setShowCoOccur] = useState(sp.get('co') === '1');
+  const [showCoOccur, setShowCoOccur] = useState(first.co);
   const wanted = sp.get('entity');
   // The one entity the node cap must not drop. Not simply the selection: that re-fetched the whole graph
   // on every click of a node already on screen (see the effect below `selected`).
@@ -195,21 +232,26 @@ export function GraphScreen() {
     if (id) p.set('focus', id); else p.delete('focus');
     setSp(p, { replace: true });
   }, [sp, setSp]);
-  useEffect(() => {
-    const p = new URLSearchParams(sp);
-    if (qDeb) p.set('q', qDeb); else p.delete('q');
-    if (types.length) p.set('types', types.join(',')); else p.delete('types');
-    if (rels.length) p.set('rel', rels.join(',')); else p.delete('rel');
-    if (minCount > 1) p.set('min', String(minCount)); else p.delete('min');
-    if (minDegree > 1) p.set('deg', String(minDegree)); else p.delete('deg');
-    if (limit !== DEFAULT_LIMIT) p.set('limit', String(limit)); else p.delete('limit');
-    if (maxEdges !== DEFAULT_MAX_EDGES) p.set('links', String(maxEdges)); else p.delete('links');
-    if (hops !== 1) p.set('hops', String(hops)); else p.delete('hops');
-    if (srcSel.length) p.set('sources', srcSel.join(',')); else p.delete('sources');
-    if (showCoOccur) p.set('co', '1'); else p.delete('co');
+  // The filters as last written to (or read from) the address. Anything else in there came from outside:
+  // the sidebar link or Back while this screen is open. That is a fresh visit, and it is read like one.
+  const inUrl = useRef(filterKey(sp));
+  const writeUrl = (f: ReturnType<typeof readFilters>) => {
+    const p = writeFilters(sp, f);
+    inUrl.current = filterKey(p);
     if (p.toString() !== sp.toString()) setSp(p, { replace: true });
+  };
+  useEffect(() => {
+    writeUrl({ q: qDeb, types, rels, minCount, minDegree, limit, maxEdges, hops, sources: srcSel, co: showCoOccur });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qDeb, types, rels, minCount, minDegree, limit, maxEdges, hops, srcSel, showCoOccur]);
+  useEffect(() => {
+    if (filterKey(sp) === inUrl.current) return;
+    const f = readFilters(sp);
+    setQ(f.q); setQDeb(f.q); setTypes(f.types); setRels(f.rels); setMinCount(f.minCount); setMinDegree(f.minDegree);
+    setLimit(f.limit); setMaxEdges(f.maxEdges); setHops(f.hops); setSrcSelState(f.sources); setShowCoOccur(f.co);
+    writeUrl(f);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sp]);
 
   // With no explicit relation filter, ask for everything EXCEPT co-occurrence (unless it is toggled on).
   // The API takes an include-list, so "hide one" is expressed as "include the others".
@@ -231,6 +273,9 @@ export function GraphScreen() {
                        // "that node is not in the current view" about the thing it was sent to show
                        pin: pin ? [pin] : undefined },
                      srcSel.length > 0 || !!focus);
+  // The canvas is only on the page while there is something to graph, so whatever is attached to it is
+  // attached again each time it appears. Done once on mounting, choosing the logs drew nothing.
+  const drawn = srcSel.length > 0 || !!focus;
 
   const nodesData = useMemo(() => g.data?.nodes ?? [], [g.data]);
   const edgesData = useMemo(() => g.data?.edges ?? [], [g.data]);
@@ -267,7 +312,7 @@ export function GraphScreen() {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [drawn]);
 
   /* ── simulation ── */
   const simRef = useRef<GraphSim | null>(null);
@@ -408,8 +453,8 @@ export function GraphScreen() {
   const pickNode = useCallback((id: string) => { setSelected(id); centerOnRef.current(id); }, [setSelected]);
   const peekNode = useCallback((id: string) => { hoverRef.current = id; setHover(id); }, []);
 
-  useLayoutEffect(() => { painter.attach(glRef.current); }, [painter]);
-  useLayoutEffect(() => { painter.setSize(W, H, window.devicePixelRatio || 1); applyView(); }, [painter, W, H, applyView]);
+  useLayoutEffect(() => { painter.attach(glRef.current); }, [painter, drawn]);
+  useLayoutEffect(() => { painter.setSize(W, H, window.devicePixelRatio || 1); applyView(); }, [painter, W, H, applyView, drawn]);
   useLayoutEffect(() => {
     painter.setData(paintNodes, paintEdges);
     applyView();
@@ -566,7 +611,7 @@ export function GraphScreen() {
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [zoomAt]);
+  }, [zoomAt, drawn]);
 
   /* ── pointer: pan canvas / drag nodes (unchanged from v1) ── */
   const [dragging, setDragging] = useState(false);
@@ -605,7 +650,11 @@ export function GraphScreen() {
     }
     const d = nodeDragRef.current;
     if (d && d.id === e.pointerId) {
-      if (Math.abs(e.clientX - d.sx) + Math.abs(e.clientY - d.sy) > 3) d.moved = true;
+      if (!d.moved) {
+        if (Math.abs(e.clientX - d.sx) + Math.abs(e.clientY - d.sy) <= 3) return;
+        d.moved = true;
+        sim.dragStart(d.name);
+      }
       const w = toWorld(e.clientX, e.clientY);
       sim.drag(d.name, w.x, w.y);
       return;
@@ -626,18 +675,20 @@ export function GraphScreen() {
     const d = nodeDragRef.current;
     if (d && d.id === e.pointerId) {
       nodeDragRef.current = null;
-      sim.dragEnd(d.name, pinRef.current);
       setDragging(false);
-      if (!d.moved) setSelected(d.name); else setPinVersion((v) => v + 1);
+      if (!d.moved) { setSelected(d.name); return; }
+      sim.dragEnd(d.name, pinRef.current);
+      setPinVersion((v) => v + 1);
     }
   };
   const onNodePointerDown = useCallback((e: ReactPointerEvent, name: string) => {
     if (e.button !== 0) return;
     nodeDragRef.current = { id: e.pointerId, name, sx: e.clientX, sy: e.clientY, moved: false };
     canvasRef.current?.setPointerCapture(e.pointerId);
-    sim.dragStart(name);
+    // The layout is not touched until the pointer moves: picking a node up on the press made a plain
+    // click shift the graph, and release the node if it was pinned.
     setDragging(true);
-  }, [sim]);
+  }, []);
   const enterHover = useCallback((name: string) => { hoverRef.current = name; setHover(name); placeTooltip(); }, [placeTooltip]);
   const leaveHover = useCallback(() => { hoverRef.current = null; setHover(null); placeTooltip(); }, [placeTooltip]);
 
@@ -651,8 +702,8 @@ export function GraphScreen() {
   /* ── path finder ── */
   const [pathFrom, setPathFrom] = useState<string | null>(null);
   const pathQ = useQuery({
-    queryKey: ['graph-path', pathFrom, selected],
-    queryFn: () => api.graphPath(pathFrom!, selected!),
+    queryKey: ['graph-path', pathFrom, selected, scope],
+    queryFn: () => api.graphPath(pathFrom!, selected!, scope),
     enabled: !!pathFrom && !!selected && pathFrom !== selected,
   });
   const foundIds = useMemo(() => new Set(pathQ.data?.found ? pathQ.data.path.map((n) => n.id) : []), [pathQ.data]);
@@ -698,18 +749,22 @@ export function GraphScreen() {
     }, ac.signal).catch((e) => setReviewErr(e instanceof Error ? e.message : String(e))).finally(() => setReviewing(false));
   };
   useEffect(() => () => abortRef.current?.abort(), []);
+  const linksChanged = () => {
+    void qc.invalidateQueries({ queryKey: qk.graph });
+    void qc.invalidateQueries({ queryKey: ['graph-node'] });
+  };
   const accept = useMutation({
     mutationFn: (e: GraphEdge) => api.addGraphLink({ source: e.source, target: e.target, relation: e.relation, why: e.why, confidence: e.confidence ?? undefined, ai: true }),
     onSuccess: (_r, e) => {
       setProposed((p) => p.filter((x) => x.id !== e.id));
       toast.success('Link accepted', `${displayName(byId.get(e.source) ?? ({ value: e.source, type: 'other' } as GraphNode))} → ${displayName(byId.get(e.target) ?? ({ value: e.target, type: 'other' } as GraphNode))}`);
-      void qc.invalidateQueries({ queryKey: qk.graph });
+      linksChanged();
     },
     onError: (err) => toast.error('Could not save the link', err),
   });
   const removeLink = useMutation({
     mutationFn: (id: string) => api.deleteGraphLink(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.graph }),
+    onSuccess: linksChanged,
     onError: (err) => toast.error('Could not remove the link', err),
   });
   /** Node ids drawn with the dashed ring: the ends of a PROPOSED link, and any node the analyst or the
@@ -722,6 +777,17 @@ export function GraphScreen() {
     return s;
   }, [proposed, nodesData]);
   const proposedForNode = useMemo(() => proposed.filter((e) => selected && (e.source === selected || e.target === selected)), [proposed, selected]);
+
+  /** Everything in the node's relation list. Links someone drew are laid over the graph per response and
+   *  are not in the node's own detail, so they come from the graph on screen: without them an accepted
+   *  link could not be read, or removed, anywhere. */
+  const relations = useMemo(() => {
+    if (!selected) return [];
+    const drawnByHand = edgesData.filter((e) => (e.ai || e.manual) && (e.source === selected || e.target === selected));
+    const ids = new Set(drawnByHand.map((e) => e.id));
+    return [...proposedForNode.map((e) => ({ e, proposed: true })),
+      ...[...drawnByHand, ...(detail.data?.neighbours ?? []).filter((e) => !ids.has(e.id))].map((e) => ({ e, proposed: false }))];
+  }, [selected, edgesData, proposedForNode, detail.data]);
 
   /* Interaction state for the painter. Rebuilt only when one of these sets changes — a simulation tick
      never touches it, and the painter reads it straight off the object on the next frame. */
@@ -1142,6 +1208,7 @@ export function GraphScreen() {
               {pathFrom && pathFrom !== sel.id && (
                 <div className="graph__path">
                   {pathQ.isLoading && <span className="muted">finding a path…</span>}
+                  {pathQ.isError && <span className="muted">could not look for a path: {pathQ.error instanceof Error ? pathQ.error.message : 'request failed'}</span>}
                   {pathQ.data && !pathQ.data.found && <span className="muted">no chain within 4 hops between those two.</span>}
                   {pathQ.data?.found && (
                     <>
@@ -1168,15 +1235,15 @@ export function GraphScreen() {
             <div className="eyebrow">Relations</div>
             {detail.data && (
               <span className="sec__hint">
-                {detail.data.neighbours.length < NEIGHBOURS_MAX ? detail.data.neighbours.length : `strongest ${NEIGHBOURS_MAX}`}
+                {detail.data.neighbours.length < NEIGHBOURS_MAX ? relations.length : `strongest ${NEIGHBOURS_MAX}`}
               </span>
             )}
           </div>
           <div className="link-list">
             {!sel && <div className="muted" style={{ fontSize: 'var(--fs-base)' }}>—</div>}
             {sel && detail.isLoading && <Loading inline />}
-            {sel && detail.data && detail.data.neighbours.length === 0 && proposedForNode.length === 0 && <div className="muted" style={{ fontSize: 'var(--fs-base)' }}>No relations extracted for this node.</div>}
-            {sel && [...proposedForNode.map((e) => ({ e, proposed: true })), ...(detail.data?.neighbours ?? []).map((e) => ({ e, proposed: false }))].map(({ e, proposed: isProp }) => {
+            {sel && detail.data && relations.length === 0 && <div className="muted" style={{ fontSize: 'var(--fs-base)' }}>No relations extracted for this node.</div>}
+            {sel && relations.map(({ e, proposed: isProp }) => {
               const other = e.source === sel.id ? e.target : e.source;
               const outgoing = e.source === sel.id;
               const on = byId.get(other);
@@ -1185,7 +1252,7 @@ export function GraphScreen() {
                   <div className="link-item__row">
                     <span className="link-item__rel">{outgoing ? '→' : '←'} {REL_LABEL[e.relation]}</span>
                     <span className="link-item__name">{on ? displayName(on) : other.split(':').slice(1).join(':')}</span>
-                    <span className="link-item__n">{isProp ? 'proposed' : `${fmtInt(e.count)}×`}{e.outcome ? ` · ${e.outcome}` : ''}</span>
+                    <span className="link-item__n">{isProp ? 'proposed' : e.count ? `${fmtInt(e.count)}×` : 'drawn'}{e.outcome ? ` · ${e.outcome}` : ''}</span>
                   </div>
                   <div className="link-item__via">{e.why}{e.ai ? ' · AI, accepted' : e.manual ? ' · analyst' : ''}
                     {(e.ai || e.manual) && !isProp && <span role="button" className="link-item__remove" onClick={(ev) => { ev.stopPropagation(); removeLink.mutate(e.id); }} title="Remove this link">remove</span>}

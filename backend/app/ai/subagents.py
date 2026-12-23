@@ -58,7 +58,7 @@ from typing import Any, Callable, Optional
 
 import orjson
 
-from .client import ReplyCut, guarded
+from .client import ReplyCut, absorb_text_calls, guarded, parse_text_tool_calls
 
 MAX_TASKS = 6                 # more than this is a survey, not a delegation
 MIN_TASKS = 2                 # "make sure two agents are always working"
@@ -227,6 +227,8 @@ def _fit(messages: list[dict[str, Any]]) -> int:
     total = sum(len(str(m.get("content") or "")) for m in messages)
     if total <= WORKER_CONTEXT_CHARS:
         return 0
+    stub = ("\n…[this result was elided to keep your context inside "
+            "the model's window — call again, narrower, if you still need it]")
     elided = 0
     for m in messages[2:max(2, len(messages) - KEEP_RECENT)]:
         if total <= WORKER_CONTEXT_CHARS:
@@ -234,10 +236,9 @@ def _fit(messages: list[dict[str, Any]]) -> int:
         if m.get("role") != "tool":
             continue
         body = str(m.get("content") or "")
-        if len(body) <= ELIDED_CHARS:
+        if len(body) <= ELIDED_CHARS or body.endswith(stub):
             continue
-        m["content"] = (body[:ELIDED_CHARS] + "\n…[this result was elided to keep your context inside "
-                        "the model's window — call again, narrower, if you still need it]")
+        m["content"] = body[:ELIDED_CHARS] + stub
         total -= len(body) - len(str(m["content"]))
         elided += 1
     return elided
@@ -359,15 +360,17 @@ async def run_worker(task: dict[str, Any], *, client: Any, ctx: Any, context_blo
                     msg = item["message"]
         except ReplyCut as cut:
             stopped = cut.why
-            break
         except Exception as exc:  # noqa: BLE001 — one worker's provider failure is not the run's
             stopped = f"{type(exc).__name__}: {exc}"
+        if stopped:      # a half-read turn is never dispatched, but what it had written is kept
+            report = parse_text_tool_calls("".join(buf))[0].strip() or report
             break
         if span is not None:
             spans.append((span[0], span[1]))
-        if stopped:      # broke out of the stream above - do not dispatch a half-read turn
-            break
-        text = "".join(buf) or str(msg.get("content") or "")
+        # a gateway without native tool calls writes the call out as text; the lead reads those too
+        msg = absorb_text_calls(msg or {"role": "assistant", "content": "".join(buf)})
+        markup = [msg.pop(k, False) for k in ("textToolCalls", "textToolCallsUnparsed")]
+        text = ("" if any(markup) else "".join(buf)) or str(msg.get("content") or "")
         calls = list(msg.get("tool_calls") or [])
         if text.strip():
             report = text            # the LATEST prose is the report; earlier turns are narration
@@ -407,11 +410,12 @@ async def run_worker(task: dict[str, Any], *, client: Any, ctx: Any, context_blo
                     buf.append(item["text"])
                 elif item["type"] == "message":
                     msg = item["message"]
-            piece = "".join(buf) or str(msg.get("content") or "")
-            if piece.strip():
-                report = piece
         except Exception:  # noqa: BLE001 — the partial report is better than none
             pass
+        piece = parse_text_tool_calls("".join(buf) or str(msg.get("content") or ""))[0]
+        # cut part-way through, it is worth more than the agent's last note but not than a report
+        if piece.strip() and (msg or len(piece) > len(report)):
+            report = piece
 
     # VERIFIED CITATIONS ONLY. A worker is a model, and an id it invented must not reach the lead to
     # be copied into a note — that is the fabricated-citation harm, one remove further away from the
