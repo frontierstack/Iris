@@ -311,19 +311,26 @@ async def _suggest_for(sid: str) -> dict:
     return await suggest_mapping(lines, current, delimiter, file, known_fields=known)
 
 
+_VOCABULARY_EVENTS = 20_000     # events read for it, all sources together
+
+
 def _case_field_vocabulary(exclude: str = "", limit: int = 60) -> list[str]:
     """Field names already present on events from OTHER sources, most common first.
 
     Correlation links events by shared field values, so a new mapping should reuse the names the case
-    already uses rather than inventing a synonym that silently fails to join.
+    already uses rather than inventing a synonym that silently fails to join. Read off a few hundred events
+    spread over each source: these are hints for a name, not counts anyone is shown.
     """
+    events, _, index = STORE._pool_now()
+    sids = [s for s in list(STORE.sources) if s != exclude]
+    each = max(20, _VOCABULARY_EVENTS // max(1, len(sids)))
     counts: Counter[str] = Counter()
-    with STORE.lock:
-        events = STORE.events
-    for e in events:
-        if e.sourceId == exclude:
-            continue
-        counts.update(e.fields.keys())
+    for sid in sids:
+        rows = index.rows([sid])
+        step = max(1, rows.shape[0] // each)
+        for names, n in Counter(tuple(events[i].fields) for i in rows[::step].tolist()).items():
+            for name in names:
+                counts[name] += n * step
     return [name for name, _ in counts.most_common(limit)]
 
 

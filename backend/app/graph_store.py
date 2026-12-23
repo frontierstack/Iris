@@ -347,7 +347,7 @@ def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
     from .graph import _NodeAgg, _EdgeAgg, _TAIL  # noqa: F401  (documented dependency, not used directly)
     t0 = time.perf_counter()
     try:
-        events = store.events
+        events = gb.events          # what its positions mean: not always the pool, and never a newer one
         nodes_out = []
         for nid, n in gb.nodes.items():
             # positions -> ids; `recent()` is chronological, so the ring is stored as an ordered list
@@ -386,8 +386,9 @@ def save(store: Any, scope: str, gb: Any, sig: str) -> bool:
 
 # --------------------------------------------------------------------------- load
 @_no_gc()
-def load(store: Any, scope: str, sig: str) -> Optional[tuple[dict, dict]]:
-    """(nodes, edges) rebuilt for the CURRENT pool, or None on any mismatch. Never raises."""
+def load(store: Any, scope: str, sig: str, index: Any = None) -> Optional[tuple[dict, dict]]:
+    """(nodes, edges) for the events `index` gives the positions of (the pool's when None), or None on
+    any mismatch. Never raises."""
     if not enabled():
         return None
     p = _path(scope)
@@ -408,7 +409,7 @@ def load(store: Any, scope: str, sig: str) -> Optional[tuple[dict, dict]]:
         for kind, rows in frames:
             payload[kind].extend(rows)
         del frames
-        pos = Positions(store.event_index)
+        pos = Positions(store.event_index if index is None else index)
         nodes: dict[str, _NodeAgg] = {}
         for (nid, typ, value, label, count, first, last, sev, det, head, recent, srcs, files) in payload["nodes"]:
             n = _NodeAgg(typ, value, label, first, last)

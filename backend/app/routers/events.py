@@ -412,8 +412,9 @@ def get_event(eid: str) -> EventDetail:
     corr = []
     baseline = e.baseline
     status = None
-    if az is not None:
-        i = STORE.event_index[eid]
+    i = STORE.event_index.get(eid)
+    # the analysis is of the pool as it was a moment ago: a position in one is not a position in the other
+    if az is not None and i is not None and i < len(az.events) and az.events[i] is e:
         corr = az.correlations_for(i)
         baseline = baseline or az.baseline_for(i)
     else:

@@ -3823,8 +3823,11 @@ class Store:
 
     # ------------------------------------------------------------- queries
     def event(self, eid: str) -> Optional[Event]:
-        i = self.event_index.get(eid)
-        return self.events[i] if i is not None else None
+        i, events = self.event_index.get(eid), self.events
+        if i is not None and not (i < len(events) and events[i].id == eid):
+            with self.lock:             # the pool was replaced between the two reads
+                i, events = self.event_index.get(eid), self.events
+        return events[i] if i is not None else None
 
     # ------------------------------------------------------------- case set
     def add_to_case(self, eid: str, labels: Optional[list[str]] = None, note: Optional[str] = None,
@@ -3960,8 +3963,9 @@ class Store:
     def case_set_events(self) -> list[Event]:
         """Case-set events in timestamp order (the analyzer needs them sorted)."""
         with self.lock:
-            idx = [self.event_index[e] for e in self.case_set if e in self.event_index]
-        return sorted((self.events[i] for i in idx), key=ts_key)
+            events, index = self.events, self.event_index
+            got = [index.get(e) for e in self.case_set]
+        return sorted((events[i] for i in got if i is not None), key=ts_key)
 
     def case_labels(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -4094,33 +4098,37 @@ class Store:
         from . import graph_store
         from .graph import GRAPH_CACHE, GraphBuilder
 
-        events, _ = self._scope_events(scope)
-        # `_scope_events` took and released the store lock; nothing below holds it. The multi-process
-        # extraction dispatches from THIS thread, so holding it here would put the store lock in the
-        # hands of a thread that blocks on subprocesses.
+        # The events, their positions by id, and the name a saved graph of exactly these events has. A log
+        # that lands in between would give the old events' graph the new pool's name, for good.
+        for _ in range(3):
+            whole, _, index = self._pool_now()
+            rev, events = self.case_set_rev, whole
+            if scope == "case":
+                events = self.case_set_events()
+                index = {e.id: i for i, e in enumerate(events)}
+            sig = graph_store.signature(self, scope)
+            if self.events is whole and self.case_set_rev == rev:
+                break
+        else:
+            sig = ""                    # logs keep landing: neither looked up nor saved
+        # Nothing below holds the store lock: this thread waits for the extraction processes.
         cancelled = (lambda: self._derived_key(scope) != cancel_key) if cancel_key else None
         # A restart re-parses the same library into the same pool; the graph built last time is that
         # pool's graph. graph_store keys on the pool's CONTENT and stores event references as ids, so
         # a hit is exact and a miss is silent. This is what makes the graph usable within seconds of a
         # restart instead of after a 60-190 s extraction.
-        sig = graph_store.signature(self, scope)
-        pre = graph_store.load(self, scope, sig)
-        groups = sigs = index = cache = None
+        pre = graph_store.load(self, scope, sig, index) if sig else None
+        groups = sigs = cache = None
         if pre is None and events:
             # Per-source extraction with a per-source partial cache (graph_parts): a rebuild costs the
-            # sources that CHANGED. Scope 'all' is the pool, whose ids `event_index` already maps;
-            # scope 'case' is a subset with its own positions, and small — no cache for it.
+            # sources that CHANGED. A case set is small, so it has no cache.
             groups, sigs = self._graph_groups(events)
-            if scope == "all":
-                index = pool.index_of(events, self._pool_now()[2])
-                cache = graph_store.PARTS
-            else:
-                index = {e.id: i for i, e in enumerate(events)}
+            cache = graph_store.PARTS if scope == "all" else None
         gb = GraphBuilder(events, progress=lambda i: GRAPH_CACHE.tick(scope, i), cancelled=cancelled,
                           preloaded=pre, groups=groups, sigs=sigs, index=index, cache=cache)
         if gb.build_note:
             print(f"[iris] graph: {gb.build_note}", flush=True)
-        if pre is None and events:
+        if pre is None and events and sig:
             graph_store.save(self, scope, gb, sig)
         return gb
 
