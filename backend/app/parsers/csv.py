@@ -17,6 +17,7 @@ _CANDIDATES = [",", "\t", ";", "|"]
 _csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 # Characters after which a record still inside a quoted cell is a quote nobody closed, not a cell.
 MAX_RECORD = 1 << 20
+SNIFFER_MAX = 16_384
 _NUL_OK = sys.version_info >= (3, 11)      # before that the csv reader raises on a NUL
 _NUL_STAND_IN = "\ue000"
 
@@ -117,18 +118,22 @@ def open_record(lines: list[str], delimiter: str, ncol: int = 0) -> int:
 def sniff_dialect(lines: list[str]) -> Optional[str]:
     """Return the most likely delimiter or None if the sample doesn't look tabular."""
     text = "\n".join(lines[:50])
-    try:
-        d = _csv.Sniffer().sniff(text, delimiters="".join(_CANDIDATES))
-        delim = d.delimiter
-    except _csv.Error:
-        delim = None
+    delim = None
+    # The Sniffer's quote regex backtracks: 6 s on 50 rows of a 200-column quoted export. It is a second
+    # opinion on the column count below, which on rows that wide needs none.
+    if len(text) <= SNIFFER_MAX:
+        try:
+            delim = _csv.Sniffer().sniff(text, delimiters="".join(_CANDIDATES)).delimiter
+        except _csv.Error:
+            pass
     best, best_score = None, 0.0
     for cand in _CANDIDATES:
         counts = [l.count(cand) for l in lines if l.strip()]
         if not counts or max(counts) == 0:
             continue
         # consistency of column count across rows
-        widths = [len(cells) for _, cells in records(lines[:100], cand)]
+        # `open_tail`: a record the sample cuts off says nothing about the file
+        widths = [len(cells) for _, cells in records(lines[:100], cand, open_tail=[])]
         if not widths:
             continue
         common = max(set(widths), key=widths.count)
@@ -163,7 +168,7 @@ class CsvParser(BaseParser):
         d = sniff_dialect(lines)
         if not d:
             return 0.0
-        rows = [cells for _, cells in records(lines[:100], d)]
+        rows = [cells for _, cells in records(lines[:100], d, open_tail=[])]
         if len(rows) < 2 or not looks_like_header(rows[0], rows[1]):
             return 0.0
         widths = [len(r) for r in rows if r]
