@@ -39,11 +39,12 @@ DEFAULT_LIMIT = 50
 # Which normalized field names carry which entity type. Broad on purpose: sources are mapped by many hands
 # (AI mapping, heuristics, vendors), and a field the extractor does not recognise is a relation it cannot draw.
 F_SRC_IP = ("src_ip", "src", "sourceIPAddress", "IpAddress", "client_ip", "remote_addr", "source.ip", "client.ip",
-            "sourceIPs", "srcip", "source_ip", "clientip", "c_ip", "SourceAddress", "src_addr", "ipAddress")
+            "sourceIPs", "srcip", "source_ip", "clientip", "c_ip", "SourceAddress", "src_addr", "ipAddress",
+            "id.orig_h")
 F_DST_IP = ("dst_ip", "dst", "destination.ip", "server.ip", "dstip", "dest_ip", "destination_ip", "d_ip",
-            "DestAddress", "dst_addr", "remote_ip", "target_ip")
-F_SRC_PORT = ("src_port", "sport", "source.port", "srcport", "SourcePort", "s_port", "client_port")
-F_DST_PORT = ("dst_port", "dport", "destination.port", "dstport", "DestPort", "d_port", "port", "server_port", "target_port")
+            "DestAddress", "dst_addr", "remote_ip", "target_ip", "id.resp_h")
+F_SRC_PORT = ("src_port", "sport", "source.port", "srcport", "SourcePort", "s_port", "client_port", "id.orig_p")
+F_DST_PORT = ("dst_port", "dport", "destination.port", "dstport", "DestPort", "d_port", "port", "server_port", "target_port", "id.resp_p")
 F_USER = ("user", "user.name", "username", "userName", "TargetUserName", "SubjectUserName", "actor",
           "userIdentity.userName", "userIdentity.arn", "user.username", "principal", "account", "remote_user",
           "uid_name", "acct", "login", "AccountName", "sAMAccountName", "requestor", "identity")

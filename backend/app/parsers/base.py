@@ -66,6 +66,13 @@ class BaseParser:
     def parse(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
         return iter(())
 
+    def resume(self, lines: Iterable[str]) -> Iterator[ParsedEvent]:
+        """Parse a later piece of the file whose head `parse` has already read on this instance."""
+        return self.parse(lines)
+
+    def advance(self, chunk: bytes) -> None:
+        """See a piece another process will parse, for whatever it changes about the pieces after it."""
+
     def parse_bytes(self, data: bytes) -> Iterator[ParsedEvent]:
         # utf-8-sig: a leading byte-order mark is dropped, not glued to the first header (textcodec)
         text = data.decode("utf-8-sig", errors="replace")

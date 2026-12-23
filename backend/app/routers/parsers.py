@@ -63,6 +63,8 @@ def list_parsers() -> list[dict]:
                "(Records/events/items/logs/data); ts/level/message/host/user keys inferred."),
         _entry("CSV (header)", "delimited.csv", [".csv", ".tsv", ".txt"],
                "CSV/TSV with a header row (auto-detected); columns become fields; timestamp/host/user/message columns inferred by name."),
+        _entry("Zeek", "zeek", [".log", ".gz"],
+               "Zeek (Bro) tab-separated logs (conn, dns, http, ssl ...): columns are named by the file's own #fields line."),
         _entry("delimited (unknown)", "delimited", [".log", ".txt", ".csv", ".psv"],
                "Pipe/comma/tab/semicolon rows without a usable header: roles guessed per column; review or map fields manually."),
         _entry("plain text", "text", ["*"],

@@ -609,7 +609,7 @@ USER_FIELDS = ("user", "user.name", "username", "userName", "TargetUserName", "S
                "userIdentity.userName", "user.username", "principal", "account", "remote_user", "uid_name")
 HOST_FIELDS = ("host", "hostname", "Computer", "computer", "svc", "service", "node", "instance")
 IP_FIELDS = ("src_ip", "src", "dst", "dst_ip", "sourceIPAddress", "IpAddress", "client_ip", "remote_addr", "ip",
-             "sourceIPs", "source.ip", "destination.ip", "client.ip", "server.ip")
+             "sourceIPs", "source.ip", "destination.ip", "client.ip", "server.ip", "id.orig_h", "id.resp_h")
 # frozensets of the same names: `extract_entities` asks "does this event carry ANY of these?" once per
 # group with `dict.keys().isdisjoint`, instead of one `.get` per name per event (36 lookups on a
 # 20-column CSV whose columns are called "Source IP"). The tuples above still drive the ORDER in which
