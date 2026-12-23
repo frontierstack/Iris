@@ -13,7 +13,7 @@ import { useCase, useCases, useInvalidateCaseData, useLibrary } from '../hooks/q
 import { useToast } from '../hooks/useToast';
 import { cx, fmtBytes, fmtInt } from '../utils/format';
 import { Icon } from './icons';
-import { Drawer, EmptyState, Loading } from './ui';
+import { Drawer, EmptyState, ErrorState, Loading } from './ui';
 
 export function AddSources({ caseId }: { caseId?: string } = {}) {
   const [open, setOpen] = useState(false);
@@ -42,6 +42,8 @@ export function AddSources({ caseId }: { caseId?: string } = {}) {
     return [...list].sort((a, b) =>
       Number(!!a.caseId) - Number(!!b.caseId) || a.displayName.localeCompare(b.displayName));
   }, [lib.data, onlyUnused, onlyUnattached]);
+  // what "select all" can pick: a file already in this case has a disabled box
+  const pickable = rows.filter((f) => !f.inActiveCase);
   const nUnattached = (lib.data ?? []).filter((f) => !f.caseId).length;
   // staged files whose events are NOT in the workspace pool — invisible to search until they are loaded
   const skippedFiles = (lib.data ?? []).filter((f) => f.skipped);
@@ -129,17 +131,18 @@ export function AddSources({ caseId }: { caseId?: string } = {}) {
               unattached only <span className="chip__count">{nUnattached}</span>
             </button>
           )}
-          {rows.length > 0 && (
-            <button className="btn btn--sm btn--ghost" onClick={() => setPicked(picked.size === rows.length ? new Set() : new Set(rows.map(key)))}>
-              {picked.size === rows.length ? 'clear' : 'select all'}
+          {pickable.length > 0 && (
+            <button className="btn btn--sm btn--ghost" onClick={() => setPicked(picked.size >= pickable.length ? new Set() : new Set(pickable.map(key)))}>
+              {picked.size >= pickable.length ? 'clear' : 'select all'}
             </button>
           )}
         </div>
 
         {lib.isLoading && <Loading inline label="Reading the upload library…" />}
-        {!lib.isLoading && rows.length === 0 && (
+        {lib.isError && !lib.data && <ErrorState inline title="Could not read the upload library" error={lib.error} onRetry={() => void lib.refetch()} />}
+        {lib.data && rows.length === 0 && (
           <EmptyState inline title="Nothing to add"
-            body={onlyUnattached ? 'Nothing is staged in the library. Upload with "To library (no case)" on the Sources page.'
+            body={onlyUnattached ? 'Nothing is in the library. Files uploaded on the Sources page land there.'
               : onlyUnused ? 'Every uploaded file is already in this case. Untick the filter to see them all.'
               : 'No files have been uploaded on this server yet.'} />
         )}

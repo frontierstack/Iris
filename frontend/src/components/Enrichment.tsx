@@ -1,7 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import type { EnrichState, Source } from '../api/types';
 import { Icon } from './icons';
 import { useCase, useInvalidateCaseData } from '../hooks/queries';
@@ -118,10 +118,14 @@ export function useEnrichAll() {
   return useMutation({
     mutationFn: async (ids: string[]) => {
       const out: string[] = [];
+      let failed: unknown;
       for (const id of ids) {
-        await api.enrichSource(id);
-        out.push(id);
+        // 409 = interpreted since the list was drawn. One refusal must not leave the rest unqueued.
+        try { await api.enrichSource(id); out.push(id); }
+        catch (e) { if (!(e instanceof ApiError && e.status === 409)) failed ??= e; }
       }
+      if (failed && !out.length) throw failed;
+      if (failed) toast.error(`${fmtInt(ids.length - out.length)} of ${fmtInt(ids.length)} sources were not queued`, failed);
       return out;
     },
     onSuccess: (ids) => {
