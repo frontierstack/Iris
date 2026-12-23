@@ -1271,6 +1271,7 @@ async def investigate(store: Any, objective: str, run_id: str,
                      # so `delegate_investigation`'s worker agents run on THIS run's provider
                      client=client)
     case_id, case_name = _case_tag(store)
+    ctx.case_id = case_id
     # A follow-up inherits the conversation, not the run: same thread, fresh budgets. Resolved BEFORE
     # `runs.start`, because the record it writes is what carries `threadId` for every later turn.
     prior_brief, thread_id, parent_id = "", "", ""

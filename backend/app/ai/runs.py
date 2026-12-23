@@ -85,13 +85,21 @@ def as_model(rec: dict[str, Any], *, since: int = 0, transcript: bool = True) ->
                  transcriptTruncated=bool(rec.get("transcriptTruncated")))
 
 
+class WrongCase(Exception):
+    """The run wrote to a case that is not the active one, so nothing was reversed."""
+
+
 def undo_run(run_id: str) -> dict[str, Any]:
     """Reverse every write of one run, newest first. Idempotent — already-undone actions are skipped."""
-    from .tools import undo_action
+    from .tools import undo_action, undo_blocked_by
     rec = HISTORY.get(run_id)
     if rec is None:
         raise KeyError(run_id)
     actions = list(rec.get("actions") or [])
+    needed = undo_blocked_by(actions, str(rec.get("caseId") or ""))
+    if needed:
+        raise WrongCase(f"these changes were made in {needed}, which is not the open case. "
+                        f"Open {needed}, then revert. Nothing was changed.")
     undone = 0
     for a in reversed(actions):
         if a.get("undone"):

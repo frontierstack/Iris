@@ -1484,9 +1484,10 @@ interface AiLoopGuard { refusedRepeats:number; refusedWrites:number; refusedPage
   action, never data — the SPA turns each event into a TanStack Query invalidation so the case screens refetch
   what they show (`hooks/useLiveWorkspace.ts`). No history: a subscriber sees what happens after it connects.
 - `POST /api/ai/runs/{id}/undo` → `{ok:true, undone:number, actions:AiAction[]}` — reverse every write of that run,
-   newest first. Idempotent; already-undone actions are skipped. Creating a CASE is deliberately not undone —
-   deleting a case is not an operation this path may perform. The `undone` flags are persisted, so a refresh does
-   not offer to revert the same change twice.
+   newest first. Idempotent; already-undone actions are skipped. What the analyst changed again since the run
+   wrote it is left as they left it. A CASE the run created is removed only while it is still empty. **409** when
+   the changes were made in a case that is not the active one: nothing is reversed, and `detail` names the case to
+   open first. The `undone` flags are persisted, so a refresh does not offer to revert the same change twice.
 
 ### Conversations — a follow-up continues, it does not start over
 The analyst's report: *"when asked for it to continue, it didn't even have context into all the work it had

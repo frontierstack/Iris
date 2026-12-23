@@ -183,6 +183,13 @@ def refit_rows(result: Any) -> Any:
     return _fit_rows(orjson.loads(orjson.dumps(result)), budget)
 
 
+# Undo kinds that change a CASE. The case is recorded with them and checked before they are reversed.
+_CASE_UNDO = frozenset({"case_meta", "case_active", "case_set", "case_set_removed", "case_set_annotated",
+                        "case_set_annotated_many", "ioc", "ioc_updated", "ioc_deleted", "graph_link",
+                        "graph_batch", "graph_link_deleted", "event_link", "event_link_deleted", "chart",
+                        "chart_deleted"})
+
+
 @dataclass
 class RunContext:
     """State shared by every tool call of one investigation."""
@@ -212,6 +219,9 @@ class RunContext:
     # Only the `checkpoint` tool writes to it from here; a direct call (MCP, a test) has none.
     ledger: Any = None
     step: int = 0                                  # the lead's current model turn, for checkpoints
+    # The case this run records into. Writes go to whichever case is ACTIVE, and the analyst may open
+    # another one while the run works: `_require_case` compares the two before anything is written.
+    case_id: str = ""
 
     # ---------------------------------------------------------------- interruption
     def begin_call(self, name: str, budget: Optional[float] = None) -> None:
@@ -261,6 +271,9 @@ class RunContext:
     def record(self, tool: str, summary: str, undo: dict[str, Any]) -> dict[str, Any]:
         self.cache.clear()
         self.writes += 1
+        store = _store()
+        if undo.get("kind") in _CASE_UNDO and not store.pending:
+            undo = {"caseId": store.case_id, **undo}
         action = {"id": f"{self.run_id}-{self.writes}", "runId": self.run_id, "tool": tool,
                   "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": summary,
                   "undo": undo, "undone": False}
@@ -509,18 +522,27 @@ def _scope(args: dict[str, Any]) -> str:
     return "case" if str(args.get("scope") or "all").lower() == "case" else "all"
 
 
-def _ids(args: dict[str, Any], key: str, cap: int = MAX_CITED) -> list[str]:
+def _all_ids(args: dict[str, Any], key: str) -> list[str]:
     raw = args.get(key)
     if isinstance(raw, str):
-        raw = [x.strip() for x in raw.split(",")]
+        raw = raw.split(",")
     if not isinstance(raw, list):
         return []
-    out: list[str] = []
-    for x in raw:
-        s = str(x).strip()
-        if s and s not in out:
-            out.append(s)
-    return out[:cap]
+    return [s for s in dict.fromkeys(str(x).strip() for x in raw) if s]
+
+
+def _ids(args: dict[str, Any], key: str, cap: int = MAX_CITED) -> list[str]:
+    return _all_ids(args, key)[:cap]
+
+
+def _ids_or_refuse(args: dict[str, Any], key: str) -> list[str]:
+    """The ids a write acts on. Too many is refused: the rest would be left out without a word."""
+    ids = _all_ids(args, key)
+    if not ids:
+        raise ToolError(f"{key} is empty")
+    if len(ids) > MAX_CITED:
+        raise ToolError(f"{len(ids)} events is more than one call takes (maximum {MAX_CITED}). Split them.")
+    return ids
 
 
 # ------------------------------------------------- reading events: ONE row shape, shared by three tools
@@ -836,8 +858,8 @@ def _store():
     return STORE
 
 
-def _require_case(what: str) -> None:
-    """Refuse a case-scoped write when no case exists.
+def _require_case(what: str, ctx: RunContext) -> None:
+    """Refuse a case-scoped write when there is no case, or when it would land in somebody else's.
 
     Creating one is an EXPLICIT tool call (create_case). A write that quietly conjured a case would
     make `Case.pending` a lie and leave a case on disk the analyst never asked for.
@@ -846,6 +868,11 @@ def _require_case(what: str) -> None:
     if store.pending:
         raise ToolError(f"there is no active case, so {what} cannot be stored. "
                         "Call create_case(name=…) first if the investigation warrants one.")
+    if ctx.case_id and ctx.case_id != store.case_id:
+        raise ToolError(f"{what} was NOT stored: this run has been recording in {ctx.case_id}, and the analyst "
+                        f"has since opened {store.case_id} ({store.name!r}). Call activate_case with "
+                        f"{ctx.case_id} to go back to it, or with {store.case_id} to record there from now on.")
+    ctx.case_id = store.case_id
 
 
 def verify_event_ids(ids: list[str]) -> list[str]:
@@ -2402,8 +2429,9 @@ def _graph_path(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "limit": {"type": "integer", "description": "1-50 (default 30)"}})
 def _list_iocs(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs
-    out = _all_iocs(_scope(args))[: _int(args, "limit", 30, 1, MAX_ROWS)]
-    return {"total": len(out),
+    every = _all_iocs(_scope(args))
+    out = every[: _int(args, "limit", 30, 1, MAX_ROWS)]
+    return {"total": len(every), "shown": len(out),
             "iocs": [{"id": i.id, "kind": i.kind, "value": i.value, "count": i.count, "manual": i.manual,
                       "addedBy": i.addedBy, "firstSeen": i.firstSeen, "lastSeen": i.lastSeen,
                       "files": i.files[:5], "eventIds": [h.eventId for h in i.hits]} for i in out]}
@@ -2416,9 +2444,11 @@ def _list_notes(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     store = _store()
     with store.lock:
         notes = list(store.notes)
+    total = len(notes)
     notes = notes[-_int(args, "limit", 20, 1, MAX_ROWS):]
-    return {"total": len(notes),
+    return {"total": total, "shown": len(notes),
             "notes": [{"id": n.id, "author": n.author, "createdAt": n.createdAt, "text": _s(n.text, 1000),
+                       **({"textCut": len(n.text) - 1000} if len(n.text) > 1000 else {}),
                        "refs": [{"kind": r.kind, "value": r.value} for r in n.refs]} for n in notes]}
 
 
@@ -2866,6 +2896,8 @@ def _find_related_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
     }
     if missing:
         out["missingEventIds"] = missing
+    if len(_all_ids(args, "eventIds")) > len(ids):
+        out["ignoredEventIds"] = len(_all_ids(args, "eventIds")) - len(ids)
     if picked:
         raw_cap, field_cap = _detail_caps(len(picked))
         out["rows"] = [_row(r, {"raw"}, raw_cap, field_cap) for r in store.stamp_membership(picked)]
@@ -3317,6 +3349,8 @@ def _trace_thread(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     }
     if missing:
         out["missingEventIds"] = missing
+    if len(_all_ids(args, "seedEventIds")) > len(ids):
+        out["ignoredEventIds"] = len(_all_ids(args, "seedEventIds")) - len(ids)
     if stopped:
         # Never a silent short walk. "I stopped here" and "there was nothing further" are different
         # facts about the evidence, and only one of them means the thread is exhausted.
@@ -3625,7 +3659,8 @@ def _delegate_investigation(args: dict[str, Any], ctx: RunContext) -> dict[str, 
 
 # ================================================================= WRITE tools
 def _retag_run(ctx: RunContext, case_id: str, case_name: str) -> None:
-    """A run that creates or switches to a case is filed under THAT case from then on."""
+    """A run that creates or switches to a case records into THAT case, and is filed under it, from then on."""
+    ctx.case_id = case_id
     try:
         from .history import HISTORY
         if getattr(ctx, "run_id", ""):
@@ -3686,7 +3721,7 @@ def _create_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       [], writes=True)
 def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case name/summary")
+    _require_case("the case name/summary", ctx)
     store = _store()
     before = {"name": store.name, "summary": getattr(store, "summary", "")}
     changed = []
@@ -3700,7 +3735,8 @@ def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         raise ToolError("nothing to change — pass name and/or summary")
     store.save_meta()
     action = ctx.record("update_case", f"set case {'/'.join(changed)}",
-                        {"kind": "case_meta", "before": before})
+                        {"kind": "case_meta", "before": before,
+                         "after": {"name": store.name, "summary": getattr(store, "summary", "")}})
     return {"ok": True, "name": store.name, "summary": getattr(store, "summary", ""), "action": action}
 
 
@@ -3714,21 +3750,57 @@ def _update_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["eventIds"], writes=True)
 def _add_events_to_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("case-set membership")
-    ids = _ids(args, "eventIds")
-    if not ids:
-        raise ToolError("eventIds is empty")
+    _require_case("case-set membership", ctx)
+    ids = _ids_or_refuse(args, "eventIds")
     _check_citations(ids, "these events into the case set")
     store = _store()
     labels = [_s(l, 60) for l in (args.get("labels") or []) if str(l).strip()][:8] or ["ai"]
     if "ai" not in labels:
         labels = labels + ["ai"]     # provenance: the label survives in case.json
     note = _prose(args.get("note"), 600)
-    entries = store.add_many_to_case(ids, labels, note or None)
-    added = [e.eventId for e in entries]
+    # An event already on the timeline keeps its labels and its note: somebody wrote them. This call
+    # adds to them, and annotate_case_events is the one that replaces.
+    with store.lock:
+        curated = {i: store.case_set[i].model_dump() for i in ids if i in store.case_set}
+    added = [x.eventId for x in store.add_many_to_case([i for i in ids if i not in curated], labels, note or None)]
+    touched = []
+    for i, was in curated.items():
+        more = [l for l in labels if l not in was["labels"] and l != "ai"]
+        if more or (note and not was["note"]):
+            now = store.add_to_case(i, was["labels"] + more, was["note"] or note)
+            if now is not None:
+                touched.append({"eventId": i, "before": _entry_words(was), "after": _entry_state(now)})
+    if not added and not touched:
+        return {"ok": True, "added": 0, "alreadyThere": list(curated), "unchanged": True}
     action = ctx.record("add_events_to_case", f"added {len(added)} event(s) to the case set",
-                        {"kind": "case_set", "eventIds": added})
-    return {"ok": True, "added": len(added), "eventIds": added, "labels": labels, "action": action}
+                        {"kind": "case_set", "eventIds": added, "entries": touched,
+                         "after": {i: _entry_state(store.case_set[i]) for i in added if i in store.case_set}})
+    out = {"ok": True, "added": len(added), "eventIds": added, "labels": labels, "action": action}
+    if curated:
+        out["alreadyThere"] = list(curated)
+        out["note"] = ("events that were already in the case set kept their labels and note, with your new labels "
+                       "added. Use annotate_case_events to change what an entry says.")
+    return out
+
+
+def _entry_words(entry: dict[str, Any]) -> dict[str, Any]:
+    """The part of a case-set entry a person or the assistant writes."""
+    return {"labels": list(entry.get("labels") or []), "note": str(entry.get("note") or "")}
+
+
+def _entry_state(entry: Any) -> dict[str, Any]:
+    """What a write left behind, with the line it is anchored to: event ids move when a case is reloaded."""
+    return {**_entry_words(entry.model_dump()), "file": entry.file, "rawHash": entry.rawHash}
+
+
+def _case_entry(store: Any, eid: str, after: Any) -> Any:
+    """The case-set entry a run wrote as `eid`, wherever its id has moved to since, or None."""
+    line = (after.get("file"), after.get("rawHash")) if isinstance(after, dict) and after.get("rawHash") else None
+    with store.lock:
+        cur = store.case_set.get(eid)
+        if cur is not None and (line is None or (cur.file, cur.rawHash) == line):
+            return cur
+        return next((x for x in store.case_set.values() if (x.file, x.rawHash) == line), None) if line else None
 
 
 @tool("remove_events_from_case",
@@ -3737,16 +3809,21 @@ def _add_events_to_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]
       ["eventIds"], writes=True)
 def _remove_events_from_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("case-set membership")
-    ids = _ids(args, "eventIds")
-    if not ids:
-        raise ToolError("eventIds is empty")
+    _require_case("case-set membership", ctx)
+    ids = _ids_or_refuse(args, "eventIds")
     store = _store()
-    present = [i for i in ids if i in store.case_set]
+    with store.lock:
+        was = [store.case_set[i].model_dump() for i in ids if i in store.case_set]
+    present = [w["eventId"] for w in was]
+    if not present:
+        raise ToolError("none of those events is in the case set: " + ", ".join(ids[:10]))
     removed = store.remove_many_from_case(present)
     action = ctx.record("remove_events_from_case", f"removed {removed} event(s) from the case set",
-                        {"kind": "case_set_removed", "eventIds": present})
-    return {"ok": True, "removed": removed, "action": action}
+                        {"kind": "case_set_removed", "eventIds": present, "entries": was})
+    out = {"ok": True, "removed": removed, "action": action}
+    if len(present) < len(ids):
+        out["notInCase"] = [i for i in ids if i not in present]
+    return out
 
 
 @tool("add_ioc",
@@ -3765,7 +3842,7 @@ def _remove_events_from_case(args: dict[str, Any], ctx: RunContext) -> dict[str,
 def _add_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _apply_citations, _ioc_id, _locate
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     value = _s(args.get("value"), 500).strip()
     if not value:
         raise ToolError("value is required")
@@ -3829,7 +3906,7 @@ def _add_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     from ..models import NoteRef
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     text = _prose(args.get("text"), 12000).strip()
     if not text:
         raise ToolError("text is required")
@@ -3851,7 +3928,8 @@ def _add_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     note = cases.add_note(store.case_id, text, refs, author=_ai_author(ctx))
     what = "the case summary note" if kind == "summary" else ("a finding note" + (f": {title}" if title else ""))
     action = ctx.record("add_note", f"wrote {what} ({len(cited)} citation(s))",
-                        {"kind": "note", "noteId": note.id, "caseId": store.case_id, "noteKind": kind})
+                        {"kind": "note", "noteId": note.id, "caseId": store.case_id, "noteKind": kind,
+                         "createdAt": note.createdAt})
     return {"ok": True, "noteId": note.id, "kind": kind, "author": note.author, "citedEventIds": cited,
             "action": action}
 
@@ -3949,7 +4027,7 @@ def _write_link(args: dict[str, Any], ctx: RunContext, gb: Any) -> dict[str, Any
       ["source", "target", "relation", "why"], writes=True)
 def _add_graph_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a graph link")
+    _require_case("a graph link", ctx)
     out = _write_link(args, ctx, _graph_or_none(ctx))
     action = ctx.record("add_graph_link",
                         f"linked {out['source']} -{out['relation']}-> {out['target']}",
@@ -4058,7 +4136,7 @@ def _event_link_spec(item: Any) -> Optional[dict[str, Any]]:
       [], writes=True)
 def _link_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("an event link")
+    _require_case("an event link", ctx)
     store = _store()
     raw = args.get("links")
     items = raw if isinstance(raw, list) else []
@@ -4111,7 +4189,7 @@ def _link_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       {"linkId": {"type": "string"}, "why": {"type": "string"}}, ["linkId"], writes=True)
 def _delete_event_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("an event link")
+    _require_case("an event link", ctx)
     lid = _s(args.get("linkId"), 80).strip()
     before = _store().delete_event_link(lid)
     if before is None:
@@ -4151,7 +4229,7 @@ def _build_case_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     model can fix that one instead of re-sending the set (which would then collide with itself).
     """
     _budget(ctx)
-    _require_case("a graph")
+    _require_case("a graph", ctx)
     raw = args.get("links")
     if isinstance(raw, str):
         raw = [line for line in raw.splitlines() if line.strip()]
@@ -4203,15 +4281,18 @@ def _build_case_graph(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 # validation, the save-time ReDoS screen, the RULES_STORE.rev bump the anomaly cache keys on, and
 # STORE.reapply_rule so the detections on the pool match the catalogue. There is deliberately NO tool for
 # `POST /api/rules/clear` or restore-defaults: wiping the built-in catalogue is not an investigative act.
-def _rule_input(args: dict[str, Any], base: Optional[Any] = None) -> Any:
+def _rule_input(args: dict[str, Any], base: Optional[Any] = None, created_by: str = "ai") -> Any:
     """Build the SAME RuleInput the rules screen posts. `base` supplies the values the caller omitted."""
     from ..models import RuleFlags, RuleInput, RuleThreshold
     b = base
     conds = args.get("conditions")
-    if conds is None and b is not None:
+    # A rule matches by a regex OR by conditions, and conditions win: a new pattern replaces them, or
+    # the rule would go on matching what it matched before and report the change as made.
+    to_regex = conds is None and bool(_s(args.get("pattern")).strip())
+    if conds is None and b is not None and not to_regex:
         conds = [c.model_dump() for c in (b.conditions or [])] or None
     th = args.get("threshold")
-    if th is None and b is not None and b.threshold is not None:
+    if th is None and b is not None and b.threshold is not None and not to_regex:
         th = b.threshold.model_dump()
     sev = _s(args.get("sev"), 20).strip().lower() or (b.sev if b else "medium")
     if sev not in ("critical", "high", "medium", "low", "info"):
@@ -4238,7 +4319,7 @@ def _rule_input(args: dict[str, Any], base: Optional[Any] = None) -> Any:
             threshold=RuleThreshold(**th) if isinstance(th, dict) else None,
             tags=[_s(t, 40) for t in (args.get("tags") or (list(b.tags) if b else []))][:8],
             # provenance, exactly like IOC.addedBy='ai' and note author "AI assistant (<model>)"
-            createdBy="ai")
+            createdBy=created_by)  # type: ignore[arg-type]
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001 — a pydantic complaint must reach the model as a tool error
@@ -4254,7 +4335,7 @@ def _rule_snapshot(r: Any) -> dict[str, Any]:
             "conditions": [c.model_dump() for c in (r.conditions or [])] or None,
             "combinator": r.combinator,
             "threshold": r.threshold.model_dump() if r.threshold else None,
-            "tags": list(r.tags),
+            "tags": list(r.tags), "createdBy": r.createdBy,
             "params": {p.key: p.value for p in (r.params or []) if p.value != p.default}}
 
 
@@ -4266,21 +4347,26 @@ def _rule_row(r: Any) -> dict[str, Any]:
                         "default": p.default} for p in (r.params or [])]}
 
 
-def _reapply(rule_id: str) -> dict[str, Any]:
-    """Re-run one rule over the pool and SAY WHAT IT COST.
+def _save_rule(rejected: str, fn: Callable[..., Any], **kw: Any) -> tuple[Any, dict[str, Any]]:
+    """Call one rules route and SAY WHAT IT COST: (its answer, {hits, reapplyMs, poolEvents}).
 
-    Re-running detections is O(pool) — about ten seconds at 1.2 M events, and a built-in change re-runs
-    the whole built-in pass because the windowed rules depend on each other. It happens on a worker
-    thread (investigator runs every handler through asyncio.to_thread) so the API stays responsive, but
-    the run pays for it in wall clock, so the cost goes back to the model and into the transcript.
+    The route saves the rule AND re-runs it over the pool — about ten seconds at 1.2 M events, and a
+    built-in change re-runs the whole built-in pass because the windowed rules depend on each other.
+    Running it again here would double that. The run pays for it in wall clock, so the cost goes back
+    to the model and into the transcript.
     """
-    from ..store import STORE
-    t0 = datetime.now(UTC)
-    hits = STORE.reapply_rule(rule_id)
-    ms = int((datetime.now(UTC) - t0).total_seconds() * 1000)
-    with STORE.lock:
-        pool = len(STORE.events)
-    return {"hits": hits, "reapplyMs": ms, "poolEvents": pool}
+    from fastapi import HTTPException
+    t0 = time.perf_counter()
+    try:
+        r = call_route(fn, **kw)
+    except HTTPException as exc:
+        raise ToolError(f"{rejected}: {exc.detail}")
+    out = {"hits": int(getattr(r, "hits", 0) or 0), "reapplyMs": int((time.perf_counter() - t0) * 1000),
+           "poolEvents": len(_store().events)}
+    if getattr(r, "mechanism", "") == "graph":
+        out["hits"] = None
+        out["hitsNote"] = "this rule reads the entity graph and tags no event: list_graph_findings shows what it finds"
+    return r, out
 
 
 def _get_rule(rule_id: str) -> Any:
@@ -4340,22 +4426,16 @@ def _list_detection_rules(args: dict[str, Any], ctx: RunContext) -> dict[str, An
        "enabled": {"type": "boolean"}},
       ["name"], writes=True)
 def _create_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..routers.rules import create_rule
     _budget(ctx)
     if not _s(args.get("name"), 120).strip():
         raise ToolError("a rule needs a name")
     if not _s(args.get("pattern"), 2000).strip() and not (args.get("conditions") or []):
         raise ToolError("a custom rule needs either a `pattern` (regex) or at least one entry in `conditions`")
-    body = _rule_input(args)
-    try:
-        r = call_route(create_rule, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the rule was rejected: {exc.detail}")
-    cost = _reapply(r.id)
+    r, cost = _save_rule("the rule was rejected", create_rule, body=_rule_input(args))
     action = ctx.record("create_detection_rule",
                         f"created detection rule {r.id} '{r.name}' ({cost['hits']} hit(s), {cost['reapplyMs']} ms)",
-                        {"kind": "rule_created", "ruleId": r.id})
+                        {"kind": "rule_created", "ruleId": r.id, "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4404,9 +4484,8 @@ def _list_exclusions(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "note": {"type": "string", "description": "why this is benign"}},
       ["name", "conditions"], writes=True)
 def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
+    from ..exclusions import EXCLUSIONS, ExclusionError
     from ..models import ExclusionInput, RuleCondition
-    from ..routers.exclusions import create_exclusion
     _budget(ctx)
     rows = args.get("conditions") or []
     if not isinstance(rows, list) or not rows:
@@ -4422,9 +4501,10 @@ def _add_exclusion(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
                           ruleIds=[_s(r, 60) for r in (args.get("ruleIds") or []) if _s(r, 60)],
                           note=_s(args.get("note"), 2000), enabled=True)
     try:
-        ex = call_route(create_exclusion, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the exclusion was rejected: {exc.detail}")
+        ex = EXCLUSIONS.create(body, created_by="ai")      # what the route does, with the author named
+    except ExclusionError as exc:
+        raise ToolError(f"the exclusion was rejected: {exc}")
+    _store().reapply_all_rules()
     action = ctx.record("add_exclusion",
                         f"added exclusion {ex.id} '{ex.name}' ({'every rule' if not ex.ruleIds else str(len(ex.ruleIds)) + ' rule(s)'})",
                         {"kind": "exclusion_added", "exclusionId": ex.id})
@@ -4570,7 +4650,6 @@ def _list_graph_findings(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
        "enabled": {"type": "boolean"}},
       ["ruleId"], writes=True)
 def _update_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..routers.rules import update_rule
     _budget(ctx)
     rid = _s(args.get("ruleId"), 60).strip()
@@ -4579,15 +4658,11 @@ def _update_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, A
         raise ToolError(f"{rid} is a built-in rule: its matching shape is code. Change what it compares "
                         "against with set_builtin_rule_params, or switch it off with set_detection_rule_enabled.")
     before = _rule_snapshot(cur)
-    body = _rule_input(args, cur)
-    try:
-        r = call_route(update_rule, rule_id=rid, body=body)
-    except HTTPException as exc:
-        raise ToolError(f"the change was rejected: {exc.detail}")
-    cost = _reapply(rid)
+    r, cost = _save_rule("the change was rejected", update_rule, rule_id=rid,
+                         body=_rule_input(args, cur, cur.createdBy or "user"))
     action = ctx.record("update_detection_rule",
                         f"updated rule {rid} '{r.name}' ({cost['hits']} hit(s), {cost['reapplyMs']} ms)",
-                        {"kind": "rule_updated", "ruleId": rid, "before": before})
+                        {"kind": "rule_updated", "ruleId": rid, "before": before, "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4605,8 +4680,7 @@ def _set_rule_enabled(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     want = bool(args.get("enabled"))
     if cur.enabled == want:
         return {"ok": True, "unchanged": True, "rule": _rule_row(cur)}
-    r = call_route(toggle_rule, rule_id=rid)
-    cost = _reapply(rid)
+    r, cost = _save_rule("the rule could not be switched", toggle_rule, rule_id=rid)
     action = ctx.record("set_detection_rule_enabled",
                         f"{'enabled' if want else 'disabled'} rule {rid} '{r.name}'",
                         {"kind": "rule_enabled", "ruleId": rid, "before": cur.enabled})
@@ -4625,7 +4699,6 @@ def _set_rule_enabled(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
        "description": {"type": "string", "description": "analyst-facing prose only; it changes nothing about what fires"}},
       ["ruleId", "params"], writes=True)
 def _set_builtin_rule_params(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
-    from fastapi import HTTPException
     from ..models import RuleInput
     from ..routers.rules import update_rule
     _budget(ctx)
@@ -4642,21 +4715,25 @@ def _set_builtin_rule_params(args: dict[str, Any], ctx: RunContext) -> dict[str,
         raise ToolError(f"{rid} has no parameter(s) {', '.join(sorted(unknown))}. Its parameters are: "
                         f"{', '.join(sorted(known)) or '(none)'}.")
     before = _rule_snapshot(cur)
+    # Saving replaces every override of the rule, so what is already tuned goes back in beside the
+    # change: naming one parameter must not put the others back to their shipped values.
+    tuned = {k: ",".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v) for k, v in params.items()}
+    if tuned:
+        tuned = {**before["params"], **tuned}
     sev = _s(args.get("sev"), 20).strip().lower() or cur.sev
     body = RuleInput(name=cur.name, description=(_s(args.get("description"), 1000)
                                                  if args.get("description") is not None else cur.description),
                      sev=sev,  # type: ignore[arg-type]
                      enabled=cur.enabled, kind="builtin", tags=list(cur.tags), createdBy="ai",
-                     params={k: str(v) for k, v in params.items()})
-    try:
-        r = call_route(update_rule, rule_id=rid, body=body)
-    except HTTPException as exc:
-        # detect.parse_param said no — the model gets the reason, and the rule keeps running as it was
-        raise ToolError(f"that parameter value was rejected and NOTHING changed: {exc.detail}")
-    cost = _reapply(rid)
+                     params=tuned)
+    # when detect.parse_param says no, the model gets the reason and the rule keeps running as it was
+    r, cost = _save_rule("that parameter value was rejected and NOTHING changed", update_rule,
+                         rule_id=rid, body=body)
     changed = ", ".join(f"{k}={v}" for k, v in params.items()) or "shipped defaults"
-    action = ctx.record("set_builtin_rule_params", f"retuned {rid} ({changed}) — {cost['hits']} hit(s)",
-                        {"kind": "rule_builtin_params", "ruleId": rid, "before": before})
+    hits = "" if cost["hits"] is None else f" — {cost['hits']} hit(s)"
+    action = ctx.record("set_builtin_rule_params", f"retuned {rid} ({changed}){hits}",
+                        {"kind": "rule_builtin_params", "ruleId": rid, "before": before,
+                         "after": _rule_snapshot(r)})
     return {"ok": True, "rule": _rule_row(r), **cost, "action": action}
 
 
@@ -4673,8 +4750,7 @@ def _delete_detection_rule(args: dict[str, Any], ctx: RunContext) -> dict[str, A
         raise ToolError(f"{rid} is a built-in rule and must not be deleted. Use "
                         "set_detection_rule_enabled(enabled=false) if it is too noisy.")
     before = _rule_snapshot(cur)
-    call_route(delete_rule, rule_id=rid)
-    cost = _reapply(rid)
+    _r, cost = _save_rule("the rule could not be deleted", delete_rule, rule_id=rid)
     action = ctx.record("delete_detection_rule", f"deleted custom rule {rid} '{cur.name}'",
                         {"kind": "rule_deleted", "before": before})
     return {"ok": True, "ruleId": rid, **cost, "action": action}
@@ -4806,7 +4882,7 @@ CHART_HELP = (
       ["title"], writes=True)
 def _create_chart(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a chart")
+    _require_case("a chart", ctx)
     from .. import charts as chart_build
     store = _store()
     # `_query` RAISES the correction and returns the cleaned query — a malformed query must
@@ -4877,7 +4953,7 @@ def _list_charts(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
       ["chartId"], writes=True)
 def _delete_chart(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a chart")
+    _require_case("a chart", ctx)
     store = _store()
     cid = _s(args.get("chartId"), 40).strip()
     with store.lock:
@@ -4910,6 +4986,7 @@ def _activate_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         raise ToolError(f"no such case: {cid}. Existing cases: {', '.join(known) or 'none'}")
     previous = "" if store.pending else store.case_id
     if cid == previous:
+        ctx.case_id = cid
         return {"ok": True, "caseId": cid, "name": store.name, "unchanged": True}
     cases.activate(cid)
     store = _store()
@@ -4932,37 +5009,38 @@ def _activate_case(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _update_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs, _ioc_id
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     store = _store()
     iid = _s(args.get("iocId"), 300).strip()
     with store.lock:
         target = next((m for m in store.manual_iocs
                        if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
-        if target is None:
-            extracted = any(i.id == iid for i in _all_iocs("all"))
-            raise ToolError(
-                f"{iid} is an EXTRACTED indicator — it comes from the events and cannot be edited; "
-                f"correct the rule or add a manual indicator instead" if extracted else
-                f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
-        before = {"kind": target.get("kind"), "value": target.get("value"), "note": target.get("note", "")}
-        if args.get("value") is not None:
-            new_value = _s(args.get("value"), 500).strip()
-            if not new_value:
-                raise ToolError("value cannot be blanked — delete_ioc removes an indicator")
-            target["value"] = new_value
-        if args.get("kind") is not None:
-            new_kind = _s(args.get("kind"), 60).strip().lower()
-            if new_kind:
-                target["kind"] = new_kind
-        if args.get("note") is not None:
-            target["note"] = _prose(args.get("note"), 600)
-        new_id = _ioc_id(str(target.get("kind") or "other"), str(target.get("value") or ""))
-        target["editedBy"] = "ai"
-        target["editedAt"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        target["runId"] = ctx.run_id
+        if target is not None:
+            before = {"kind": target.get("kind"), "value": target.get("value"), "note": target.get("note", "")}
+            after = dict(before)
+            if args.get("value") is not None:
+                after["value"] = _s(args.get("value"), 500).strip()
+                if not after["value"]:
+                    raise ToolError("value cannot be blanked — delete_ioc removes an indicator")
+            after["kind"] = _s(args.get("kind"), 60).strip().lower() or before["kind"]
+            if args.get("note") is not None:
+                after["note"] = _prose(args.get("note"), 600)
+            new_id = _ioc_id(str(after["kind"] or "other"), str(after["value"] or ""))
+            if any(m is not target and _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == new_id
+                   for m in store.manual_iocs):
+                raise ToolError(f"{new_id} is already tracked on this case — delete_ioc this one if it is a duplicate")
+            target.update(after, editedBy="ai", editedAt=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          runId=ctx.run_id)
+    if target is None:
+        # outside the lock: building the extracted list reads the pool, and every request waits on that lock
+        extracted = any(i.id == iid for i in _all_iocs("all"))
+        raise ToolError(
+            f"{iid} is an EXTRACTED indicator — it comes from the events and cannot be edited; "
+            f"correct the rule or add a manual indicator instead" if extracted else
+            f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
     store.save_meta()
     action = ctx.record("update_ioc", f"edited indicator {iid} -> {new_id}",
-                        {"kind": "ioc_updated", "iocId": new_id, "before": before})
+                        {"kind": "ioc_updated", "iocId": new_id, "before": before, "after": after})
     return {"ok": True, "iocId": new_id, "previousId": iid,
             "kind": target["kind"], "value": target["value"], "note": target.get("note", ""),
             "action": action}
@@ -4978,20 +5056,21 @@ def _update_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _delete_ioc(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from ..routers.iocs import _all_iocs, _ioc_id
     _budget(ctx)
-    _require_case("an indicator")
+    _require_case("an indicator", ctx)
     store = _store()
     iid = _s(args.get("iocId"), 300).strip()
     with store.lock:
         target = next((m for m in store.manual_iocs
                        if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
-        if target is None:
-            extracted = any(i.id == iid for i in _all_iocs("all"))
-            raise ToolError(
-                f"{iid} is an EXTRACTED indicator: it is derived from the events and cannot be deleted. "
-                f"Disable or tune the detection rule that produces it instead." if extracted else
-                f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
-        snapshot = dict(target)
-        store.manual_iocs = [m for m in store.manual_iocs if m is not target]
+        if target is not None:
+            snapshot = dict(target)
+            store.manual_iocs = [m for m in store.manual_iocs if m is not target]
+    if target is None:
+        extracted = any(i.id == iid for i in _all_iocs("all"))      # reads the pool: not under the lock
+        raise ToolError(
+            f"{iid} is an EXTRACTED indicator: it is derived from the events and cannot be deleted. "
+            f"Disable or tune the detection rule that produces it instead." if extracted else
+            f"no manual indicator with id {iid}. Call list_iocs and use the `id` field.")
     store.save_meta()
     action = ctx.record("delete_ioc", f"removed indicator {iid}"
                         + (f" ({_s(args.get('why'), 120)})" if args.get("why") else ""),
@@ -5012,7 +5091,7 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     from ..models import NoteRef
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     store = _store()
     nid = _s(args.get("noteId"), 60).strip()
     with store.lock:
@@ -5039,7 +5118,9 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     except KeyError:
         raise ToolError(f"no note with id {nid} on case {store.case_id}")
     action = ctx.record("update_note", f"edited case note {nid}",
-                        {"kind": "note_updated", "noteId": nid, "caseId": store.case_id, "before": before})
+                        {"kind": "note_updated", "noteId": nid, "caseId": store.case_id, "before": before,
+                         "createdAt": note.createdAt,
+                         "after": {"text": note.text, "refs": [r.model_dump() for r in note.refs]}})
     return {"ok": True, "noteId": note.id, "author": note.author, "updatedAt": note.updatedAt,
             "text": _s(note.text, 600), "action": action}
 
@@ -5053,7 +5134,7 @@ def _update_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
 def _delete_note(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     from .. import cases
     _budget(ctx)
-    _require_case("a note")
+    _require_case("a note", ctx)
     store = _store()
     nid = _s(args.get("noteId"), 60).strip()
     with store.lock:
@@ -5095,8 +5176,8 @@ def _annotate_one(store: Any, eid: str, labels_arg: Any, note_arg: Any) -> dict[
     entry = store.add_to_case(eid, labels, note)     # add_to_case is an upsert — same path the UI uses
     if entry is None:
         raise ToolError(f"{eid} is not an event in this workspace")
-    return {"eventId": eid, "before": before, "labels": list(entry.labels), "note": _s(entry.note, 400),
-            "unchanged": False}
+    return {"eventId": eid, "before": before, "after": _entry_state(entry),
+            "labels": list(entry.labels), "note": _s(entry.note, 400), "unchanged": False}
 
 
 @tool("annotate_case_event",
@@ -5112,14 +5193,15 @@ def _annotate_one(store: Any, eid: str, labels_arg: Any, note_arg: Any) -> dict[
       ["eventId"], writes=True)
 def _annotate_case_event(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case set")
+    _require_case("the case set", ctx)
     store = _store()
     eid = _s(args.get("eventId"), 60).strip()
     r = _annotate_one(store, eid, args.get("labels"), args.get("note"))
     if r["unchanged"]:
         return {"ok": True, "eventId": eid, "unchanged": True, "labels": r["labels"], "note": r["note"]}
     action = ctx.record("annotate_case_event", f"annotated {eid} ({', '.join(r['labels']) or 'no labels'})",
-                        {"kind": "case_set_annotated", "eventId": eid, "before": r["before"]})
+                        {"kind": "case_set_annotated", "eventId": eid, "before": r["before"],
+                         "after": r["after"]})
     return {"ok": True, "eventId": eid, "labels": r["labels"], "note": r["note"], "action": action}
 
 
@@ -5146,7 +5228,7 @@ def _annotate_case_event(args: dict[str, Any], ctx: RunContext) -> dict[str, Any
       ["entries"], writes=True)
 def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("the case set")
+    _require_case("the case set", ctx)
     store = _store()
     entries = args.get("entries")
     if not isinstance(entries, list) or not entries:
@@ -5175,7 +5257,7 @@ def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, An
         if r["unchanged"]:
             unchanged.append(eid)
             continue
-        befores.append({"eventId": eid, "before": r["before"]})
+        befores.append({"eventId": eid, "before": r["before"], "after": r["after"]})
         applied.append({"eventId": eid, "labels": r["labels"], "note": r["note"]})
     out: dict[str, Any] = {"ok": True, "annotated": len(applied), "unchanged": unchanged,
                            "entries": applied}
@@ -5199,7 +5281,7 @@ def _annotate_case_events(args: dict[str, Any], ctx: RunContext) -> dict[str, An
       ["linkId"], writes=True)
 def _delete_graph_link(args: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
     _budget(ctx)
-    _require_case("a graph link")
+    _require_case("a graph link", ctx)
     store = _store()
     lid = _s(args.get("linkId"), 400).strip()
     with store.lock:
@@ -5223,20 +5305,39 @@ def _restore_rule(before: dict[str, Any], rule_id: str = "") -> bool:
     from fastapi import HTTPException
     from ..routers.rules import create_rule, update_rule
     from ..rules import RULES_STORE
-    from ..store import STORE
     args = dict(before)
     args.pop("params", None)
-    body = _rule_input(args)
+    if args.get("conditions"):
+        args.pop("pattern", None)
     try:
+        body = _rule_input(args, None, str(args.pop("createdBy", "") or "ai"))
         if rule_id and RULES_STORE.get(rule_id) is not None:
             call_route(update_rule, rule_id=rule_id, body=body)
-            STORE.reapply_rule(rule_id)
         else:
-            r = call_route(create_rule, body=body)
-            STORE.reapply_rule(r.id)
+            call_route(create_rule, body=body)
     except (HTTPException, ToolError):
         return False
     return True
+
+
+def _put_back(current: dict[str, Any], undo: dict[str, Any]) -> dict[str, Any]:
+    """`current` with every field the run changed put back, except the ones changed again since.
+
+    A revert takes back what the assistant did. An edit the analyst made afterwards is theirs, so a
+    field that no longer holds what the run wrote is left alone. Records from before `after` was kept
+    cannot tell the two apart and are put back whole, as they always were.
+    """
+    before, after = dict(undo.get("before") or {}), undo.get("after")
+    if not isinstance(after, dict):
+        return {**current, **{k: v for k, v in before.items() if k in current}}
+    return {k: before[k] if k in before and v == after.get(k) else v for k, v in current.items()}
+
+
+def _rule_untouched(rid: str, undo: dict[str, Any]) -> bool:
+    """False when a rule was edited again after the run wrote it: reverting would lose that edit."""
+    from ..rules import RULES_STORE
+    cur, after = RULES_STORE.get(rid), undo.get("after")
+    return cur is None or not isinstance(after, dict) or _rule_snapshot(cur) == after
 
 
 def undo_action(action: dict[str, Any]) -> bool:
@@ -5250,6 +5351,8 @@ def undo_action(action: dict[str, Any]) -> bool:
     store = _store()
     undo = action.get("undo") or {}
     kind = str(undo.get("kind") or "")
+    if kind in _CASE_UNDO and undo.get("caseId") and (store.pending or undo["caseId"] != store.case_id):
+        return False        # it was written to another case, and reversing it here would edit this one
     if kind == "case":
         # Reverting a create_case: the case goes to the TRASH only while it is still empty — the
         # analyst may have kept working in it — and the case that was active before comes back.
@@ -5258,20 +5361,39 @@ def undo_action(action: dict[str, Any]) -> bool:
         try:
             if made and made in [c.id for c in cases.list_cases()]:
                 own_files = any(o == "case" for o in getattr(store, "source_origin", {}).values())
-                if made == store.case_id and not (store.case_set or store.notes or store.manual_iocs
-                                                  or store.graph_links or own_files):
+                was_active = made == store.case_id
+                if was_active and not (store.case_set or store.notes or store.manual_iocs or store.graph_links
+                                       or store.graph_nodes or store.event_links or store.charts or own_files):
                     cases.delete_case(made)
                     changed = True
-                if before and before in [c.id for c in cases.list_cases()] and store.case_id != before:
+                # only from the case this run opened: an analyst who has moved on stays where they are
+                if was_active and before and before in [c.id for c in cases.list_cases()] and store.case_id != before:
                     cases.activate(before)
                     changed = True
         except Exception:  # noqa: BLE001 — an undo that cannot complete reports False, never raises
             return changed
         return changed
     if kind == "case_set":
-        return store.remove_many_from_case(list(undo.get("eventIds") or [])) > 0
+        ids, after = list(undo.get("eventIds") or []), undo.get("after")
+        if isinstance(after, dict):       # an entry somebody has worked on since stays
+            now = [(x, after.get(i) or {}) for i in ids if (x := _case_entry(store, i, after.get(i))) is not None]
+            ids = [x.eventId for x, was in now if (x.labels, x.note) == (was.get("labels"), was.get("note"))]
+        changed = store.remove_many_from_case(ids) > 0
+        return _restore_entries(store, undo.get("entries")) or changed
     if kind == "case_set_removed":
-        return bool(store.add_many_to_case(list(undo.get("eventIds") or []), ["ai"], None))
+        from ..models import CaseSetEntry
+        rows = undo.get("entries")
+        if not isinstance(rows, list):
+            return bool(store.add_many_to_case(list(undo.get("eventIds") or []), ["ai"], None))
+        with store.lock:
+            back = [CaseSetEntry(**r) for r in rows
+                    if r.get("eventId") not in store.case_set and _case_entry(store, r.get("eventId"), r) is None]
+            for x in back:
+                store.case_set[x.eventId] = x
+            store.case_set_rev += 1
+        store._reanchor_case_set()        # the case may have been reloaded since, which moves its ids
+        store.save_meta()
+        return bool(back)
     if kind == "ioc":
         iid = str(undo.get("iocId") or "")
         from ..routers.iocs import _ioc_id
@@ -5284,6 +5406,8 @@ def undo_action(action: dict[str, Any]) -> bool:
         return removed > 0
     if kind == "note":
         try:
+            if _same_note(undo) is None:
+                return False
             cases.delete_note(str(undo.get("caseId") or store.case_id), str(undo.get("noteId") or ""))
             return True
         except KeyError:
@@ -5309,13 +5433,30 @@ def undo_action(action: dict[str, Any]) -> bool:
         from ..routers.rules import delete_rule
         from ..rules import RULES_STORE
         rid = str(undo.get("ruleId") or "")
-        if RULES_STORE.get(rid) is None or RULES_STORE.is_builtin(rid):
+        if RULES_STORE.get(rid) is None or RULES_STORE.is_builtin(rid) or not _rule_untouched(rid, undo):
             return False
         call_route(delete_rule, rule_id=rid)
-        store.reapply_rule(rid)
         return True
     if kind in ("rule_updated", "rule_deleted"):
-        return _restore_rule(dict(undo.get("before") or {}), str(undo.get("ruleId") or ""))
+        rid = str(undo.get("ruleId") or "")
+        return _rule_untouched(rid, undo) and _restore_rule(dict(undo.get("before") or {}), rid)
+    if kind == "exclusion_added":
+        from ..exclusions import EXCLUSIONS
+        if not EXCLUSIONS.delete(str(undo.get("exclusionId") or "")):
+            return False
+        store.reapply_all_rules()
+        return True
+    if kind == "exclusion_deleted":
+        from ..exclusions import EXCLUSIONS, ExclusionError
+        from ..models import ExclusionInput
+        before = dict(undo.get("before") or {})
+        try:
+            EXCLUSIONS.create(ExclusionInput(**{k: before[k] for k in ExclusionInput.model_fields if k in before}),
+                              created_by=str(before.get("createdBy") or "user"))
+        except (ExclusionError, ValueError):
+            return False
+        store.reapply_all_rules()
+        return True
     if kind == "rule_enabled":
         from ..routers.rules import toggle_rule
         from ..rules import RULES_STORE
@@ -5324,7 +5465,6 @@ def undo_action(action: dict[str, Any]) -> bool:
         if cur is None or cur.enabled == bool(undo.get("before")):
             return False
         call_route(toggle_rule, rule_id=rid)
-        store.reapply_rule(rid)
         return True
     if kind == "rule_builtin_params":
         from ..models import RuleInput
@@ -5332,26 +5472,23 @@ def undo_action(action: dict[str, Any]) -> bool:
         from ..rules import RULES_STORE
         rid = str(undo.get("ruleId") or "")
         before = dict(undo.get("before") or {})
-        if not RULES_STORE.is_builtin(rid):
+        if not RULES_STORE.is_builtin(rid) or not _rule_untouched(rid, undo):
             return False
         call_route(update_rule, rule_id=rid,
                    body=RuleInput(name=str(before.get("name") or ""), description=str(before.get("description") or ""),
                                   sev=before.get("sev") or "medium", enabled=bool(before.get("enabled", True)),
                                   kind="builtin", tags=list(before.get("tags") or []), createdBy="ai",
                                   params={k: str(v) for k, v in (before.get("params") or {}).items()}))
-        store.reapply_rule(rid)
         return True
     if kind == "ioc_updated":
         from ..routers.iocs import _ioc_id
-        iid, before = str(undo.get("iocId") or ""), dict(undo.get("before") or {})
+        iid = str(undo.get("iocId") or "")
         with store.lock:
             target = next((m for m in store.manual_iocs
                            if _ioc_id(str(m.get("kind") or "other"), str(m.get("value") or "")) == iid), None)
             if target is None:
                 return False
-            target["kind"] = before.get("kind") or target.get("kind")
-            target["value"] = before.get("value") or target.get("value")
-            target["note"] = before.get("note", "")
+            target.update(_put_back({k: target.get(k) or "" for k in ("kind", "value", "note")}, undo))
         store.save_meta()
         return True
     if kind == "ioc_deleted":
@@ -5369,10 +5506,13 @@ def undo_action(action: dict[str, Any]) -> bool:
         return True
     if kind == "note_updated":
         from ..models import NoteRef
-        before = dict(undo.get("before") or {})
         try:
+            now = _same_note(undo)
+            if now is None:
+                return False
+            to = _put_back({"text": now.text, "refs": [r.model_dump() for r in now.refs]}, undo)
             cases.update_note(str(undo.get("caseId") or store.case_id), str(undo.get("noteId") or ""),
-                              before.get("text"), [NoteRef(**r) for r in (before.get("refs") or [])])
+                              to["text"], [NoteRef(**r) for r in to["refs"]])
             return True
         except (KeyError, TypeError, ValueError):
             return False
@@ -5387,23 +5527,10 @@ def undo_action(action: dict[str, Any]) -> bool:
         except (KeyError, TypeError, ValueError):
             return False
     if kind == "case_set_annotated":
-        before = dict(undo.get("before") or {})
-        eid = str(undo.get("eventId") or "")
-        if eid not in store.case_set:
-            return False
-        return store.add_to_case(eid, list(before.get("labels") or []), str(before.get("note") or "")) is not None
+        return _restore_entries(store, [undo])
     if kind == "case_set_annotated_many":
         # One batch write is one undo: every entry goes back to the labels and note it carried before.
-        # An entry the analyst has since removed from the case set is skipped, not resurrected.
-        changed = False
-        for ent in (undo.get("entries") or []):
-            eid = str((ent or {}).get("eventId") or "")
-            before = dict((ent or {}).get("before") or {})
-            if not eid or eid not in store.case_set:
-                continue
-            if store.add_to_case(eid, list(before.get("labels") or []), str(before.get("note") or "")) is not None:
-                changed = True
-        return changed
+        return _restore_entries(store, undo.get("entries"))
     if kind == "event_link":
         # The links go, and so do the case-set entries the write added for them — while they are still
         # the bare entries it made (no labels, no note): an entry the analyst has since annotated stays.
@@ -5461,24 +5588,73 @@ def undo_action(action: dict[str, Any]) -> bool:
         except (KeyError, ValueError):
             return False
     if kind == "case_meta":
-        before = undo.get("before") or {}
-        store.name = str(before.get("name") or store.name)
-        store.summary = str(before.get("summary") or "")
+        to = _put_back({"name": store.name, "summary": getattr(store, "summary", "")}, undo)
+        store.name, store.summary = str(to["name"] or store.name), str(to["summary"] or "")
         store.save_meta()
         return True
-    # a created CASE is deliberately not undone: deleting a case is not something the agent path may do
     return False
 
 
+def _restore_entries(store: Any, entries: Any) -> bool:
+    """Case-set entries back to the words they carried before the run. One removed since stays removed."""
+    changed = False
+    for ent in entries or []:
+        cur = _case_entry(store, str((ent or {}).get("eventId") or ""), (ent or {}).get("after"))
+        if cur is None:
+            continue
+        now = _entry_words(cur.model_dump())
+        to = _put_back(now, ent)
+        if to != now and store.add_to_case(cur.eventId, to["labels"], to["note"]) is not None:
+            changed = True
+    return changed
+
+
+def _same_note(undo: dict[str, Any]) -> Any:
+    """The note a run wrote, or None. Note ids are reused, so the id alone can name somebody else's note."""
+    from .. import cases
+    store = _store()
+    note = next((n for n in cases.list_notes(str(undo.get("caseId") or store.case_id))
+                 if n.id == str(undo.get("noteId") or "")), None)
+    if note is None or (undo.get("createdAt") and note.createdAt != undo["createdAt"]):
+        return None
+    if undo.get("kind") == "note" and not note.author.startswith("AI assistant"):
+        return None
+    return note
+
+
+def undo_blocked_by(actions: list[dict[str, Any]], run_case: str = "") -> str:
+    """The case that has to be active before these writes can be taken back, or "" when none is missing.
+
+    Walked newest first, the way they are reversed: undoing a create_case or an activate_case changes
+    which case is active for the ones before it.
+    """
+    from .. import cases
+    store = _store()
+    active = start = "" if store.pending else store.case_id
+    existing = {c.id for c in cases.list_cases()}
+    for a in reversed(actions):
+        undo = a.get("undo") or {}
+        kind, cid = str(undo.get("kind") or ""), str(undo.get("caseId") or "")
+        if a.get("undone") or kind not in _CASE_UNDO | {"case"}:
+            continue
+        if kind in _CASE_UNDO:
+            if cid and cid != active and cid in existing:
+                return cid
+            if not cid and run_case and run_case != start and run_case in existing:
+                return run_case
+        if kind in ("case", "case_active") and cid == active and undo.get("before") in existing:
+            active = str(undo["before"])
+    return ""
+
+
 # ------------------------------------------------------------------ citations in prose
-# Event ids are "e<decimal>" (case sources) or "l<8 hex><hex>" (library sources) — see Store._append_events.
-_ID_RE = re.compile(r"\b(e\d{1,9}|l[0-9a-f]{9,20})\b")
-
-
 def unverified_citations(text: str) -> list[str]:
-    """Ids the model wrote in its answer that are not real events. Reported, not silently dropped."""
-    seen: list[str] = []
-    for m in _ID_RE.finditer(text or ""):
-        if m.group(1) not in seen:
-            seen.append(m.group(1))
-    return verify_event_ids(seen)[:20]
+    """Ids the model wrote in its answer that are not real events. Reported, not silently dropped.
+
+    Anything in backticks that looks like an id was meant as one. A bare word is only taken for an id
+    when it carries a digit, or "bed" and "fade" in a sentence would be reported as made-up evidence.
+    """
+    text = text or ""
+    seen = [m.group(1) for m in eventids.BACKTICKED.finditer(text)]
+    seen += [m.group(1) for m in eventids.BARE.finditer(text) if any(c.isdigit() for c in m.group(1))]
+    return verify_event_ids(list(dict.fromkeys(seen)))[:20]

@@ -310,6 +310,8 @@ def undo_run(run_id: str) -> dict:
         out = ai_runs.undo_run(run_id)
     except KeyError:
         raise HTTPException(404, "no such run")
+    except ai_runs.WrongCase as exc:
+        raise HTTPException(409, str(exc))
     # An undo changes the case exactly as a write does; every screen showing it must refetch.
     ai_live.publish({"type": "undo", "runId": run_id, "undone": int(out.get("undone") or 0)})
     return out
